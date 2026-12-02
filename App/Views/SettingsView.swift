@@ -1,0 +1,48 @@
+import SwiftUI
+
+struct SettingsView: View {
+    var body: some View {
+        TabView {
+            ToolsSettingsView()
+                .tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }
+        }
+        .frame(width: 560)
+    }
+}
+
+private struct ToolsSettingsView: View {
+    @Environment(ToolsModel.self) private var tools
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(spacing: 0) {
+                ForEach(tools.rows) { row in
+                    ToolRowView(row: row) {
+                        Task { await tools.reinstall(row.id) }
+                    }
+                    .disabled(tools.isBusy)
+                    .padding(.vertical, 8)
+                    if row.id != tools.rows.last?.id { Divider() }
+                }
+            }
+
+            HStack {
+                Button("Show Folder") { tools.revealToolsFolder() }
+                Spacer()
+                if tools.isBusy { ProgressView().controlSize(.small) }
+                Button("Verify Checksums") {
+                    Task { await tools.refresh(deep: true) }
+                }
+                .disabled(tools.isBusy)
+                if !tools.allReady {
+                    Button("Download Missing") {
+                        Task { await tools.installMissing() }
+                    }
+                    .disabled(tools.isBusy)
+                }
+            }
+        }
+        .padding(20)
+        .task { await tools.refresh() }
+    }
+}
