@@ -8,7 +8,7 @@
 #   4. writes an EdDSA-signed appcast.xml for the update zip;
 #   5. checks everything with codesign, spctl and stapler.
 #
-# Outputs go to build/release/: VidClipX-<version>.dmg, VidClipX-<version>.zip, appcast.xml.
+# Verified outputs and their source manifest go to build/release/.
 # Nothing is uploaded; `make publish` does that.
 #
 # Needs the "Developer ID Application" certificate and the `orkestrator-notary` notarytool
@@ -17,19 +17,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+source scripts/release-common.sh
+
 NOTARY_PROFILE="${NOTARY_PROFILE:-orkestrator-notary}"
-DERIVED="build/DerivedData"
-OUT="build/release"
-WORK="$OUT/work"
-SPARKLE_BIN="$DERIVED/SourcePackages/artifacts/sparkle/Sparkle/bin"
-REPO_URL="https://github.com/arkaydeus/vidclipx"
 
 log() { printf '\n==> %s\n' "$*"; }
-fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 setting() {
     # Reads a resolved build setting of the VidClipX target in the Release configuration.
-    printf '%s\n' "$BUILD_SETTINGS" | awk -v key="$1" '$1 == key { sub(/^[^=]*= /, ""); print; exit }'
+    printf '%s\n' "$BUILD_SETTINGS" | awk -v key="$1" '$1 == key && !found { sub(/^[^=]*= /, ""); print; found = 1 }'
 }
 
 notarize() {
@@ -40,7 +36,7 @@ notarize() {
     id="$(plutil -extract id raw -o - - <<<"$output")"
     status="$(plutil -extract status raw -o - - <<<"$output")"
     echo "Submission $id: $status"
-    echo "$(basename "$file") $id $status" >> "$OUT/notarization.txt"
+    echo "$(basename "$file") $id $status" >> "$ARTIFACTS/notarization.txt"
     if [[ "$status" != "Accepted" ]]; then
         xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" || true
         fail "notarization of $(basename "$file") was $status"
@@ -49,34 +45,48 @@ notarize() {
 
 # --- Preflight --------------------------------------------------------------------------
 
+lock_release
+COMMIT="$(clean_commit)"
+
 security find-identity -v -p codesigning | grep -q "Developer ID Application" ||
     fail "no Developer ID Application certificate in the keychain (Debug builds don't need one)"
 xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 ||
     fail "notarytool profile '$NOTARY_PROFILE' is missing or rejected; see docs/RELEASING.md"
 
-rm -rf "$OUT"
-mkdir -p "$WORK"
+RELEASE_STAGE="$(mktemp -d build/.release-stage.XXXXXXXX)"
+STAGING_ROOT="$PWD/$RELEASE_STAGE"
+SOURCE="$STAGING_ROOT/source"
+ARTIFACTS="$STAGING_ROOT/artifacts"
+WORK="$STAGING_ROOT/work"
+DERIVED="$STAGING_ROOT/DerivedData"
+SPARKLE_BIN="$DERIVED/SourcePackages/artifacts/sparkle/Sparkle/bin"
+mkdir -p "$SOURCE" "$ARTIFACTS" "$WORK"
+git archive "$COMMIT" | tar -xf - -C "$SOURCE"
 
-mise exec -- xcodegen generate >/dev/null
-
-BUILD_SETTINGS="$(xcodebuild -project VidClipX.xcodeproj -target VidClipX -configuration Release \
-    -showBuildSettings 2>/dev/null)"
+(cd "$SOURCE" && mise exec -- xcodegen generate >/dev/null)
+PROJECT="$SOURCE/VidClipX.xcodeproj"
+BUILD_SETTINGS="$(xcodebuild -project "$PROJECT" -target VidClipX -configuration Release \
+    -showBuildSettings)"
 VERSION="$(setting MARKETING_VERSION)"
 BUILD="$(setting CURRENT_PROJECT_VERSION)"
 TEAM_ID="$(setting DEVELOPMENT_TEAM)"
 FEED_URL="$(setting SPARKLE_FEED_URL)"
 PUBLIC_KEY="$(setting SPARKLE_PUBLIC_ED_KEY)"
-[[ -n "$VERSION" && -n "$BUILD" && -n "$TEAM_ID" ]] || fail "could not read version or team from project.yml"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BUILD" =~ ^[0-9]+$ && -n "$TEAM_ID" ]] ||
+    fail "invalid version, build or team in project.yml"
+[[ -n "$FEED_URL" && -n "$PUBLIC_KEY" ]] || fail "missing Sparkle feed URL or public key"
 log "VidClipX $VERSION ($BUILD), team $TEAM_ID"
 
 # --- Archive and export -----------------------------------------------------------------
 
 log "Archiving (Release)"
-xcodebuild -project VidClipX.xcodeproj -scheme VidClipX -configuration Release \
+xcodebuild -project "$PROJECT" -scheme VidClipX -configuration Release \
     -derivedDataPath "$DERIVED" -destination 'generic/platform=macOS' \
     -archivePath "$WORK/VidClipX.xcarchive" -quiet archive
 
-[[ -x "$SPARKLE_BIN/generate_appcast" ]] || fail "Sparkle tools not found in $SPARKLE_BIN"
+for tool in generate_appcast generate_keys sign_update; do
+    [[ -x "$SPARKLE_BIN/$tool" ]] || fail "Sparkle tool $tool not found in $SPARKLE_BIN"
+done
 if [[ "$("$SPARKLE_BIN/generate_keys" -p 2>/dev/null)" != "$PUBLIC_KEY" ]]; then
     fail "SPARKLE_PUBLIC_ED_KEY in project.yml does not match the keychain key (generate_keys -p)"
 fi
@@ -117,7 +127,7 @@ done < <(
 
 # --- Notarize the app -------------------------------------------------------------------
 
-: > "$OUT/notarization.txt"
+: > "$ARTIFACTS/notarization.txt"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$WORK/VidClipX-notarize.zip"
 notarize "$WORK/VidClipX-notarize.zip"
 xcrun stapler staple "$APP"
@@ -125,8 +135,8 @@ xcrun stapler validate "$APP"
 
 # --- Update zip and dmg -----------------------------------------------------------------
 
-ZIP="$OUT/VidClipX-$VERSION.zip"
-DMG="$OUT/VidClipX-$VERSION.dmg"
+ZIP="$ARTIFACTS/VidClipX-$VERSION.zip"
+DMG="$ARTIFACTS/VidClipX-$VERSION.dmg"
 
 log "Creating update zip"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
@@ -148,22 +158,8 @@ xcrun stapler staple "$DMG"
 # --- Appcast ----------------------------------------------------------------------------
 
 log "Generating signed appcast"
-UPDATES="$WORK/updates"
-mkdir -p "$UPDATES"
-cp "$ZIP" "$UPDATES/"
-# Optional release notes: docs/release-notes/<version>.html is embedded in the appcast item.
-NOTES_ARGS=()
-if [[ -f "docs/release-notes/$VERSION.html" ]]; then
-    cp "docs/release-notes/$VERSION.html" "$UPDATES/VidClipX-$VERSION.html"
-    NOTES_ARGS=(--embed-release-notes)
-fi
-# Keep earlier releases' items: start from the currently published appcast, if any.
-curl -fsSL "$FEED_URL" -o "$UPDATES/appcast.xml" 2>/dev/null || rm -f "$UPDATES/appcast.xml"
-"$SPARKLE_BIN/generate_appcast" \
-    --download-url-prefix "$REPO_URL/releases/download/v$VERSION/" \
-    --link "$REPO_URL" --maximum-deltas 0 ${NOTES_ARGS[@]+"${NOTES_ARGS[@]}"} \
-    -o "$OUT/appcast.xml" "$UPDATES"
-grep -q "sparkle:edSignature" "$OUT/appcast.xml" || fail "appcast.xml has no EdDSA signature"
+bash "$SOURCE/scripts/release-appcast.sh" "$SPARKLE_BIN" "$FEED_URL" "$REPO_URL" \
+    "$VERSION" "$BUILD" "$ZIP" "$SOURCE/docs/release-notes/$VERSION.html" "$ARTIFACTS/appcast.xml"
 
 # --- Final checks -----------------------------------------------------------------------
 
@@ -174,15 +170,29 @@ xcrun stapler validate "$APP"
 xcrun stapler validate "$DMG"
 
 # Check the app as a user receives it, from inside the dmg.
-MOUNT="$(mktemp -d)"
+MOUNT="$WORK/mount"
+mkdir "$MOUNT"
 hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
-trap 'hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true' EXIT
 spctl -a -vv "$MOUNT/VidClipX.app"
 xcrun stapler validate "$MOUNT/VidClipX.app"
 hdiutil detach "$MOUNT" -quiet
-trap - EXIT
+MOUNT=
 
-log "Release $VERSION ($BUILD) ready in $OUT"
-ls -lh "$DMG" "$ZIP" "$OUT/appcast.xml"
+# Verify the actual Sparkle payload as well as the disk image copy.
+mkdir "$WORK/update-check"
+ditto -x -k "$ZIP" "$WORK/update-check"
+UPDATE_APP="$WORK/update-check/VidClipX.app"
+codesign --verify --deep --strict "$UPDATE_APP"
+spctl -a -vv "$UPDATE_APP"
+xcrun stapler validate "$UPDATE_APP"
+
+release_manifest "$ARTIFACTS" "$COMMIT" "$VERSION" "$BUILD" > "$ARTIFACTS/manifest.txt"
+if [[ -e "$OUT" ]]; then
+    mv "$OUT" "$RELEASE_STAGE/previous"
+fi
+mv "$ARTIFACTS" "$OUT"
+
+log "Release $VERSION ($BUILD) for $COMMIT ready in $OUT"
+ls -lh "$OUT/VidClipX-$VERSION.dmg" "$OUT/VidClipX-$VERSION.zip" "$OUT/appcast.xml" "$OUT/manifest.txt"
 cat "$OUT/notarization.txt"
 echo "Publish with: make publish   (see docs/RELEASING.md)"

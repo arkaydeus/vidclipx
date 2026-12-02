@@ -14,21 +14,19 @@ final class AppUpdater {
     private(set) var canCheckForUpdates = false
 
     /// Whether Sparkle checks for updates in the background (stored by Sparkle in defaults).
-    var automaticallyChecksForUpdates: Bool {
-        didSet {
-            if controller.updater.automaticallyChecksForUpdates != automaticallyChecksForUpdates {
-                controller.updater.automaticallyChecksForUpdates = automaticallyChecksForUpdates
-            }
-        }
-    }
+    private(set) var automaticallyChecksForUpdates: Bool
 
-    init() {
+    convenience init() {
         // Unit tests use the app as their host; don't start network checks or show the
         // "check automatically?" prompt there.
         let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        controller = SPUStandardUpdaterController(
+        self.init(controller: SPUStandardUpdaterController(
             startingUpdater: !isTesting, updaterDelegate: nil, userDriverDelegate: nil
-        )
+        ))
+    }
+
+    init(controller: SPUStandardUpdaterController) {
+        self.controller = controller
         automaticallyChecksForUpdates = controller.updater.automaticallyChecksForUpdates
         let updater = controller.updater
         updater.publisher(for: \.canCheckForUpdates)
@@ -40,14 +38,26 @@ final class AppUpdater {
         // Sparkle's own "check automatically?" prompt can change this too.
         updater.publisher(for: \.automaticallyChecksForUpdates)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
+            .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    if self?.automaticallyChecksForUpdates != value {
-                        self?.automaticallyChecksForUpdates = value
-                    }
+                    self?.refreshAutomaticChecks()
                 }
             }
             .store(in: &cancellables)
+    }
+
+    func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+        if controller.updater.automaticallyChecksForUpdates != enabled {
+            controller.updater.automaticallyChecksForUpdates = enabled
+        }
+        refreshAutomaticChecks()
+    }
+
+    private func refreshAutomaticChecks() {
+        let enabled = controller.updater.automaticallyChecksForUpdates
+        if automaticallyChecksForUpdates != enabled {
+            automaticallyChecksForUpdates = enabled
+        }
     }
 
     func checkForUpdates() {

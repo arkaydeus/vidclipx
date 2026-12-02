@@ -26,6 +26,11 @@ import Testing
         #expect(data.count == 32)
     }
 
+    @Test func sparkleRequiresSignedFeedAndVerifiesBeforeExtraction() {
+        #expect(info["SURequireSignedFeed"] as? Bool == true)
+        #expect(info["SUVerifyUpdateBeforeExtraction"] as? Bool == true)
+    }
+
     @Test func versionsAreSet() throws {
         let build = try #require(info["CFBundleVersion"] as? String)
         #expect(Int(build) != nil)

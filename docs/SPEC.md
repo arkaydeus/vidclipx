@@ -18,7 +18,7 @@ with frame-accurate "smart render" cuts.
 | Architecture | Apple Silicon first (arm64); Intel not a v1 target |
 | Distribution | Developer ID signed, notarized, hardened runtime, **not sandboxed** |
 | App name | VidClipX |
-| Bundle ID | `com.arktech.vidclipx` |
+| Bundle ID | TBD |
 
 ## 3. External tools (managed, not bundled)
 
@@ -254,8 +254,7 @@ multiple audio tracks · Intel builds.
 
 ## 11. Open items
 
-- **Bundle identifier and signing team:** resolved — `com.arktech.vidclipx`, Developer ID team
-  `QWD87G9T3P` (see [RELEASING.md](RELEASING.md)).
+- **Bundle identifier and signing team.**
 - **ffmpeg provider risk:** martin-riedl.de is run by one person. If it disappears, the fallback
   is to mirror the pinned zips to our own GitHub release. Only the manifest URLs would change;
   the checksums stay the same.

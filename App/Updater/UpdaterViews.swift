@@ -3,9 +3,10 @@ import SwiftUI
 /// "Check for Updates…" for the app menu.
 struct CheckForUpdatesButton: View {
     let updater: AppUpdater
+    var title: LocalizedStringKey = "Check for Updates…"
 
     var body: some View {
-        Button("Check for Updates…") { updater.checkForUpdates() }
+        Button(title) { updater.checkForUpdates() }
             .disabled(!updater.canCheckForUpdates)
     }
 }
@@ -15,12 +16,13 @@ struct UpdatesSettingsView: View {
     @Environment(AppUpdater.self) private var updater
 
     var body: some View {
-        @Bindable var updater = updater
         Form {
-            Toggle("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
+            Toggle("Automatically check for updates", isOn: Binding(
+                get: { updater.automaticallyChecksForUpdates },
+                set: { updater.setAutomaticallyChecksForUpdates($0) }
+            ))
             HStack {
-                Button("Check Now") { updater.checkForUpdates() }
-                    .disabled(!updater.canCheckForUpdates)
+                CheckForUpdatesButton(updater: updater, title: "Check Now")
                 Spacer()
                 Text("Version \(Self.versionString)")
                     .foregroundStyle(.secondary)
