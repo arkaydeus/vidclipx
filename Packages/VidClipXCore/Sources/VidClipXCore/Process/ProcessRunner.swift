@@ -70,17 +70,23 @@ public enum ProcessRunner {
 
     /// Streams output lines. The stream finishes normally on exit code 0 and throws
     /// `ProcessRunnerError` otherwise. Cancelling the consumer kills the process group.
+    ///
+    /// `onExit` runs exactly once, after the child has been reaped (or failed to launch),
+    /// including after cancellation, when the stream itself has already ended. Use it to
+    /// clean up files the process was writing only once it can no longer write them.
     public static func stream(
         _ command: Command,
-        gracePeriod: Duration = defaultGracePeriod
+        gracePeriod: Duration = defaultGracePeriod,
+        onExit: (@Sendable () -> Void)? = nil
     ) -> AsyncThrowingStream<ProcessOutput, any Error> {
-        stream(command, gracePeriod: gracePeriod, reap: Darwin.waitpid)
+        stream(command, gracePeriod: gracePeriod, onExit: onExit, reap: Darwin.waitpid)
     }
 
     typealias Reap = @Sendable (pid_t, UnsafeMutablePointer<Int32>, Int32) -> pid_t
 
     static func stream(
-        _ command: Command, gracePeriod: Duration = defaultGracePeriod, reap: @escaping Reap
+        _ command: Command, gracePeriod: Duration = defaultGracePeriod,
+        onExit: (@Sendable () -> Void)? = nil, reap: @escaping Reap
     ) -> AsyncThrowingStream<ProcessOutput, any Error> {
         AsyncThrowingStream { continuation in
             let child: SpawnedChild
@@ -88,6 +94,7 @@ public enum ProcessRunner {
                 child = try SpawnedChild.spawn(command)
             } catch {
                 continuation.finish(throwing: error)
+                onExit?()
                 return
             }
 
@@ -106,7 +113,9 @@ public enum ProcessRunner {
                         }
                     }
                 }
-                switch await child.exitStatus(reap: reap) {
+                let status = await child.exitStatus(reap: reap)
+                defer { onExit?() }
+                switch status {
                 case .success(.exited(0)):
                     continuation.finish()
                 case let .success(.exited(code)):
