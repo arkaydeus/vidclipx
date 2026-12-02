@@ -67,6 +67,7 @@ struct MainWindowView: View {
     }
 
     private func submit() {
+        guard !urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if downloads.submit(urlText) { urlText = "" }
     }
 }
