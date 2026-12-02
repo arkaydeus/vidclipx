@@ -127,6 +127,12 @@ the credentials below. Only `make release` needs them.
    should list the new version. Then use **VidClipX ▸ Check for Updates…** in an older
    installed copy.
 
+## Release workflow tests
+
+After resolving the pinned Sparkle tools with `make build` or `make test-app`, run
+`/usr/bin/python3 scripts/tests/release-workflow.py -v`. The tests use a disposable
+signing key, local Git repositories, and simulated Apple and GitHub commands.
+
 ## In the app
 
 - **VidClipX ▸ Check for Updates…** starts a manual check (`App/Updater/`).
@@ -147,8 +153,9 @@ the credentials below. Only `make release` needs them.
   extraction, changing EdDSA keys requires a transition update delivered as a Developer ID
   signed DMG. Keep the existing Developer ID identity and sign the enclosure with the new
   EdDSA key. Prepare the transition separately from the normal ZIP workflow. If the old
-  key is available, use it to sign the transition feed for older clients, and keep that
-  feed reachable for clients that still need the bridge. If it is lost, signed-feed
+  key is available, use it to sign the transition feed at the older app's existing
+  URL and give the transition app a new feed URL for new-key updates. If the old key is
+  lost, signed-feed
   clients enter Sparkle's restricted fallback after the default 20-day validation
   failure interval. Rehearse on a staging feed with an installed old-key app and verify
   that it installs the transition DMG, then accepts a later release signed with the new

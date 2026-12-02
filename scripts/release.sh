@@ -84,7 +84,7 @@ xcodebuild -project "$PROJECT" -scheme VidClipX -configuration Release \
     -derivedDataPath "$DERIVED" -destination 'generic/platform=macOS' \
     -archivePath "$WORK/VidClipX.xcarchive" -quiet archive
 
-for tool in generate_appcast generate_keys sign_update; do
+for tool in generate_appcast generate_keys; do
     [[ -x "$SPARKLE_BIN/$tool" ]] || fail "Sparkle tool $tool not found in $SPARKLE_BIN"
 done
 if [[ "$("$SPARKLE_BIN/generate_keys" -p 2>/dev/null)" != "$PUBLIC_KEY" ]]; then
@@ -159,7 +159,7 @@ xcrun stapler staple "$DMG"
 
 log "Generating signed appcast"
 bash "$SOURCE/scripts/release-appcast.sh" "$SPARKLE_BIN" "$FEED_URL" "$REPO_URL" \
-    "$VERSION" "$BUILD" "$ZIP" "$SOURCE/docs/release-notes/$VERSION.html" "$ARTIFACTS/appcast.xml"
+    "$VERSION" "$BUILD" "$ZIP" "$SOURCE/docs/release-notes/$VERSION.html" "$ARTIFACTS/appcast.xml" "$PUBLIC_KEY"
 
 # --- Final checks -----------------------------------------------------------------------
 

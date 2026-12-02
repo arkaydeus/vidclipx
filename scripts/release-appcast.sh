@@ -10,6 +10,8 @@ BUILD="$5"
 ZIP="$6"
 NOTES="$7"
 APPCAST="$8"
+PUBLIC_KEY="$9"
+VERIFIER="$(dirname "$0")/verify-sparkle-signature.swift"
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -27,7 +29,7 @@ http_status="$(curl -sSL --max-time 60 --output "$APPCAST" --write-out '%{http_c
     fail "could not download $FEED_URL"
 case "$http_status" in
     200)
-        "$SPARKLE_BIN/sign_update" --verify "$APPCAST" ||
+        swift "$VERIFIER" "$PUBLIC_KEY" "$APPCAST" ||
             fail "published appcast has an invalid signature or uses another signing key"
         ;;
     404)
@@ -49,7 +51,7 @@ PREFIX="$REPO_URL/releases/download/v$VERSION/"
     --maximum-versions 0 --maximum-deltas 0 ${NOTES_ARGS[@]+"${NOTES_ARGS[@]}"} \
     -o "$APPCAST" "$UPDATES"
 
-"$SPARKLE_BIN/sign_update" --verify "$APPCAST" || fail "generated appcast signature is invalid"
+swift "$VERIFIER" "$PUBLIC_KEY" "$APPCAST" || fail "generated appcast signature is invalid"
 
 # Select the exact build and URL before verifying the signature of the ZIP we will ship.
 sparkle="namespace-uri()='http://www.andymatuschak.org/xml-namespaces/sparkle'"
@@ -64,4 +66,4 @@ signature="$(xmllint --nonet --xpath "string($enclosure/@*[local-name()='edSigna
 length="$(xmllint --nonet --xpath "string($enclosure/@length)" "$APPCAST")"
 [[ -n "$signature" && "$length" == "$(stat -f %z "$ZIP")" ]] ||
     fail "invalid enclosure signature or length for $VERSION ($BUILD)"
-"$SPARKLE_BIN/sign_update" --verify "$ZIP" "$signature" || fail "update ZIP signature is invalid"
+swift "$VERIFIER" "$PUBLIC_KEY" "$ZIP" "$signature" || fail "update ZIP signature is invalid"
