@@ -248,6 +248,25 @@ final class EditorModel {
 
     func requestFocus() { focusRequest += 1 }
 
+    /// Runs an editor keyboard command. Returns false when no source is open.
+    @discardableResult
+    func perform(_ command: TransportCommand) -> Bool {
+        guard isReady else { return false }
+        switch command {
+        case .togglePlayback: player.togglePlayPause()
+        case .shuttleReverse: player.shuttleReverse()
+        case .stop: player.stop()
+        case .shuttleForward: player.shuttleForward()
+        case let .stepFrames(count): player.step(frames: count)
+        case let .stepSeconds(count): player.step(seconds: count)
+        case .goToStart: player.goToStart()
+        case .goToEnd: player.goToEnd()
+        case .zoomIn: zoom(.zoomIn)
+        case .zoomOut: zoom(.zoomOut)
+        }
+        return true
+    }
+
     /// Quitting stops any ffmpeg/ffprobe run and waits for its partial files to be removed.
     func finishForTermination() async {
         let pending = task

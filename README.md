@@ -28,5 +28,11 @@ External tools (yt-dlp, ffmpeg, ffprobe, Deno) are not bundled. The app download
 versions pinned in `Packages/VidClipXCore/Sources/VidClipXCore/Resources/tools.json`, verifies
 their SHA-256, and installs them into `~/Library/Application Support/VidClipX/tools`.
 
+Opened files are previewed directly when AVFoundation can play them. Otherwise VidClipX
+remuxes them or builds an H.264 preview proxy. Previews, keyframe indexes, waveforms and
+thumbnails are cached in `~/Library/Caches/VidClipX/media`, keyed by the file's path, size and
+modification time. The media integration tests (`make test`, `make test-app`) need the managed
+ffmpeg/ffprobe installed (launch the app once), and are skipped otherwise.
+
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.

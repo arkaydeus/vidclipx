@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AppKit
 import Foundation
 import SwiftUI
 import Synchronization
@@ -158,6 +159,25 @@ import VidClipXCore
         #expect(command("j", "j", .command) == nil)
         #expect(command(.leftArrow, "", .option) == nil)
         #expect(command("x", "x") == nil)
+    }
+
+    @Test func mapsAppKitKeyEvents() throws {
+        func event(_ characters: String, _ flags: NSEvent.ModifierFlags = [], keyCode: UInt16 = 0) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
+            ))
+        }
+        let right = String(UnicodeScalar(UInt16(NSRightArrowFunctionKey))!)
+        let left = String(UnicodeScalar(UInt16(NSLeftArrowFunctionKey))!)
+        let home = String(UnicodeScalar(UInt16(NSHomeFunctionKey))!)
+        #expect(TransportCommand.command(for: try event(right, [.numericPad, .function], keyCode: 124)) == .stepFrames(1))
+        #expect(TransportCommand.command(for: try event(left, [.shift, .numericPad, .function], keyCode: 123)) == .stepSeconds(-1))
+        #expect(TransportCommand.command(for: try event(home, .function, keyCode: 115)) == .goToStart)
+        #expect(TransportCommand.command(for: try event(" ", keyCode: 49)) == .togglePlayback)
+        #expect(TransportCommand.command(for: try event("l", keyCode: 37)) == .shuttleForward)
+        #expect(TransportCommand.command(for: try event("=", .command, keyCode: 24)) == .zoomIn)
+        #expect(TransportCommand.command(for: try event("q", keyCode: 12)) == nil)
     }
 }
 

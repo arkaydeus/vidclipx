@@ -42,6 +42,7 @@ struct TimelineView: NSViewRepresentable {
     let playheadFrame: Int64
     let isPlaying: Bool
     let zoomRequest: EditorModel.ZoomRequest?
+    let onCommand: (TransportCommand) -> Bool
     let onScrub: (TimelineScrub) -> Void
 
     func makeNSView(context: Context) -> TimelineScrollView {
@@ -50,6 +51,7 @@ struct TimelineView: NSViewRepresentable {
 
     func updateNSView(_ view: TimelineScrollView, context: Context) {
         view.canvas.onScrub = onScrub
+        view.canvas.onCommand = onCommand
         view.configure(content: content, thumbnails: thumbnails)
         view.canvas.setWaveform(waveform, loaded: waveformLoaded)
         if let zoomRequest { view.apply(zoomRequest) }
@@ -202,6 +204,7 @@ final class TimelineCanvas: NSView {
     var thumbnails: ThumbnailProvider?
     var pointsPerSecond: CGFloat = 100
     var onScrub: (TimelineScrub) -> Void = { _ in }
+    var onCommand: (TransportCommand) -> Bool = { _ in false }
     private(set) var isScrubbing = false
     private var waveform: WaveformPeaks?
     private var waveformLoaded = false
@@ -438,8 +441,18 @@ final class TimelineCanvas: NSView {
     // MARK: Scrubbing
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    /// Editor keys work while the timeline has focus (after a click).
+    override func keyDown(with event: NSEvent) {
+        guard let command = TransportCommand.command(for: event), onCommand(command) else {
+            super.keyDown(with: event)
+            return
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         isScrubbing = true
         onScrub(.began)
         scrub(to: event)

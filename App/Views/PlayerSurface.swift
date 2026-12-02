@@ -2,26 +2,27 @@
 import AppKit
 import SwiftUI
 
-/// The video picture: an `AVPlayerLayer` with no built-in controls, so keys reach the editor.
+/// The video picture: an `AVPlayerLayer` with no built-in controls. Clicking it gives the
+/// editor keyboard focus, and editor keys pressed while it has focus run transport commands.
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
-    var onClick: () -> Void = {}
+    let onCommand: (TransportCommand) -> Bool
 
     func makeNSView(context: Context) -> PlayerLayerView {
         let view = PlayerLayerView()
         view.playerLayer.player = player
-        view.onClick = onClick
+        view.onCommand = onCommand
         return view
     }
 
     func updateNSView(_ view: PlayerLayerView, context: Context) {
         if view.playerLayer.player !== player { view.playerLayer.player = player }
-        view.onClick = onClick
+        view.onCommand = onCommand
     }
 }
 
 final class PlayerLayerView: NSView {
-    var onClick: () -> Void = {}
+    var onCommand: (TransportCommand) -> Bool = { _ in false }
 
     let playerLayer: AVPlayerLayer = {
         let layer = AVPlayerLayer()
@@ -40,8 +41,17 @@ final class PlayerLayerView: NSView {
 
     override func makeBackingLayer() -> CALayer { playerLayer }
 
+    override var acceptsFirstResponder: Bool { true }
+
     override func mouseDown(with event: NSEvent) {
-        onClick()
+        window?.makeFirstResponder(self)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let command = TransportCommand.command(for: event), onCommand(command) else {
+            super.keyDown(with: event)
+            return
+        }
     }
 
     override func accessibilityRole() -> NSAccessibility.Role? { .image }

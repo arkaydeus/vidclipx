@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VidClipXCore
 
@@ -40,6 +41,26 @@ enum TransportCommand: Equatable {
         default: return nil
         }
     }
+
+    /// The same mapping for key events that reach the AppKit player and timeline views.
+    static func command(for event: NSEvent) -> TransportCommand? {
+        guard event.type == .keyDown else { return nil }
+        let key: KeyEquivalent = switch event.specialKey {
+        case .leftArrow?: .leftArrow
+        case .rightArrow?: .rightArrow
+        case .home?: .home
+        case .end?: .end
+        default: KeyEquivalent(event.charactersIgnoringModifiers?.first ?? "\0")
+        }
+        var modifiers: EventModifiers = []
+        let flags = event.modifierFlags
+        if flags.contains(.shift) { modifiers.insert(.shift) }
+        if flags.contains(.command) { modifiers.insert(.command) }
+        if flags.contains(.option) { modifiers.insert(.option) }
+        if flags.contains(.control) { modifiers.insert(.control) }
+        let characters = flags.contains(.command) ? event.charactersIgnoringModifiers ?? "" : event.characters ?? ""
+        return command(key: key, characters: characters, modifiers: modifiers)
+    }
 }
 
 /// The editor area: empty state, ingest progress, a failure, or the player, transport and timeline.
@@ -65,29 +86,11 @@ struct EditorView: View {
         .focused($isFocused)
         .focusEffectDisabled()
         .onKeyPress { press in
-            guard editor.isReady,
-                  let command = TransportCommand.command(key: press.key, characters: press.characters, modifiers: press.modifiers)
+            guard let command = TransportCommand.command(key: press.key, characters: press.characters, modifiers: press.modifiers)
             else { return .ignored }
-            perform(command)
-            return .handled
+            return editor.perform(command) ? .handled : .ignored
         }
         .onChange(of: editor.focusRequest) { isFocused = true }
-    }
-
-    private func perform(_ command: TransportCommand) {
-        let player = editor.player
-        switch command {
-        case .togglePlayback: player.togglePlayPause()
-        case .shuttleReverse: player.shuttleReverse()
-        case .stop: player.stop()
-        case .shuttleForward: player.shuttleForward()
-        case let .stepFrames(count): player.step(frames: count)
-        case let .stepSeconds(count): player.step(seconds: count)
-        case .goToStart: player.goToStart()
-        case .goToEnd: player.goToEnd()
-        case .zoomIn: editor.zoom(.zoomIn)
-        case .zoomOut: editor.zoom(.zoomOut)
-        }
     }
 }
 
@@ -100,7 +103,7 @@ private struct ReadyEditorView: View {
             ZStack {
                 Color.black
                 if media.info.video != nil {
-                    PlayerSurface(player: editor.player.player) { editor.requestFocus() }
+                    PlayerSurface(player: editor.player.player, onCommand: { editor.perform($0) })
                 } else {
                     Image(systemName: "waveform")
                         .font(.system(size: 64))
@@ -133,11 +136,11 @@ private struct TimelinePane: View {
             waveformLoaded: editor.waveformLoaded,
             playheadFrame: player.currentFrame,
             isPlaying: player.isPlaying,
-            zoomRequest: editor.zoomRequest
+            zoomRequest: editor.zoomRequest,
+            onCommand: { editor.perform($0) }
         ) { scrub in
             switch scrub {
             case .began:
-                editor.requestFocus()
                 player.beginScrubbing()
             case let .moved(frame):
                 player.scrub(toFrame: frame)
@@ -155,14 +158,19 @@ private struct TransportBar: View {
     var body: some View {
         let player = editor.player
         HStack(spacing: 14) {
-            Text(MediaFormatting.timecode(frame: player.currentFrame, rate: player.grid.rate))
-                .font(.system(.body, design: .monospaced))
-                .accessibilityLabel("Playhead")
-                .help("Playhead (hours:minutes:seconds:frames)")
-            Text("/ " + MediaFormatting.timecode(frame: player.lastFrame, rate: player.grid.rate))
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .help("Last frame")
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(MediaFormatting.timecode(frame: player.currentFrame, rate: player.grid.rate))
+                    .font(.system(.body, design: .monospaced))
+                    .accessibilityLabel("Playhead")
+                    .accessibilityValue(MediaFormatting.timecode(frame: player.currentFrame, rate: player.grid.rate))
+                    .help("Playhead (hours:minutes:seconds:frames)")
+                Text("/ " + MediaFormatting.timecode(frame: player.lastFrame, rate: player.grid.rate))
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .help("Last frame")
+            }
+            .lineLimit(1)
+            .fixedSize()
 
             Spacer(minLength: 8)
 
@@ -203,10 +211,10 @@ private struct TransportBar: View {
             .buttonStyle(.borderless)
             .focusable(false)
 
-            Label(media.plan.displayName, systemImage: media.plan.kind == .direct ? "checkmark.seal" : "bolt.horizontal")
-                .font(.caption)
+            Image(systemName: media.plan.kind == .direct ? "checkmark.seal" : "bolt.horizontal")
                 .foregroundStyle(.secondary)
                 .help(previewHelp)
+                .accessibilityLabel(media.plan.displayName)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
