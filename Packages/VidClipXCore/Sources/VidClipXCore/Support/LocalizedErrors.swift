@@ -1,0 +1,18 @@
+import Foundation
+
+// Surface each error's `description` through `localizedDescription` for the UI.
+extension ProcessRunnerError: LocalizedError {
+    public var errorDescription: String? { description }
+}
+
+extension ToolInstallError: LocalizedError {
+    public var errorDescription: String? { description }
+}
+
+extension FileFetcherError: LocalizedError {
+    public var errorDescription: String? { description }
+}
+
+extension YtDlpRelease.ResolveError: LocalizedError {
+    public var errorDescription: String? { description }
+}

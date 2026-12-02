@@ -1,0 +1,260 @@
+# VidClipX — Product & Technical Spec (v1)
+
+Status: draft for review · 2026-12-02
+
+## 1. Summary
+
+VidClipX is a native macOS app for downloading videos (via yt-dlp), cutting them into
+a single clip made of one or more kept ranges, adjusting audio, and exporting as
+H.264 or HEVC using hardware encoding — or passing the original encoded video through
+with frame-accurate "smart render" cuts.
+
+## 2. Platform & distribution
+
+| Item | Decision |
+| --- | --- |
+| Language / UI | Swift 6 (strict concurrency), SwiftUI + Observation, AppKit where needed (player view, timeline) |
+| Minimum OS | macOS 15 |
+| Architecture | Apple Silicon first (arm64); Intel not a v1 target |
+| Distribution | Developer ID signed, notarized, hardened runtime, **not sandboxed** |
+| App name | VidClipX |
+| Bundle ID | TBD |
+
+## 3. External tools (managed, not bundled)
+
+The app never ships third-party binaries. It downloads pinned versions on demand into
+`~/Library/Application Support/VidClipX/tools/<tool>/<version>/` and verifies each
+download against a SHA-256 checksum.
+
+| Tool | Purpose | Source |
+| --- | --- | --- |
+| yt-dlp | Downloading and metadata | Official `yt-dlp_macos` release asset (GitHub); verified against the release's `SHA2-256SUMS` |
+| ffmpeg + ffprobe | Merging and remuxing downloads, proxies, keyframe probing, export | Martin Riedl's static macOS arm64 **release** builds (`ffmpeg.martin-riedl.de`); separate `ffmpeg.zip` and `ffprobe.zip`, each with a published `.sha256` |
+| Deno | JavaScript runtime that yt-dlp needs to solve YouTube challenges | Official `deno-aarch64-apple-darwin.zip` release asset (GitHub), with its `.sha256sum` |
+
+### Initial pins (verified 2026-12-02)
+
+| Tool | Version | URL | SHA-256 |
+| --- | --- | --- | --- |
+| yt-dlp | 2026.11.23 | `https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos` | `57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb` |
+| ffmpeg | 9.1 | `https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip` | `1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1` |
+| ffprobe | 9.1 | `https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip` | `6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd` |
+| Deno | 2.9.8 | `https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip` | `9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e` |
+
+What was checked for each pin:
+- **yt-dlp:** universal binary (arm64 + x86_64), minimum macOS 11, ad-hoc signed.
+- **ffmpeg and ffprobe:** link only system frameworks (no Homebrew or other libraries),
+  minimum macOS 12, signed with a Developer ID (Martin Riedl, KU3N25YGLU) with hardened
+  runtime. They include `h264_videotoolbox`, `hevc_videotoolbox`, `aac_at` and the
+  libdav1d/vp9 decoders, and hardware H.264 and HEVC test encodes produced valid
+  `avc1` and `hvc1` MP4s.
+- **Deno:** signed with a Developer ID (Deno Land Inc., 2H4KBF436B), minimum macOS 12.
+- **Together:** `yt-dlp -J` against a YouTube video, using only these managed tools, returned
+  formats up to 2160p. H.264 (avc1) went up to 1080p; above that only VP9/AV1 were offered.
+- **ffmpeg URL stability:** the provider's versioned URLs include a build timestamp, and its
+  release history goes back to 2022. A 2022 build (5.0) was still downloadable.
+
+### Tool manager behaviour
+- The pins live in a bundled manifest (`tools.json`), which records the tool, version, URL,
+  sha256, archive type and binary path inside the archive.
+- On launch the app checks each tool. Any tool that is missing or fails its checksum is
+  downloaded with progress shown in a first-run or "Tools" sheet. Installs are atomic:
+  download to a temp folder, verify, extract, `chmod +x`, then move into place.
+- The app **always uses its own managed copies**, even when the tool is also on PATH,
+  so behaviour is reproducible.
+- Settings → Tools shows the installed versions. You can override the yt-dlp version,
+  because YouTube changes often break older releases. A custom version is checked
+  against that release's `SHA2-256SUMS`. The bundled default can be restored at any time.
+- yt-dlp is always invoked with `--ffmpeg-location <managed>` and
+  `--no-js-runtimes --js-runtimes deno:<managed path>`, so whatever happens to be
+  installed on the system never changes which tools are used.
+- Installed versions stay available so another window or app instance can keep
+  using its pinned path.
+
+> JS runtime: **Deno** (decided). yt-dlp (checked against 2026.10.26) supports deno, node,
+> quickjs and bun. Deno is enabled by default and has the highest priority.
+
+## 4. Features (v1)
+
+### 4.1 Download
+- Paste a URL, or drop one on the window.
+- The app fetches metadata (`yt-dlp -J`) and shows the title, thumbnail, duration and a
+  **quality picker** built from the formats that are actually available
+  (e.g. 2160p / 1440p / 1080p / 720p / 480p / audio-only, plus "Best").
+- Format preference at the chosen height: **H.264 > HEVC > anything else**, so the result
+  can be previewed natively whenever possible. The audio preference is m4a/AAC > opus.
+  The generated selector looks roughly like this:
+  `bv*[height<=H][vcodec^=avc1]+ba[ext=m4a] / bv*[height<=H][vcodec^=hvc1]+ba / bv*[height<=H]+ba / b`
+- The picker labels each quality with the codec it will get, e.g. "1080p · H.264" or
+  "2160p · VP9 (needs preview proxy)".
+- Progress (percent, speed, ETA) is parsed from `--newline --progress-template`. Downloads
+  can be cancelled (SIGTERM, then SIGKILL).
+- Output goes into a library folder that you can change in Settings.
+- Errors from yt-dlp are shown verbatim, with a hint to update yt-dlp when the failure
+  looks like an extractor breakage.
+
+### 4.2 Open local files
+- File → Open, drag-and-drop onto the window, and recent files.
+
+### 4.3 Media ingest & preview proxy
+- Files AVFoundation can play (H.264/HEVC in MP4 or MOV) are previewed directly.
+- H.264/HEVC inside MKV or WebM is losslessly **remuxed** to MP4.
+- Anything else (VP9, AV1 and so on) gets a **hardware-encoded H.264 preview proxy**
+  (`h264_videotoolbox`). The original is always kept, and export always reads from it.
+- Ingest also probes the original with ffprobe: streams, frame rate, duration and the
+  **keyframe index**, which the timeline and smart render use.
+
+### 4.4 Player, scrubbing & timeline
+- AVPlayer-based preview with frame-accurate seeking while paused and coalesced seeks
+  while dragging.
+- Transport: play/pause (space), J/K/L shuttle (repeat to go faster), ←/→ to step one
+  frame, ⇧←/⇧→ to step one second, Home/End.
+- Timeline contents:
+  - a filmstrip of thumbnails (`AVAssetImageGenerator`, cached),
+  - an audio waveform (peaks from `AVAssetReader`, cached to disk per source),
+  - keyframe tick marks (from the ffprobe index),
+  - keep-ranges drawn as handles you can drag, which snap to frames,
+  - zoom (pinch, ⌘+/⌘−) and scroll.
+- Two preview modes: **Source**, which plays the whole file, and **Edited**, which plays
+  only the kept ranges with the audio adjustments, built from an `AVMutableComposition`
+  plus an `AVAudioMix`.
+
+### 4.5 Cutting
+- Mark **one or more keep-ranges**. Export joins them in timeline order into one file.
+- I sets the in point and O sets the out point; together they add a range. You can also
+  split at the playhead, delete a range, and drag range edges.
+- Ranges may not overlap, and the edit model normalizes them.
+- Undo/redo for every edit through `UndoManager`.
+
+### 4.6 Audio
+- **Master gain**, from −∞ to +12 dB, with a level meter during playback.
+- **Per-range gain**, in dB.
+- **Fades at range edges**: fade-in and fade-out with an adjustable length (default 20 ms)
+  so joins don't click. Each range can override the global default.
+- Waveform display (see 4.4).
+- Planned for v2: loudness normalization (EBU R128 / target LUFS).
+
+### 4.7 Export
+| Mode | Video | Audio |
+| --- | --- | --- |
+| **H.264** | Hardware `h264_videotoolbox` | AAC |
+| **HEVC** | Hardware `hevc_videotoolbox`, tagged `hvc1` for Apple compatibility | AAC |
+| **Passthrough (smart render)** | Copies the original stream and re-encodes only near cut points (see §6) | Copied when there are no audio adjustments, otherwise AAC |
+
+- Re-encode options: resolution (Source / 2160 / 1440 / 1080 / 720), quality as either
+  constant quality (VideoToolbox `-q:v`) or a target bitrate, and frame rate (Source by default).
+- Container: MP4 by default; MOV is optional.
+- Passthrough is only offered when the source video codec is H.264 or HEVC. Otherwise it
+  is shown disabled with the reason.
+- Export runs in the background with progress parsed from ffmpeg `-progress pipe:1`, can be
+  cancelled, and offers "Reveal in Finder" when it finishes.
+
+### 4.8 Projects
+- Save and restore a `.vidclipx` project: a JSON file holding a reference to the source
+  file (bookmark data plus path), the ranges, audio settings and export settings.
+- If the source file has moved, the app asks you to relink it.
+
+## 5. Architecture
+
+```mermaid
+flowchart LR
+  UI[SwiftUI views<br/>Library · Editor · Export · Settings] --> VM[@Observable models]
+  VM --> Core[VidClipXCore package]
+  Core --> TM[ToolManager]
+  Core --> DL[Downloader<br/>yt-dlp]
+  Core --> ING[Ingest<br/>ffprobe · remux · proxy]
+  Core --> ED[EditModel<br/>ranges · audio]
+  Core --> PRV[PreviewBuilder<br/>AVComposition + AudioMix]
+  Core --> EXP[ExportEngine<br/>ffmpeg planner + runner]
+  TM & DL & ING & EXP --> PR[ProcessRunner<br/>async lines · cancel]
+```
+
+- **Project layout:** an Xcode app target (UI, signing) plus a local Swift package,
+  `VidClipXCore`, that holds all logic that doesn't need a UI, so it can be unit-tested
+  with `swift test`.
+- **Time model:** all times are stored as rational `CMTime` (value/timescale) and snapped to
+  the source frame grid. Floating-point seconds are never used for edit points.
+- **ProcessRunner:** an `async` wrapper around `Process` that streams stdout and stderr lines
+  as `AsyncStream`, supports cancellation (SIGTERM → grace period → SIGKILL), and captures
+  logs for diagnostics.
+- **Export is ffmpeg-based for every mode.** This handles sources AVFoundation can't read
+  (VP9/AV1 originals) and keeps a single pipeline. AVFoundation is used only for preview,
+  thumbnails and the waveform.
+  - The re-encode path uses `filter_complex`: per-range `trim`/`atrim`, `volume` and
+    `afade`, then `concat`, then the VideoToolbox encoder.
+- **Caches** (proxies, waveforms, thumbnails, keyframe indexes) live in
+  `~/Library/Caches/VidClipX`, keyed by a hash of the source file's path, size and mtime.
+
+## 6. Smart render (passthrough) design
+
+For each keep-range `[a, b]`, using the keyframe index:
+
+1. `K1` is the first keyframe at or after `a`, and `Kn` is the last keyframe at or before `b`.
+2. Head `[a, K1)`: re-encode with VideoToolbox, matching the source codec, profile, level,
+   resolution, pixel format, colour tags and frame rate.
+3. Middle `[K1, Kn)`: stream copy.
+4. Tail `[Kn, b]`: re-encode, matched the same way.
+5. Edge cases: if `a` is a keyframe there is no head. If the range has no keyframe inside it,
+   the whole range is re-encoded.
+6. All segments are joined with the concat demuxer (`-c copy`). Audio is handled separately:
+   either cut-and-copied, or re-encoded once over the joined timeline when gain or fades apply.
+
+**Known risk:** a re-encoded segment's SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) can differ from
+the copied segment's. Some players fail or glitch when parameter sets change mid-stream.
+
+Mitigations, in order:
+1. Match the encoder parameters closely.
+2. Join through an Annex-B / MPEG-TS intermediate so the parameter sets are carried in-band,
+   then remux to MP4.
+3. Validate the output with ffprobe after export.
+4. If validation fails, offer **Snap to keyframes** (lossless, cuts move to keyframes) or a
+   **full re-encode**.
+
+This is the riskiest component. It gets its own milestone and test corpus.
+
+## 7. UI outline
+
+- **Window:** a sidebar (Library: downloads and recent projects) next to the editor
+  (player, transport and timeline) and an inspector (range list, gains, fades).
+- **Toolbar:** a URL field + Download, Source/Edited toggle, and Export.
+- **Sheets:** Download (metadata + quality picker), Export (mode, codec, resolution,
+  quality, destination), Tools (first-run install / status).
+- **Settings:** library folder, default quality, default export preset, fade length,
+  tool versions.
+
+## 8. Milestones
+
+| # | Milestone | Done when |
+| --- | --- | --- |
+| M0 | Scaffold: Xcode app + `VidClipXCore`, ProcessRunner, ToolManager (yt-dlp, ffmpeg/ffprobe, deno) with checksum-verified installs | A clean machine reaches "tools ready" from first launch |
+| M1 | Download: metadata, quality picker, progress, cancel | A YouTube URL downloads at the chosen quality into the library |
+| M2 | Ingest + preview: open local files, remux/proxy, player, scrubbing, filmstrip, waveform, keyframe index | Any downloaded or local file previews and scrubs smoothly |
+| M3 | Editing: ranges, I/O, split, undo, Edited preview, master/per-range gain, fades | The edited preview matches the intended output |
+| M4 | Export (re-encode): H.264/HEVC with VideoToolbox, presets, progress | A multi-range export plays correctly in QuickTime and the browser |
+| M5 | Export (smart render): planner, segment render, concat, validation, fallbacks | Frame-accurate passthrough passes the test corpus |
+| M6 | Projects, settings polish, signing + notarization pipeline | A notarized build launches on a second Mac |
+
+## 9. Testing
+
+- **Unit tests** (`VidClipXCore`): format-selector generation, yt-dlp/ffmpeg progress parsing,
+  range normalization, ffmpeg argument building, smart-render segment planning, and the
+  manifest/checksum logic.
+- **Integration tests:** synthetic sources generated with ffmpeg (`testsrc2` plus a sine
+  tone) in H.264, HEVC and VP9, with known GOP sizes. Exports are checked with ffprobe for
+  duration (±1 frame), frame count, codec tags and A/V sync. A frame-hash comparison at cut
+  boundaries checks frame accuracy.
+- **Manual checks:** real downloads (YouTube and one or two other sites) and playback in
+  QuickTime, Safari and Chrome.
+
+## 10. Out of scope for v1 (candidates for v2)
+
+Loudness normalization · download queue and playlists · browser cookies for logged-in
+content · separate-file-per-range export · ProRes · crop/resize/rotate · subtitles ·
+multiple audio tracks · Intel builds.
+
+## 11. Open items
+
+- **Bundle identifier and signing team.**
+- **ffmpeg provider risk:** martin-riedl.de is run by one person. If it disappears, the fallback
+  is to mirror the pinned zips to our own GitHub release. Only the manifest URLs would change;
+  the checksums stay the same.
