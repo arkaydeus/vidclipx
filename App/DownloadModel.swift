@@ -11,6 +11,7 @@ final class DownloadModel {
         case fetchingMetadata(URL)
         case choosing(Choice)
         case downloading(ActiveDownload)
+        case finalizing(ActiveDownload)
         /// Cancel was requested; waiting for yt-dlp to exit and partial files to be removed.
         case cancelling(ActiveDownload)
     }
@@ -62,34 +63,48 @@ final class DownloadModel {
     }
 
     private(set) var phase: Phase = .idle
-    private(set) var error: PresentedError?
+    private var errors: [PresentedError] = []
+    var error: PresentedError? { errors.first }
     var conflict: Conflict?
     /// Starts once the running download ends ("Wait" in the conflict alert).
     private(set) var queuedURL: URL?
 
     private let settings: DownloadSettingsModel
     private let library: LibraryModel
+    private let fetch: @Sendable (Downloader, URL) async throws -> VideoMetadata
     private let makeDownloader: @MainActor () throws -> Downloader?
     private var task: Task<Void, Never>?
+    private var fetchID: UUID?
+    private var isTerminating = false
+
+    var hasPendingTask: Bool { task != nil }
 
     init(
         settings: DownloadSettingsModel, library: LibraryModel,
+        fetch: @escaping @Sendable (Downloader, URL) async throws -> VideoMetadata = {
+            try await $0.fetchMetadata(for: $1)
+        },
         makeDownloader: @escaping @MainActor () throws -> Downloader?
     ) {
         self.settings = settings
         self.library = library
         self.makeDownloader = makeDownloader
+        self.fetch = fetch
     }
 
     var activeDownload: ActiveDownload? {
         switch phase {
-        case let .downloading(download), let .cancelling(download): download
+        case let .downloading(download), let .finalizing(download), let .cancelling(download): download
         default: nil
         }
     }
 
     var isCancelling: Bool {
         if case .cancelling = phase { true } else { false }
+    }
+
+    var canCancelDownload: Bool {
+        if case .downloading = phase { true } else { false }
     }
 
     var sheet: Sheet? {
@@ -103,7 +118,7 @@ final class DownloadModel {
     /// Clears an error, or backs out of the Download sheet.
     func dismissSheet() {
         if error != nil {
-            error = nil
+            errors.removeFirst()
         } else {
             cancelChoice()
         }
@@ -128,13 +143,11 @@ final class DownloadModel {
     /// A URL was pasted or dropped. Never runs two downloads at once: while one is running,
     /// the user is asked whether to cancel it or wait.
     func request(_ url: URL) {
+        guard !isTerminating else { return }
         switch phase {
-        case .idle:
+        case .idle, .fetchingMetadata, .choosing:
             fetchMetadata(url)
-        case .fetchingMetadata, .choosing:
-            task?.cancel()
-            fetchMetadata(url)
-        case let .downloading(current), let .cancelling(current):
+        case let .downloading(current), let .finalizing(current), let .cancelling(current):
             conflict = Conflict(url: url, currentTitle: current.title)
         }
     }
@@ -144,7 +157,7 @@ final class DownloadModel {
         guard let conflict else { return }
         self.conflict = nil
         guard activeDownload != nil else {
-            fetchMetadata(conflict.url)
+            request(conflict.url)
             return
         }
         queuedURL = conflict.url
@@ -161,7 +174,6 @@ final class DownloadModel {
         switch phase {
         case .fetchingMetadata, .choosing:
             task?.cancel()
-            task = nil
             phase = .idle
         default:
             break
@@ -171,43 +183,63 @@ final class DownloadModel {
     // MARK: Metadata
 
     private func fetchMetadata(_ url: URL) {
+        let previous = task
+        previous?.cancel()
         let downloader: Downloader
         do {
             guard let made = try makeDownloader() else {
-                present(PresentedError(
-                    title: "Tools aren’t ready",
-                    message: "VidClipX needs its managed tools before it can download. Install them in Settings → Tools."
-                ))
+                phase = .idle
+                present(Self.toolsNotReady)
                 return
             }
             downloader = made
         } catch {
+            phase = .idle
             present(PresentedError(title: "Couldn’t prepare yt-dlp", message: error.localizedDescription))
             return
         }
+
+        let id = UUID()
+        fetchID = id
         phase = .fetchingMetadata(url)
         task = Task {
+            // A replacement waits for the cancelled subprocess to be reaped.
+            await previous?.value
+            guard fetchID == id, !Task.isCancelled else {
+                if fetchID == id { finishFetch() }
+                return
+            }
+            defer { if fetchID == id { finishFetch() } }
+
             do {
-                let metadata = try await downloader.fetchMetadata(for: url)
-                guard phase == .fetchingMetadata(url) else { return }
+                let metadata = try await fetch(downloader, url)
+                guard fetchID == id, !Task.isCancelled else { return }
                 let options = QualityPlanner.options(for: metadata)
                 let selected = QualityPlanner.defaultOption(in: options, preferred: settings.defaultQuality)
                 phase = .choosing(Choice(url: url, metadata: metadata, options: options, selectedID: selected?.id))
             } catch {
-                guard phase == .fetchingMetadata(url), !(error is CancellationError) else { return }
+                guard fetchID == id, !Task.isCancelled, !(error is CancellationError) else { return }
                 phase = .idle
                 present(Self.presentable(error, title: "Couldn’t get video info"))
             }
         }
     }
 
+    private func finishFetch() {
+        fetchID = nil
+        task = nil
+    }
+
     // MARK: Downloading
 
     func startDownload() {
-        guard case let .choosing(choice) = phase, let option = choice.selectedOption else { return }
+        guard !isTerminating, case let .choosing(choice) = phase, let option = choice.selectedOption else { return }
         let downloader: Downloader
         do {
-            guard let made = try makeDownloader() else { return }
+            guard let made = try makeDownloader() else {
+                present(Self.toolsNotReady)
+                return
+            }
             downloader = made
         } catch {
             phase = .idle
@@ -215,8 +247,8 @@ final class DownloadModel {
             return
         }
         let request = DownloadRequest(
-            url: choice.url, videoID: choice.metadata.id,
-            formatSelector: option.formatSelector, libraryFolder: settings.libraryFolder
+            url: choice.url, videoID: choice.metadata.id, title: choice.metadata.title,
+            formatSelector: option.formatSelector, extractAudio: option.extractAudio, libraryFolder: settings.libraryFolder
         )
         phase = .downloading(ActiveDownload(
             url: choice.url, title: choice.metadata.title, thumbnail: choice.metadata.thumbnail,
@@ -232,14 +264,14 @@ final class DownloadModel {
         task?.cancel()
     }
 
-    private func run(_ downloader: Downloader, _ request: DownloadRequest) async {
+    private func run(_ downloader: Downloader, _ downloadRequest: DownloadRequest) async {
         let (updates, continuation) = AsyncStream.makeStream(
             of: DownloadProgress.self, bufferingPolicy: .bufferingNewest(1)
         )
         async let observing: Void = observe(updates)
         let outcome: Result<URL, any Error>
         do {
-            outcome = .success(try await downloader.download(request) { @Sendable update in
+            outcome = .success(try await downloader.download(downloadRequest) { @Sendable update in
                 continuation.yield(update)
             })
         } catch {
@@ -248,21 +280,36 @@ final class DownloadModel {
         continuation.finish()
         await observing
 
-        phase = .idle
-        task = nil
         switch outcome {
         case let .success(file):
-            await library.refresh()
-            library.select(fileNamed: file.lastPathComponent)
+            if let download = activeDownload { phase = .finalizing(download) }
+            if !isTerminating {
+                await library.refresh()
+                if library.folder == downloadRequest.libraryFolder {
+                    library.select(fileNamed: file.lastPathComponent)
+                }
+            }
         case .failure(is CancellationError):
             break
         case let .failure(error):
             present(Self.presentable(error, title: "Download failed"))
         }
+        phase = .idle
+        task = nil
         if let next = queuedURL {
             queuedURL = nil
-            fetchMetadata(next)
+            request(next)
         }
+    }
+
+    /// Quitting waits for the downloader to reap its process and remove its staging files.
+    func finishForTermination() async {
+        isTerminating = true
+        queuedURL = nil
+        conflict = nil
+        cancelDownload()
+        task?.cancel()
+        await task?.value
     }
 
     private func observe(_ updates: AsyncStream<DownloadProgress>) async {
@@ -275,7 +322,12 @@ final class DownloadModel {
 
     // MARK: Errors
 
-    private func present(_ error: PresentedError) { self.error = error }
+    private static var toolsNotReady: PresentedError { PresentedError(
+        title: "Tools aren’t ready",
+        message: "VidClipX needs its managed tools before it can download. Install them in Settings → Tools."
+    ) }
+
+    private func present(_ error: PresentedError) { errors.append(error) }
 
     static func presentable(_ error: any Error, title: String) -> PresentedError {
         if case let .ytDlpFailed(failure) = error as? DownloadError {

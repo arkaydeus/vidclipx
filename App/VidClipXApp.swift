@@ -1,8 +1,10 @@
+import AppKit
 import SwiftUI
 import VidClipXCore
 
 @main
 struct VidClipXApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: DownloadTerminationDelegate
     @State private var tools: ToolsModel
     @State private var settings: DownloadSettingsModel
     @State private var library: LibraryModel
@@ -16,7 +18,12 @@ struct VidClipXApp: App {
         _settings = State(initialValue: settings)
         _library = State(initialValue: library)
         _downloads = State(initialValue: DownloadModel(settings: settings, library: library) {
-            try tools.paths.map { Downloader(tools: try YtDlpTools.managed($0)) }
+            guard let paths = tools.paths,
+                  [paths.ytDlp, paths.ffmpeg, paths.ffprobe, paths.deno].allSatisfy({
+                      FileManager.default.isExecutableFile(atPath: $0.path)
+                  })
+            else { return nil }
+            return Downloader(tools: try YtDlpTools.managed(paths))
         })
     }
 
@@ -27,6 +34,11 @@ struct VidClipXApp: App {
                 .environment(settings)
                 .environment(library)
                 .environment(downloads)
+                .onAppear { delegate.downloads = downloads }
+                .task {
+                    let folder = settings.libraryFolder
+                    await Task.detached(priority: .utility) { Downloader.removeStaleDownloads(in: folder) }.value
+                }
         }
         .defaultSize(width: 1100, height: 700)
 
@@ -35,5 +47,23 @@ struct VidClipXApp: App {
                 .environment(tools)
                 .environment(settings)
         }
+    }
+}
+
+
+@MainActor
+private final class DownloadTerminationDelegate: NSObject, NSApplicationDelegate {
+    weak var downloads: DownloadModel?
+    private var isWaiting = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isWaiting { return .terminateLater }
+        guard let downloads, downloads.hasPendingTask else { return .terminateNow }
+        isWaiting = true
+        Task {
+            await downloads.finishForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

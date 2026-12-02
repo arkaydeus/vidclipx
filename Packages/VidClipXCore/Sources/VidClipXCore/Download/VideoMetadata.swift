@@ -10,11 +10,14 @@ public struct VideoMetadata: Sendable, Hashable, Decodable {
     public var webpageURL: URL?
     public var uploader: String?
     public var extractor: String?
+    /// The tracks selected by the same Best selector used for downloads.
+    public var selectedFormats: [VideoFormat]
     public var formats: [VideoFormat]
 
     public init(
         id: String, title: String, duration: Double? = nil, thumbnail: URL? = nil,
-        webpageURL: URL? = nil, uploader: String? = nil, extractor: String? = nil, formats: [VideoFormat] = []
+        webpageURL: URL? = nil, uploader: String? = nil, extractor: String? = nil, formats: [VideoFormat] = [],
+        selectedFormats: [VideoFormat] = []
     ) {
         self.id = id
         self.title = title
@@ -24,12 +27,14 @@ public struct VideoMetadata: Sendable, Hashable, Decodable {
         self.uploader = uploader
         self.extractor = extractor
         self.formats = formats
+        self.selectedFormats = selectedFormats
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, duration, thumbnail, uploader, formats, type = "_type"
         case webpageURL = "webpage_url"
         case extractor = "extractor_key"
+        case requestedFormats = "requested_formats"
     }
 
     public enum DecodeError: Error, Sendable, Hashable, CustomStringConvertible {
@@ -61,6 +66,12 @@ public struct VideoMetadata: Sendable, Hashable, Decodable {
         // Skip individual formats that fail to decode rather than rejecting the whole video.
         let lenient = (try? container.decodeIfPresent([Lenient<VideoFormat>].self, forKey: .formats)) ?? []
         formats = lenient.compactMap(\.value)
+        let requested = (try? container.decodeIfPresent([Lenient<VideoFormat>].self, forKey: .requestedFormats)) ?? []
+        if requested.isEmpty, let single = try? VideoFormat(from: decoder) {
+            selectedFormats = [single]
+        } else {
+            selectedFormats = requested.compactMap(\.value)
+        }
     }
 
     /// Decodes `yt-dlp -J` output.
@@ -142,7 +153,11 @@ public struct VideoFormat: Sendable, Hashable, Decodable {
     public var isVideoOnly: Bool { hasVideo && acodec == "none" }
     public var videoCodec: VideoCodec? { hasVideo ? VideoCodec(ytDlpCodec: vcodec) : nil }
     public var audioCodec: AudioCodec? { hasAudio ? AudioCodec(ytDlpCodec: acodec, ext: ext) : nil }
-    public var approximateSize: Int64? { filesize ?? filesizeApprox }
+    public var approximateSize: Int64? {
+        if let filesize, filesize >= 0 { return filesize }
+        if let filesizeApprox, filesizeApprox >= 0 { return filesizeApprox }
+        return nil
+    }
 }
 
 /// Decodes `T`, or records `nil` instead of failing the surrounding array.

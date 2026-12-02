@@ -86,23 +86,19 @@ What was checked for each pin:
 - The app fetches metadata (`yt-dlp -J`) and shows the title, thumbnail, duration and a
   **quality picker** built from the formats that are actually available
   (e.g. 2160p / 1440p / 1080p / 720p / 480p / audio-only, plus "Best").
-- Format preference at the chosen height: **H.264 > HEVC > anything else**, so the result
-  can be previewed natively whenever possible. The audio preference is m4a/AAC > opus.
-  The generated selector looks roughly like this:
-  `bv*[height<=H][vcodec^=avc1]+ba[ext=m4a] / bv*[height<=H][vcodec^=hvc1]+ba / bv*[height<=H]+ba / b`
-  The codec preference is applied first at exactly the chosen height (the picker only offers
-  heights the video has), then the `height<=H` chain above follows as a fallback. Without
-  the exact-height step, choosing 2160p on a YouTube video whose H.264 stops at 1080p
-  would silently download 1080p (see docs/DECISIONS.md).
-- The picker labels each quality with the codec it will get, e.g. "1080p · H.264" or
-  "2160p · VP9 (needs preview proxy)".
+- A chosen height is a cap. At or below it the codec preference is **H.264 > HEVC >
+  anything else**, including combined streams. For separate audio, prefer m4a, then AAC
+  in another container, then the best remaining audio.
+- The picker shows the codec and actual height, with the cap included when it differs
+  (e.g. "2160p max · 1080p · H.264"). Best uses yt-dlp's own selected tracks. Audio only
+  uses a separate audio stream when available and extracts audio from a combined stream otherwise.
 - Progress (percent, speed, ETA) is parsed from `--newline --progress-template`. Downloads
   can be cancelled (SIGTERM, then SIGKILL).
 - Output goes into a library folder that you can change in Settings (default
   `~/Movies/VidClipX`), named `<title> [<id>].<ext>`, with yt-dlp's info JSON and a jpg
-  thumbnail beside it. Partial files are kept in a hidden `.vidclipx-partial` folder inside
-  the library until yt-dlp moves the finished file into place, and are removed on cancel
-  or failure.
+  thumbnail beside it. All job files stay in a private directory under `.vidclipx-partial`
+  until yt-dlp succeeds. VidClipX publishes the validated output with its sidecars, and
+  removes the job directory on completion, cancellation or failure.
 - Errors from yt-dlp are shown verbatim, with a hint to update yt-dlp when the failure
   looks like an extractor breakage.
 
@@ -301,9 +297,11 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
 
 ### Download (M1)
 - **Default library folder:** `~/Movies/VidClipX`, changeable in Settings.
-- **File names:** `<title> [<id>].<ext>` (output template `%(title)s [%(id)s].%(ext)s` in the
-  library folder), with `--write-info-json` and `--write-thumbnail` (thumbnail converted to
-  jpg) so the sidebar can show title, thumbnail and duration without fetching again.
+- **File names.** VidClipX publishes `<title> [<id>].<ext>`, with info JSON and a JPG
+  thumbnail beside it when available. Titles are capped at 200 bytes after normalization
+  and shortened further when needed to fit the volume's filename limit, usually 255 bytes.
+  Long or sanitized IDs get a hash suffix, and repeat downloads get a numbered suffix
+  after the title so existing files are preserved.
 - **Merge container:** MP4 when the chosen streams allow it, otherwise MKV
   (`--merge-output-format mp4/mkv`).
 - **Default download quality:** 1080p, changeable in Settings.

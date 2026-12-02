@@ -4,7 +4,7 @@ import Foundation
 public enum DownloadQuality: Sendable, Hashable, RawRepresentable, Codable {
     /// yt-dlp's own best pick, whatever the codec.
     case best
-    /// The best stream at this height (a picker entry), falling back to anything at or below it.
+    /// A video height ceiling (a picker entry).
     case height(Int)
     case audioOnly
 
@@ -41,38 +41,30 @@ public enum DownloadQuality: Sendable, Hashable, RawRepresentable, Codable {
     }
 }
 
-/// yt-dlp `-f` format selectors (spec §4.1).
-///
-/// For a chosen height `H` the preference is H.264 > HEVC > anything else, and m4a/AAC audio
-/// over opus. The codec preference is applied first *at exactly* `H` (the picker only offers
-/// heights the video actually has), so choosing 2160p on a video whose H.264 stops at 1080p
-/// gets 2160p VP9 as labelled, rather than silently dropping to 1080p. Then the spec's
-/// `height<=H` chain follows as a fallback in case the formats changed between the metadata
-/// fetch and the download.
+/// yt-dlp format selectors. Each codec tier applies to all video at or below the cap.
 public enum FormatSelector {
-    static let h264 = "[vcodec~='^(avc|h264)']"
-    static let hevc = "[vcodec~='^(hvc1|hev1|hevc|h265)']"
+    static let codecTiers: [(VideoCodec?, String)] = [
+        (.h264, "[vcodec~='(?i)^(avc|h264)']"),
+        (.hevc, "[vcodec~='(?i)^(hvc1|hev1|hevc|h265)']"),
+        (nil, ""),
+    ]
+    static let aac = "[acodec~='(?i)^(mp4a|aac)']"
+    static let separateAudio = ["ba[ext=m4a]", "ba" + aac, "ba"]
 
-    /// `bv*[height=H][vcodec~=h264]+ba[ext=m4a] / … / bv*[height<=H]+ba / b[height<=H] / b`
     public static func forHeight(_ height: Int) -> String {
-        let exact = "[height=\(height)]"
-        let atMost = "[height<=\(height)]"
-        var alternatives: [String] = []
-        for scope in [exact, atMost] {
-            for codec in [h264, hevc, ""] {
-                alternatives.append("bv*\(scope)\(codec)+ba[ext=m4a]")
-                alternatives.append("bv*\(scope)\(codec)+ba")
-            }
+        let cap = "[height<=\(height)]"
+        let videoWithAudio = codecTiers.flatMap { _, codec in
+            ["bv*\(cap)\(codec)+(\(audioOnly))", "b\(cap)\(codec)"]
         }
-        alternatives.append("b\(atMost)")
-        alternatives.append("b")
-        return alternatives.joined(separator: "/")
+        let silentVideo = codecTiers.map { _, codec in "bv\(cap)\(codec)" }
+        return (videoWithAudio + silentVideo).joined(separator: "/")
     }
 
-    /// m4a/AAC first, then the best audio (usually opus).
-    public static let audioOnly = "ba[ext=m4a]/ba[acodec^=mp4a]/ba"
+    /// Prefer m4a, then AAC in other containers, then the best separate audio.
+    public static let audioOnly = separateAudio.joined(separator: "/")
+    static let combinedAudio = "b\(aac)/b"
 
-    /// yt-dlp's default: the best video plus the best audio, or the best combined format.
+    /// yt-dlp's best video plus audio, or the best combined format.
     public static let best = "bv*+ba/b"
 
     public static func selector(for quality: DownloadQuality) -> String {
@@ -92,6 +84,7 @@ public struct QualityOption: Sendable, Hashable, Identifiable {
     public var predictedAudioCodec: AudioCodec?
     public var estimatedSize: Int64?
     public var formatSelector: String
+    public var extractAudio = false
 
     public var id: String { quality.rawValue }
     public var videoCodec: VideoCodec? { predictedVideo?.videoCodec }
@@ -102,10 +95,13 @@ public struct QualityOption: Sendable, Hashable, Identifiable {
         let proxy = needsPreviewProxy ? " (needs preview proxy)" : ""
         switch quality {
         case .audioOnly:
-            return "Audio only · " + (predictedAudioCodec ?? .unknown).displayName
+            return predictedAudioCodec.map { "Audio only · " + $0.displayName } ?? "Audio only"
         case .height:
             let codec = videoCodec?.displayName ?? "Unknown codec"
-            return "\(resolutionLabel) · \(codec)\(proxy)"
+            let cap = if case let .height(height) = quality, predictedVideo?.height != height {
+                "\(height)p max · "
+            } else { "" }
+            return "\(cap)\(resolutionLabel) · \(codec)\(proxy)"
         case .best:
             guard let videoCodec else { return "Best" }
             let resolution = predictedVideo?.height == nil ? "" : "\(resolutionLabel) "
@@ -114,33 +110,57 @@ public struct QualityOption: Sendable, Hashable, Identifiable {
     }
 
     private var resolutionLabel: String {
-        let height = if case let .height(height) = quality { height } else { predictedVideo?.height ?? 0 }
-        let fps = predictedVideo?.fps.map { $0 >= 48 ? String(Int($0.rounded())) : "" } ?? ""
+        let height = predictedVideo?.height ?? 0
+        let fps = predictedVideo?.fps.flatMap { $0 >= 48 ? Int(exactly: $0.rounded()) : nil }
+            .map(String.init) ?? ""
         return "\(height)p\(fps)"
     }
 }
 
 /// Builds the quality picker from the formats a video actually has.
 public enum QualityPlanner {
-    /// Best first, then every available height (highest first), then audio-only when the
-    /// site offers separate audio.
+    /// Best first, followed by height ceilings and an audio option when audio is available.
+    /// yt-dlp supplies formats sorted worst to best, so each tier takes its last match.
     public static func options(for metadata: VideoMetadata) -> [QualityOption] {
-        let formats = metadata.formats
-        let video = formats.filter { $0.hasVideo && $0.height != nil }
-        let heights = Set(video.compactMap(\.height)).sorted(by: >)
-        var options: [QualityOption] = []
+        let video = metadata.formats.filter(\.hasVideo)
+        let separateAudio = metadata.formats.filter(\.isAudioOnly)
+        let preferredAudio = separateAudio.last { $0.ext == "m4a" }
+            ?? separateAudio.last { $0.audioCodec == .aac }
+            ?? separateAudio.last
+        let selected = metadata.selectedFormats
+        let bestAudio = selected.last(where: \.hasAudio) ?? separateAudio.last
+        let bestVideo = if selected.isEmpty {
+            separateAudio.isEmpty ? video.last(where: \.hasAudio) : video.last
+        } else {
+            selected.last(where: \.hasVideo)
+        }
+        var options = [option(.best, video: bestVideo, audio: bestAudio, selector: FormatSelector.best)]
 
-        let bestVideo = video.max { ytDlpRank($0).lexicographicallyPrecedes(ytDlpRank($1)) }
-        options.append(option(.best, video: bestVideo, formats: formats))
-
-        for height in heights {
-            let candidates = video.filter { $0.height == height }
-            let pick = candidates.max { preferenceRank($0).lexicographicallyPrecedes(preferenceRank($1)) }
-            options.append(option(.height(height), video: pick, formats: formats))
+        for height in Set(video.compactMap(\.height).filter { $0 > 0 }).sorted(by: >) {
+            let candidates = video.filter { ($0.height ?? .max) <= height }
+            let tiers = FormatSelector.codecTiers.map { codec, _ in
+                candidates.filter { codec == nil || $0.videoCodec == codec }
+            }
+            let withAudio = tiers.lazy.compactMap { tier in
+                preferredAudio == nil ? tier.last(where: \.hasAudio) : tier.last
+            }.first
+            let pick = withAudio ?? tiers.lazy.compactMap { $0.last(where: \.isVideoOnly) }.first
+            guard let pick else { continue }
+            options.append(option(.height(height), video: pick, audio: preferredAudio, selector: FormatSelector.forHeight(height)))
         }
 
-        if formats.contains(where: \.isAudioOnly) {
-            options.append(option(.audioOnly, video: nil, formats: formats))
+        if let audio = preferredAudio {
+            options.append(option(.audioOnly, video: nil, audio: audio, selector: FormatSelector.audioOnly))
+        } else if let combined = video.last(where: { $0.audioCodec == .aac }) ?? video.last(where: \.hasAudio) {
+            var extracted = option(.audioOnly, video: nil, audio: combined, selector: FormatSelector.combinedAudio)
+            extracted.extractAudio = true
+            extracted.estimatedSize = nil
+            // The best-audio extractor keeps these codecs. Other inputs can require conversion.
+            switch combined.audioCodec {
+            case .aac, .opus, .mp3, .vorbis: break
+            default: extracted.predictedAudioCodec = nil
+            }
+            options.append(extracted)
         }
         return options
     }
@@ -163,56 +183,23 @@ public enum QualityPlanner {
         }
     }
 
-    // MARK: Prediction
-
-    private static func option(_ quality: DownloadQuality, video: VideoFormat?, formats: [VideoFormat]) -> QualityOption {
-        let audio = video?.hasAudio == true ? nil : predictedAudio(in: formats, preferM4A: quality != .best)
-        let audioCodec = video?.hasAudio == true ? video?.audioCodec : audio?.audioCodec
+    private static func option(
+        _ quality: DownloadQuality, video: VideoFormat?, audio: VideoFormat?, selector: String
+    ) -> QualityOption {
+        let separateAudio = video?.hasAudio == true ? nil : audio
+        let audioCodec = video?.audioCodec ?? separateAudio?.audioCodec
         var size: Int64?
-        switch (video?.approximateSize, audio?.approximateSize) {
-        case let (v?, a?): size = v + a
-        case let (v?, nil) where video?.hasAudio == true || audio == nil: size = v
-        case let (nil, a?) where quality == .audioOnly: size = a
+        switch (video?.approximateSize, separateAudio?.approximateSize) {
+        case let (v?, a?):
+            let sum = v.addingReportingOverflow(a)
+            size = sum.overflow ? nil : sum.partialValue
+        case let (v?, nil) where separateAudio == nil: size = v
+        case let (nil, a?) where video == nil: size = a
         default: size = nil
         }
         return QualityOption(
             quality: quality, predictedVideo: video, predictedAudioCodec: audioCodec,
-            estimatedSize: size, formatSelector: FormatSelector.selector(for: quality)
+            estimatedSize: size, formatSelector: selector
         )
-    }
-
-    private static func predictedAudio(in formats: [VideoFormat], preferM4A: Bool) -> VideoFormat? {
-        let audio = formats.filter(\.isAudioOnly)
-        if preferM4A, let m4a = audio.filter({ $0.ext == "m4a" }).max(by: { ($0.tbr ?? 0) < ($1.tbr ?? 0) }) {
-            return m4a
-        }
-        return audio.max { ($0.tbr ?? 0) < ($1.tbr ?? 0) }
-    }
-
-    /// Our preference at one height: H.264 > HEVC > others (by yt-dlp's codec order), then fps, then bitrate.
-    private static func preferenceRank(_ format: VideoFormat) -> [Double] {
-        let codec: Double = switch format.videoCodec {
-        case .h264: 3
-        case .hevc: 2
-        default: 1
-        }
-        return [codec, ytDlpCodecOrder(format.videoCodec), format.fps ?? 0, format.tbr ?? 0]
-    }
-
-    /// Approximates yt-dlp's default sort for "Best": resolution, fps, codec, bitrate.
-    private static func ytDlpRank(_ format: VideoFormat) -> [Double] {
-        [Double(format.height ?? 0), format.fps ?? 0, ytDlpCodecOrder(format.videoCodec), format.tbr ?? 0]
-    }
-
-    private static func ytDlpCodecOrder(_ codec: VideoCodec?) -> Double {
-        switch codec {
-        case .av1: 6
-        case .vp9: 5
-        case .hevc: 4
-        case .h264: 3
-        case .vp8: 2
-        case .other: 1
-        case .unknown, nil: 0
-        }
     }
 }

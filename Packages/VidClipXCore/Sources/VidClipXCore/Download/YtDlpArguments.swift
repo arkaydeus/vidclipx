@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The managed tools yt-dlp is pointed at on every invocation (spec §3).
@@ -37,9 +38,8 @@ public struct YtDlpTools: Sendable, Hashable {
 /// Builds yt-dlp argument lists. Every list starts with `common`, so yt-dlp only ever uses
 /// the managed ffmpeg, ffprobe and Deno, and never reads a user's yt-dlp config file.
 public enum YtDlpArguments {
-    /// Output name inside the library folder: `<title> [<id>].<ext>`. The title is capped at
-    /// 200 bytes so the name plus `[<id>].info.json` stays under macOS's 255-byte limit.
-    public static let outputTemplate = "%(title).200B [%(id)s].%(ext)s"
+    /// A fixed name in the job's private working directory. Publication supplies the library name.
+    public static let outputTemplate = "media.%(ext)s"
     /// Prefer MP4 when merging separate video and audio streams, MKV when MP4 can't hold them.
     public static let mergeOutputFormat = "mp4/mkv"
 
@@ -60,18 +60,18 @@ public enum YtDlpArguments {
 
     /// `yt-dlp -J`: metadata for one video as JSON on stdout.
     public static func metadata(url: URL, tools: YtDlpTools) -> [String] {
-        common(tools) + ["-J", "--", url.absoluteString]
+        common(tools) + ["--format", FormatSelector.best, "-J", "--", url.absoluteString]
     }
 
-    /// Downloads into `libraryFolder` via a private `tempFolder` for partial files.
+    /// Downloads all files into the child's private working directory.
     public static func download(
-        url: URL, formatSelector: String, libraryFolder: URL, tempFolder: URL, tools: YtDlpTools
+        url: URL, formatSelector: String, extractAudio: Bool = false, tools: YtDlpTools
     ) -> [String] {
-        common(tools) + [
+        var arguments = common(tools)
+        if extractAudio { arguments += ["--extract-audio", "--audio-format", "best"] }
+        return arguments + [
             "--format", formatSelector,
             "--merge-output-format", mergeOutputFormat,
-            "--paths", "home:" + libraryFolder.path,
-            "--paths", "temp:" + tempFolder.path,
             "--output", outputTemplate,
             "--write-info-json",
             "--write-thumbnail",
@@ -107,21 +107,23 @@ public enum FFmpegLocation {
         if isValid() { return directory }
 
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let lock = open(root.appending(path: ".\(key).lock").path, O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0o600)
+        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(lock) }
+        while flock(lock, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        if isValid() { return directory }
         let staging = root.appending(path: ".staging-\(UUID().uuidString)", directoryHint: .isDirectory)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
         for (name, target) in links {
             try fm.createSymbolicLink(atPath: staging.appending(path: name).path, withDestinationPath: target.path)
         }
-        // Replace a stale or broken directory; a concurrent caller may win the rename instead.
         if fm.fileExists(atPath: directory.path) || (try? fm.destinationOfSymbolicLink(atPath: directory.path)) != nil {
-            try? fm.removeItem(at: directory)
+            try fm.removeItem(at: directory)
         }
-        do {
-            try fm.moveItem(at: staging, to: directory)
-        } catch {
-            guard isValid() else { throw error }
-        }
+        try fm.moveItem(at: staging, to: directory)
         return directory
     }
 }

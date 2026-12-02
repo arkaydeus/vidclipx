@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// A downloaded (or otherwise present) media file in the library folder.
 public struct LibraryVideo: Sendable, Hashable, Identifiable {
@@ -40,6 +41,7 @@ public struct LibraryVideo: Sendable, Hashable, Identifiable {
 public enum LibraryScanner {
     public static let mediaExtensions: Set<String> = [
         "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "m4a", "mp3", "opus", "ogg", "oga", "flac", "wav", "aac",
+        "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "3gp", "3g2", "asf", "wmv", "wma", "mka", "alac", "aiff", "weba",
     ]
     static let thumbnailExtensions = ["jpg", "jpeg", "webp", "png"]
 
@@ -48,14 +50,15 @@ public enum LibraryScanner {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
         guard let urls = try? fm.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+            at: folder, includingPropertiesForKeys: keys, options: []
         ) else { return [] }
         let names = Set(urls.map(\.lastPathComponent))
 
         return urls.compactMap { url -> LibraryVideo? in
-            guard mediaExtensions.contains(url.pathExtension.lowercased()),
-                  let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true
+            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true
             else { return nil }
+            let ext = url.pathExtension.lowercased()
+            guard !ext.isEmpty, ext != "json", !thumbnailExtensions.contains(ext) else { return nil }
             let base = url.deletingPathExtension().lastPathComponent
             let infoName = base + ".info.json"
             let info = names.contains(infoName) ? folder.appending(path: infoName) : nil
@@ -64,6 +67,13 @@ public enum LibraryScanner {
                 .first(where: names.contains)
                 .map { folder.appending(path: $0) }
             let sidecar = info.flatMap(InfoSidecar.read)
+            let type = UTType(filenameExtension: ext)
+            let isMedia = mediaExtensions.contains(ext) || type?.conforms(to: .audiovisualContent) == true
+            // A sidecar identifies downloaded media with an uncommon extension (or a legacy dot title).
+            let matchesSidecar = sidecar?.ext?.lowercased() == ext
+            guard (isMedia || matchesSidecar),
+                  (!url.lastPathComponent.hasPrefix(".") || sidecar != nil)
+            else { return nil }
             let fromName = parse(baseName: base)
             return LibraryVideo(
                 mediaURL: url,
@@ -78,7 +88,10 @@ public enum LibraryScanner {
                 addedAt: values.creationDate ?? values.contentModificationDate ?? .distantPast
             )
         }
-        .sorted { ($0.addedAt, $1.title) > ($1.addedAt, $0.title) }
+        .sorted {
+            ($0.addedAt, $0.title, $0.mediaURL.lastPathComponent)
+                > ($1.addedAt, $1.title, $1.mediaURL.lastPathComponent)
+        }
     }
 
     /// Splits `Title [id]` into its parts.
@@ -88,6 +101,7 @@ public enum LibraryScanner {
     }
 
     private struct InfoSidecar: Decodable {
+        var ext: String?
         var id: String?
         var title: String?
         var duration: Double?
@@ -95,12 +109,13 @@ public enum LibraryScanner {
         var uploader: String?
 
         enum CodingKeys: String, CodingKey {
-            case id, title, duration, uploader
+            case ext, id, title, duration, uploader
             case webpageURL = "webpage_url"
         }
 
         init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            ext = try? c.decodeIfPresent(String.self, forKey: .ext)
             id = try? c.decodeIfPresent(String.self, forKey: .id)
             title = try? c.decodeIfPresent(String.self, forKey: .title)
             duration = try? c.decodeIfPresent(Double.self, forKey: .duration)

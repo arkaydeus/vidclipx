@@ -63,39 +63,45 @@ final class FakeYtDlp {
     for a in "$@"; do
       if [ "$a" = "-J" ]; then cat "$FAKE_JSON"; exit 0; fi
     done
-    home=""; temp=""; prev=""
+    selector=""; prev=""
     for a in "$@"; do
-      if [ "$prev" = "--paths" ]; then
-        case "$a" in
-          home:*) home="${a#home:}" ;;
-          temp:*) temp="${a#temp:}" ;;
-        esac
-      fi
+      if [ "$prev" = "--format" ]; then selector="$a"; fi
       prev="$a"
     done
-    name="Synthetic Test Clip [abc123XYZ_-]"
+    name=media
     case "$FAKE_MODE" in
       success)
         echo "[vidclipx:progress] downloading|1048576|4194304|NA|524288.5|6|NA|NA|avc1.640028|none"
-        printf 'partial' > "$temp/$name.f137.mp4.part"
+        printf 'partial' > "$name.f137.mp4.part"
         echo "WARNING: a harmless warning" >&2
         echo "[vidclipx:progress] finished|4194304|4194304|NA|NA|NA|NA|NA|avc1.640028|none"
         echo "[vidclipx:progress] downloading|10|NA|20|100|NA|NA|NA|none|mp4a.40.2"
-        echo "[vidclipx:postprocess] started|Merger"
-        printf 'media' > "$home/$name.mp4"
-        printf '{"id":"abc123XYZ_-","title":"Synthetic Test Clip","duration":212.5}' > "$home/$name.info.json"
-        printf 'jpg' > "$home/$name.jpg"
-        echo "[vidclipx:file] $home/$name.mp4"
+        echo "[vidclipx:postprocess] started|Merger" >&2
+        echo "[vidclipx:postprocess] started|ThumbnailsConvertor" >&2
+        printf '%s' "$selector" > "$name.$FAKE_EXT"
+        printf '{"id":"abc123XYZ_-","title":"Synthetic Test Clip","duration":212.5}' > "$name.info.json"
+        printf 'jpg' > "$name.jpg"
+        echo "[vidclipx:file] $name.$FAKE_EXT"
         ;;
       fail)
         echo "[youtube] abc123XYZ_-: Downloading webpage" >&2
         echo "ERROR: [youtube] abc123XYZ_-: Unable to extract nsig function code; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U" >&2
-        printf '{}' > "$home/$name.info.json"
+        printf '{}' > "$name.info.json"
         exit 1
         ;;
+      fail-many)
+        printf 'ERROR: Unable to extract first diagnostic\r\n' >&2
+        awk 'BEGIN {for (i = 0; i < 5100; ++i) print "diagnostic " i}' >&2
+        printf 'last diagnostic' >&2
+        exit 1
+        ;;
+      bad-path)
+        ln -s "$FAKE_JSON" "media.mp4"
+        echo "[vidclipx:file] media.mp4"
+        ;;
       hang)
-        printf '{}' > "$home/$name.info.json"
-        printf 'partial' > "$temp/$name.f137.mp4.part"
+        printf '{}' > "$name.info.json"
+        printf 'partial' > "$name.f137.mp4.part"
         echo "[vidclipx:progress] downloading|1024|4096|NA|100|30|NA|NA|avc1.640028|none"
         sleep 30 &
         wait
@@ -103,7 +109,7 @@ final class FakeYtDlp {
     esac
     """#
 
-    init(mode: String = "success", json: String = Fixtures.youtubeJSON) throws {
+    init(mode: String = "success", json: String = Fixtures.youtubeJSON, ext: String = "mp4") throws {
         directory = try TemporaryDirectory()
         executable = directory.url.appending(path: "yt-dlp")
         library = directory.url.appending(path: "Library", directoryHint: .isDirectory)
@@ -114,9 +120,11 @@ final class FakeYtDlp {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         try Data(json.utf8).write(to: jsonFile)
         self.mode = mode
+        self.ext = ext
     }
 
     var mode: String
+    let ext: String
 
     var tools: YtDlpTools {
         YtDlpTools(
@@ -134,6 +142,7 @@ final class FakeYtDlp {
             "FAKE_PID": pidFile.path,
             "FAKE_JSON": jsonFile.path,
             "FAKE_MODE": mode,
+            "FAKE_EXT": ext,
         ])
     }
 

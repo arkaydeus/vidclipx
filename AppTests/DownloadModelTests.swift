@@ -51,7 +51,7 @@ import VidClipXCore
         #expect(fixture.library.items.map(\.title) == ["Synthetic Test Clip"])
         #expect(fixture.library.items.first?.duration == 212.5)
         #expect(fixture.library.selectedItem?.mediaURL.lastPathComponent == "Synthetic Test Clip [abc123XYZ_-].mp4")
-        #expect(try fixture.recordedArguments().contains("home:" + fixture.libraryFolder.path))
+        #expect(!((try fixture.recordedArguments()).contains("--paths")))
     }
 
     @Test func failureShowsVerbatimStderrWithUpdateHint() async throws {
@@ -64,7 +64,7 @@ import VidClipXCore
             Issue.record("Expected an error sheet")
             return
         }
-        #expect(error.details == "ERROR: [youtube] abc123XYZ_-: Unable to extract nsig function code; please report this issue")
+        #expect(error.details == "ERROR: [youtube] abc123XYZ_-: Unable to extract nsig function code; please report this issue\n")
         #expect(error.suggestsUpdatingYtDlp)
         #expect(fixture.library.items.isEmpty)
     }
@@ -109,6 +109,119 @@ import VidClipXCore
         #expect(fixture.model.isCancelling)
         try await #require(fixture.eventually { fixture.isChoosing(otherURL) })
         #expect(fixture.model.activeDownload == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.libraryFolder.path).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func successfulRefreshKeepsJobAndQueueOwnershipUntilItFinishes() async throws {
+        let refresh = TestGate()
+        let waitingFetch = TestGate()
+        let waitingURL = otherURL
+        let fixture = try Fixture(mode: "success", scan: { folder in
+            await refresh.pause()
+            return LibraryScanner.scan(folder)
+        }, fetch: { downloader, url in
+            if url == waitingURL { await waitingFetch.pause() }
+            return try await downloader.fetchMetadata(for: url)
+        })
+        let third = try #require(URL(string: "https://example.invalid/third"))
+        fixture.model.request(videoURL)
+        _ = try await fixture.choice()
+        fixture.model.startDownload()
+        fixture.model.request(otherURL)
+        fixture.model.resolveConflict(cancelCurrent: false)
+        await refresh.waitUntilPaused()
+
+        #expect(fixture.model.activeDownload?.url == videoURL)
+        #expect(fixture.model.queuedURL == otherURL)
+        fixture.model.request(third)
+        #expect(fixture.model.conflict?.url == third)
+        #expect(fixture.model.queuedURL == otherURL)
+        await refresh.release()
+
+        await waitingFetch.waitUntilPaused()
+        #expect(fixture.model.phase == .fetchingMetadata(otherURL))
+        #expect(fixture.library.selectedItem != nil)
+        #expect(fixture.model.activeDownload == nil)
+        #expect(fixture.model.queuedURL == nil)
+        fixture.model.resolveConflict(cancelCurrent: false)
+        #expect(fixture.model.phase == .fetchingMetadata(third))
+        await waitingFetch.release()
+        try await #require(fixture.eventually { fixture.isChoosing(third) })
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rapidReplacementRejectsSupersededResultsForSameAndDifferentURLs() async throws {
+        let fixture = try Fixture(mode: "success")
+        let old = TestGate()
+        let calls = FetchCalls()
+        let model = DownloadModel(settings: fixture.settings, library: fixture.library, fetch: { _, url in
+            let number = await calls.record()
+            if number == 1 { await old.pause() }
+            return VideoMetadata(id: "test", title: "\(number) \(url.absoluteString)")
+        }) { fixture.downloader }
+
+        model.request(videoURL)
+        await old.waitUntilPaused()
+        model.request(otherURL)
+        model.request(videoURL)
+        #expect(model.phase == .fetchingMetadata(videoURL))
+        await old.release()
+        try await #require(fixture.eventually {
+            if case let .choosing(choice) = model.phase { return choice.metadata.title.hasPrefix("2 ") }
+            return false
+        })
+        model.request(otherURL)
+        try await #require(fixture.eventually {
+            if case let .choosing(choice) = model.phase { return choice.url == otherURL }
+            return false
+        })
+    }
+
+    @Test func queuedMetadataFailureCannotReplaceDownloadFailure() async throws {
+        let fixture = try Fixture(mode: "fail")
+        let videoURL = videoURL
+        let model = DownloadModel(settings: fixture.settings, library: fixture.library, fetch: { downloader, url in
+            if url != videoURL { throw DownloadError.outputNotFound }
+            return try await downloader.fetchMetadata(for: url)
+        }) { fixture.downloader }
+        model.request(videoURL)
+        try await #require(fixture.eventually { if case .choosing = model.phase { true } else { false } })
+        model.startDownload()
+        model.request(otherURL)
+        model.resolveConflict(cancelCurrent: false)
+        try await #require(fixture.eventually { model.phase == .idle && model.error != nil })
+        #expect(model.error?.title == "Download failed")
+        #expect(model.error?.details?.contains("Unable to extract") == true)
+        model.dismissSheet()
+        #expect(model.error?.title == "Couldn’t get video info")
+    }
+
+    @Test func missingToolsAtDownloadTimeKeepTheChoiceAndShowAnError() async throws {
+        let fixture = try Fixture(mode: "success")
+        let readiness = ToolReadiness()
+        let model = DownloadModel(settings: fixture.settings, library: fixture.library) {
+            readiness.ready ? fixture.downloader : nil
+        }
+        model.request(videoURL)
+        try await #require(fixture.eventually { if case .choosing = model.phase { true } else { false } })
+        readiness.ready = false
+        model.startDownload()
+        #expect(model.error?.message.contains("Settings → Tools") == true)
+        model.dismissSheet()
+        #expect(model.sheet == .download)
+    }
+
+    @Test func terminationWaitsForCleanupAndDiscardsQueuedWork() async throws {
+        let fixture = try Fixture(mode: "hang")
+        try await fixture.startHangingDownload(videoURL)
+        fixture.model.request(otherURL)
+        fixture.model.resolveConflict(cancelCurrent: false)
+        await fixture.model.finishForTermination()
+
+        #expect(fixture.model.phase == .idle)
+        #expect(fixture.model.queuedURL == nil)
+        #expect(!fixture.model.hasPendingTask)
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.libraryFolder.path).isEmpty)
     }
 
@@ -161,6 +274,7 @@ private final class Fixture {
     private let defaults: UserDefaults
     private let suite = "vidclipx-app-tests-\(UUID().uuidString)"
     private let argumentsFile: URL
+    let downloader: Downloader
 
     static let json = #"""
     {"id": "abc123XYZ_-", "title": "Synthetic Test Clip", "duration": 212.5,
@@ -177,28 +291,21 @@ private final class Fixture {
     for a in "$@"; do
       if [ "$a" = "-J" ]; then cat "$FAKE_JSON"; exit 0; fi
     done
-    home=""; temp=""; prev=""
-    for a in "$@"; do
-      if [ "$prev" = "--paths" ]; then
-        case "$a" in home:*) home="${a#home:}" ;; temp:*) temp="${a#temp:}" ;; esac
-      fi
-      prev="$a"
-    done
-    name="Synthetic Test Clip [abc123XYZ_-]"
+    name=media
     case "$FAKE_MODE" in
       success)
         echo "[vidclipx:progress] downloading|50|100|NA|1000|1|NA|NA|avc1|none"
-        printf 'media' > "$home/$name.mp4"
-        printf '{"id":"abc123XYZ_-","title":"Synthetic Test Clip","duration":212.5}' > "$home/$name.info.json"
-        echo "[vidclipx:file] $home/$name.mp4"
+        printf 'media' > "$name.mp4"
+        printf '{"id":"abc123XYZ_-","title":"Synthetic Test Clip","duration":212.5}' > "$name.info.json"
+        echo "[vidclipx:file] $name.mp4"
         ;;
       fail)
         echo "ERROR: [youtube] abc123XYZ_-: Unable to extract nsig function code; please report this issue" >&2
         exit 1
         ;;
       hang)
-        printf '{}' > "$home/$name.info.json"
-        printf 'partial' > "$temp/$name.mp4.part"
+        printf '{}' > "$name.info.json"
+        printf 'partial' > "$name.mp4.part"
         echo "[vidclipx:progress] downloading|10|100|NA|1000|30|NA|NA|avc1|none"
         sleep 30 &
         wait
@@ -206,7 +313,13 @@ private final class Fixture {
     esac
     """#
 
-    init(mode: String) throws {
+    init(
+        mode: String,
+        scan: @escaping @Sendable (URL) async -> [LibraryVideo] = { LibraryScanner.scan($0) },
+        fetch: @escaping @Sendable (Downloader, URL) async throws -> VideoMetadata = {
+            try await $0.fetchMetadata(for: $1)
+        }
+    ) throws {
         let fm = FileManager.default
         root = fm.temporaryDirectory.appending(path: "vidclipx-app-\(UUID().uuidString)", directoryHint: .isDirectory)
         libraryFolder = root.appending(path: "Library", directoryHint: .isDirectory)
@@ -221,14 +334,15 @@ private final class Fixture {
         defaults = UserDefaults(suiteName: suite)!
         settings = DownloadSettingsModel(defaults: defaults)
         settings.libraryFolder = libraryFolder
-        library = LibraryModel(settings: settings)
+        library = LibraryModel(settings: settings, scan: scan)
         let tools = YtDlpTools(
             ytDlp: executable, ffmpegDirectory: root.appending(path: "ffmpeg-location"), deno: root.appending(path: "deno")
         )
         let downloader = Downloader(tools: tools, gracePeriod: .milliseconds(200), environment: [
             "PATH": "/usr/bin:/bin", "FAKE_ARGS": argumentsFile.path, "FAKE_JSON": jsonFile.path, "FAKE_MODE": mode,
         ])
-        model = DownloadModel(settings: settings, library: library) { downloader }
+        self.downloader = downloader
+        model = DownloadModel(settings: settings, library: library, fetch: fetch) { downloader }
     }
 
     func choice() async throws -> DownloadModel.Choice {
@@ -267,4 +381,42 @@ private final class Fixture {
         UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
     }
+}
+
+
+private actor TestGate {
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private var pausedWaiter: CheckedContinuation<Void, Never>?
+
+    func pause() async {
+        await withCheckedContinuation { continuation in
+            releaseWaiter = continuation
+            pausedWaiter?.resume()
+            pausedWaiter = nil
+        }
+    }
+
+    func waitUntilPaused() async {
+        if releaseWaiter != nil { return }
+        await withCheckedContinuation { pausedWaiter = $0 }
+    }
+
+    func release() {
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private actor FetchCalls {
+    private var count = 0
+    func record() -> Int {
+        count += 1
+        return count
+    }
+}
+
+
+@MainActor
+private final class ToolReadiness {
+    var ready = true
 }

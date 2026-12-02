@@ -18,8 +18,7 @@ import Testing
         let invocations = [
             YtDlpArguments.metadata(url: url, tools: tools),
             YtDlpArguments.download(
-                url: url, formatSelector: "b", libraryFolder: URL(filePath: "/Lib"),
-                tempFolder: URL(filePath: "/Lib/.vidclipx-partial/x"), tools: tools
+                url: url, formatSelector: "b", tools: tools
             ),
         ]
         for arguments in invocations {
@@ -38,16 +37,14 @@ import Testing
         #expect(arguments.contains("-J"))
     }
 
-    @Test func downloadWritesSidecarsIntoTheLibraryWithProgress() {
+    @Test func downloadWritesSidecarsInItsWorkingDirectoryWithProgress() {
         let arguments = YtDlpArguments.download(
-            url: url, formatSelector: "bv*+ba/b", libraryFolder: URL(filePath: "/Users/me/Movies/VidClipX"),
-            tempFolder: URL(filePath: "/Users/me/Movies/VidClipX/.vidclipx-partial/1"), tools: tools
+            url: url, formatSelector: "bv*+ba/b", tools: tools
         )
         #expect(arguments.adjacent("--format", "bv*+ba/b"))
         #expect(arguments.adjacent("--merge-output-format", "mp4/mkv"))
-        #expect(arguments.adjacent("--paths", "home:/Users/me/Movies/VidClipX"))
-        #expect(arguments.adjacent("--paths", "temp:/Users/me/Movies/VidClipX/.vidclipx-partial/1"))
-        #expect(arguments.adjacent("--output", "%(title).200B [%(id)s].%(ext)s"))
+        #expect(!arguments.contains("--paths"))
+        #expect(arguments.adjacent("--output", "media.%(ext)s"))
         #expect(arguments.adjacent("--convert-thumbnails", "jpg"))
         #expect(arguments.contains("--write-info-json"))
         #expect(arguments.contains("--write-thumbnail"))
@@ -77,6 +74,28 @@ import Testing
         #expect(other != location)
         let leftovers = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".staging") }
         #expect(leftovers.isEmpty)
+    }
+
+    @Test func concurrentCachePreparationKeepsThePublishedLinksAvailable() async throws {
+        let directory = try TemporaryDirectory()
+        let root = directory.url.appending(path: "cache")
+        let ffmpeg = directory.url.appending(path: "managed/ffmpeg")
+        let ffprobe = directory.url.appending(path: "managed/ffprobe")
+        try await withThrowingTaskGroup(of: URL.self) { group in
+            for _ in 0..<24 {
+                group.addTask { try FFmpegLocation.prepare(ffmpeg: ffmpeg, ffprobe: ffprobe, in: root) }
+            }
+            var locations: Set<URL> = []
+            for try await location in group {
+                locations.insert(location)
+                for (name, destination) in [("ffmpeg", ffmpeg), ("ffprobe", ffprobe)] {
+                    #expect(try FileManager.default.destinationOfSymbolicLink(
+                        atPath: location.appending(path: name).path
+                    ) == destination.path)
+                }
+            }
+            #expect(locations.count == 1)
+        }
     }
 
     @Test(arguments: [
@@ -134,7 +153,8 @@ import Testing
         let progress = updates.withLock { $0 }
         #expect(progress.first == .starting)
         #expect(progress.contains { $0.fraction == 0.25 && $0.speed == 524_288.5 && $0.eta == 6 })
-        #expect(progress.last?.stage == .processing(postprocessor: "Merger"))
+        #expect(progress.contains { $0.stage == .processing(postprocessor: "Merger") })
+        #expect(progress.contains { $0.stage == .processing(postprocessor: "ThumbnailsConvertor") })
 
         let names = try FileManager.default.contentsOfDirectory(atPath: fake.library.path).sorted()
         #expect(names == [
@@ -144,7 +164,7 @@ import Testing
         ])
         let arguments = try fake.recordedArguments()
         #expect(arguments.adjacent("--format", FormatSelector.forHeight(1080)))
-        #expect(arguments.adjacent("--paths", "home:" + fake.library.path))
+        #expect(!arguments.contains("--paths"))
 
         let items = LibraryScanner.scan(fake.library)
         #expect(items.map(\.title) == ["Synthetic Test Clip"])
@@ -166,23 +186,25 @@ import Testing
             ERROR: [youtube] abc123XYZ_-: Unable to extract nsig function code; please report this issue on  \
             https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you \
             are on the latest version using  yt-dlp -U
-            """)
+            """ + "\n")
         #expect(failure.exitDescription == "yt-dlp exited with code 1.")
         #expect(failure.looksLikeExtractorBreakage)
         #expect(try FileManager.default.contentsOfDirectory(atPath: fake.library.path).isEmpty)
     }
 
-    @Test func cancellingStopsYtDlpAndRemovesPartialFiles() async throws {
+    @Test(arguments: ["abc123XYZ_-", "a/b"])
+    func cancellingStopsYtDlpAndRemovesPartialFiles(videoID: String) async throws {
         let fake = try FakeYtDlp(mode: "hang")
         let fm = FileManager.default
         try fm.createDirectory(at: fake.library, withIntermediateDirectories: true)
         // Files that were already in the library must survive.
-        let unrelated = fake.library.appending(path: "Other Video [zzz].mp4")
-        try Data("keep".utf8).write(to: unrelated)
+        let existing = fake.library.appending(path: "Previous Download [abc123XYZ_-].mp4")
+        try Data("keep".utf8).write(to: existing)
 
         let sawProgress = Mutex(false)
         let downloader = fake.downloader
-        let request = fake.request()
+        var request = fake.request()
+        request.videoID = videoID
         let download = Task {
             try await downloader.download(request) { update in
                 if update.fraction != nil { sawProgress.withLock { $0 = true } }
@@ -192,6 +214,16 @@ import Testing
         let partialRoot = fake.library.appending(path: Downloader.partialFolderName)
         #expect(try fm.contentsOfDirectory(atPath: partialRoot.path).count == 1)
         let pid = try #require(try fake.recordedPID())
+        let diskID = videoID.replacingOccurrences(of: "/", with: "_")
+        let matchingFile = fake.library.appending(path: "Independent [\(diskID)].mp4")
+        let matchingFolder = fake.library.appending(path: "Shared [\(diskID)]")
+        let rawMarkerFile = fake.library.appending(path: "New [abc123XYZ_-].mp4")
+        try Data("keep too".utf8).write(to: matchingFile)
+        try fm.createDirectory(at: matchingFolder, withIntermediateDirectories: false)
+        try Data().write(to: rawMarkerFile)
+        let nextDay = Date.now.addingTimeInterval(2 * 86_400)
+        Downloader.removeStaleDownloads(in: fake.library, now: nextDay)
+        #expect(try fm.contentsOfDirectory(atPath: partialRoot.path).count == 1)
 
         download.cancel()
         let result = await download.result
@@ -200,7 +232,72 @@ import Testing
         // By the time the call returns, yt-dlp has exited and its files are gone.
         #expect(kill(pid, 0) == -1 && errno == ESRCH)
         #expect(!fm.fileExists(atPath: partialRoot.path))
-        #expect(try fm.contentsOfDirectory(atPath: fake.library.path) == ["Other Video [zzz].mp4"])
+        #expect(Set(try fm.contentsOfDirectory(atPath: fake.library.path)) ==
+            Set([existing, matchingFile, matchingFolder, rawMarkerFile].map(\.lastPathComponent)))
+    }
+
+    @Test func repeatDownloadsPublishNewMediaWithoutOverwritingExistingFiles() async throws {
+        let fake = try FakeYtDlp()
+        let first = try await fake.downloader.download(fake.request(selector: "first-height"))
+        let second = try await fake.downloader.download(fake.request(selector: "second-height"))
+        #expect(first != second)
+        #expect(try String(contentsOf: first, encoding: .utf8) == "first-height")
+        #expect(try String(contentsOf: second, encoding: .utf8) == "second-height")
+        #expect(LibraryScanner.scan(fake.library).count == 2)
+        fake.mode = "fail"
+        await #expect(throws: DownloadError.self) { try await fake.downloader.download(fake.request()) }
+        #expect(LibraryScanner.scan(fake.library).count == 2)
+    }
+
+    @Test func publishesTransportStreamWithBoundedVisibleNameInExactFolder() async throws {
+        let fake = try FakeYtDlp(ext: "ts")
+        var request = fake.request()
+        request.libraryFolder = fake.directory.url.appending(path: "$HOME library ", directoryHint: .isDirectory)
+        request.videoID = String(repeating: "[long/ID]", count: 90)
+        request.title = "." + String(repeating: "é️⃣:…!", count: 200)
+        let output = try await fake.downloader.download(request)
+        #expect(output.deletingLastPathComponent().standardizedFileURL.path == request.libraryFolder.standardizedFileURL.path)
+        #expect(output.pathExtension == "ts")
+        #expect(!output.lastPathComponent.hasPrefix("."))
+        let item = try #require(LibraryScanner.scan(request.libraryFolder).first)
+        #expect(item.mediaURL.resolvingSymlinksInPath().path == output.resolvingSymlinksInPath().path)
+        #expect(item.infoJSONURL?.lastPathComponent.utf8.count ?? 256 <= 255)
+        #expect(item.thumbnailURL != nil)
+    }
+
+    @Test func rejectsSymlinkAsFinishedMedia() async throws {
+        let fake = try FakeYtDlp(mode: "bad-path")
+        await #expect(throws: DownloadError.outputNotFound) {
+            try await fake.downloader.download(fake.request())
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fake.library.path).isEmpty)
+    }
+
+    @Test func preservesOriginalStderrAcrossThousandsOfLines() async throws {
+        let fake = try FakeYtDlp(mode: "fail-many")
+        let error = await #expect(throws: DownloadError.self) {
+            try await fake.downloader.download(fake.request())
+        }
+        guard case let .ytDlpFailed(failure)? = error else {
+            Issue.record("Expected yt-dlp failure")
+            return
+        }
+        #expect(failure.stderr.hasPrefix("ERROR: Unable to extract first diagnostic\r\n"))
+        #expect(failure.stderr.hasSuffix("diagnostic 5099\nlast diagnostic"))
+        #expect(failure.looksLikeExtractorBreakage)
+    }
+
+    @Test func cleansOnlyOldUnleasedJobDirectories() throws {
+        let directory = try TemporaryDirectory()
+        let root = directory.url.appending(path: Downloader.partialFolderName)
+        let old = root.appending(path: UUID().uuidString)
+        let recent = root.appending(path: UUID().uuidString)
+        let other = root.appending(path: "keep")
+        let fm = FileManager.default
+        for job in [old, recent, other] { try fm.createDirectory(at: job, withIntermediateDirectories: true) }
+        try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-2 * 86_400)], ofItemAtPath: old.path)
+        Downloader.removeStaleDownloads(in: directory.url)
+        #expect(Set(try fm.contentsOfDirectory(atPath: root.path)) == Set([recent, other].map(\.lastPathComponent)))
     }
 
     @Test func unusableLibraryFolderIsReported() async throws {
@@ -243,6 +340,22 @@ import Testing
         #expect(items[1].duration == 61)
         #expect(items[1].thumbnailURL?.lastPathComponent == "Older [old1].webp")
         #expect(items[1].fileSize == 1)
+    }
+
+    @Test func sortsEqualDatesByTitleAndReadsLegacyDotDownloads() throws {
+        let directory = try TemporaryDirectory()
+        let fm = FileManager.default
+        let date = Date(timeIntervalSince1970: 2_000)
+        for name in ["Alpha.mp4", "Zulu.mp4", ".Legacy [old].mp4"] {
+            let file = directory.url.appending(path: name)
+            try Data().write(to: file)
+            try fm.setAttributes([.creationDate: date], ofItemAtPath: file.path)
+        }
+        try Data(#"{"title":"Legacy","id":"old","duration":1e30}"#.utf8)
+            .write(to: directory.url.appending(path: ".Legacy [old].info.json"))
+        let items = LibraryScanner.scan(directory.url)
+        #expect(items.map(\.title) == ["Zulu", "Legacy", "Alpha"])
+        #expect(MediaFormatting.clock(items.first { $0.videoID == "old" }?.duration) == nil)
     }
 
     @Test func missingFolderIsEmpty() {
@@ -311,7 +424,8 @@ struct LiveDownloadNetworkTests {
         let library = directory.url.appending(path: "Library")
         let sawProgress = Mutex(false)
         let file = try await downloader.download(DownloadRequest(
-            url: url, videoID: metadata.id, formatSelector: option.formatSelector, libraryFolder: library
+            url: url, videoID: metadata.id, title: metadata.title, formatSelector: option.formatSelector,
+            extractAudio: option.extractAudio, libraryFolder: library
         )) { update in
             if update.fraction != nil { sawProgress.withLock { $0 = true } }
         }

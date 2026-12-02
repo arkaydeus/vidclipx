@@ -53,7 +53,8 @@ public struct DownloadProgress: Sendable, Hashable {
         switch name {
         case "Merger": "Merging audio and video…"
         case "ThumbnailsConvertor": "Converting thumbnail…"
-        case "MoveFiles": "Moving into library…"
+        case "MoveFiles": "Finalizing files…"
+        case "ExtractAudio": "Extracting audio…"
         case "FixupM3u8", "FixupM4a", "FixupDuplicateMoov", "FixupStretched", "FixupTimestamp", "FixupDuration":
             "Fixing up container…"
         case "VideoRemuxer", "VideoConvertor": "Remuxing…"
@@ -62,10 +63,10 @@ public struct DownloadProgress: Sendable, Hashable {
     }
 }
 
-/// Something yt-dlp reported on stdout during a download.
+/// Something yt-dlp reported on stdout or stderr during a download.
 public enum YtDlpEvent: Sendable, Hashable {
     case progress(DownloadProgress)
-    /// The final path of the downloaded file, after it was moved into the library.
+    /// The final path of the downloaded file, after processing in the job directory.
     case finishedFile(String)
 }
 
@@ -96,10 +97,10 @@ public enum YtDlpOutput {
     public static let postprocessProgressTemplate =
         "postprocess:" + postprocessMarker + "%(progress.status)s|%(progress.postprocessor)s"
 
-    /// For `--print`: prints the final path once the file is in the library.
+    /// For `--print`: prints the final path once the staged file is complete.
     public static let finalPathTemplate = "after_move:" + fileMarker + "%(filepath)s"
 
-    /// Parses one stdout line, or returns `nil` for anything else.
+    /// Parses one output line, or returns `nil` for anything else.
     public static func parse(_ line: String) -> YtDlpEvent? {
         if line.hasPrefix(fileMarker) {
             let path = line.dropFirst(fileMarker.count)

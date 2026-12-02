@@ -9,28 +9,14 @@ blocker policy.
 
 No blocker-policy fallbacks were needed in M1.
 
-### Format selector: codec preference at the exact height first
-The spec's selector shape (`bv*[height<=H][vcodec^=avc1]+ba[ext=m4a] / bv*[height<=H][vcodec^=hvc1]+ba / bv*[height<=H]+ba / b`)
-ranks codec above height: on YouTube, where H.264 stops at 1080p, choosing 2160p would
-download 1080p H.264. The picker is meant to label what you get (e.g. "2160p · VP9 (needs
-preview proxy)"), so each height option generates:
+### Codec preference across the height cap
 
-```
-bv*[height=H][vcodec~='^(avc|h264)']+ba[ext=m4a] / …+ba
-/ bv*[height=H][vcodec~='^(hvc1|hev1|hevc|h265)']+ba[ext=m4a] / …+ba
-/ bv*[height=H]+ba[ext=m4a] / …+ba
-/ (the same three tiers with [height<=H])
-/ b[height<=H] / b
-```
-
-The `height<=H` tiers keep the spec's chain as a fallback if the formats change between the
-metadata fetch and the download. The codec filters use regexes so `avc3`, `hev1` and sites
-that report `h264`/`h265` also match. Checked against a real 4K YouTube video with the
-pinned yt-dlp: 2160p → AV1 + m4a, 1080p → H.264 (avc1) + m4a, audio only → m4a.
-
-"Best" is yt-dlp's own `bv*+ba/b`. Its label is a prediction (highest resolution, then fps,
-then yt-dlp's codec order AV1 > VP9 > HEVC > H.264). Audio-only (`ba[ext=m4a]/ba[acodec^=mp4a]/ba`)
-is only offered when the site has separate audio streams.
+An explicit height is a ceiling. At or below that ceiling, the selector checks H.264,
+HEVC, then other codecs, including combined streams in each tier. The picker shows the
+actual selected height alongside the ceiling when they differ. It uses yt-dlp's sorted
+format list to break ties and prefers m4a, then AAC in another container, for separate
+audio. Best uses the tracks reported by `yt-dlp -J` for `bv*+ba/b`. Audio only uses a
+separate audio track when available and extracts audio from a combined format otherwise.
 
 ### `--ffmpeg-location` is a symlink directory
 yt-dlp finds `ffprobe` next to `ffmpeg`, but the tool manager installs them in separate
@@ -41,31 +27,36 @@ pin gets a new directory. Other always-on flags: `--ignore-config` (a user's yt-
 can't change behaviour), `--no-playlist`, `--color never`, and `--cache-dir` inside
 VidClipX's caches.
 
-### File names cap the title at 200 bytes
-The output template is `%(title).200B [%(id)s].%(ext)s` rather than `%(title)s …`. Long titles
-(especially with emoji) can otherwise exceed macOS's 255-byte file-name limit once
-`[<id>].info.json` is added, which makes yt-dlp fail. Short titles are unaffected.
+### Download file names and publication
 
-### Partial files and cancellation
-Downloads use `--paths temp:<library>/.vidclipx-partial/<uuid>` so in-progress files never
-appear in the library. On cancel, the process group gets SIGTERM, then SIGKILL after 3 s
-(`ProcessRunner`). `ProcessRunner.stream` gained an `onExit` callback so the downloader can
-wait until yt-dlp has really exited before it deletes the temp folder and any sidecars this
-download created (files containing `[<id>]` that were not in the library before it
-started). The UI shows "Cancelling…" until then, which also guarantees two yt-dlp downloads
-never overlap.
+yt-dlp writes `media.%(ext)s` inside the job directory. After a successful exit, VidClipX
+validates the reported file and publishes it under `<title> [<id>].<ext>`. The title cap
+is 200 bytes after filename normalization and can shrink further to fit the target volume's
+component limit with the ID and sidecar suffixes. Long or sanitized IDs get a hash suffix.
+A repeat download keeps the earlier copy and escapes the collision with a numbered suffix
+after the title.
+
+### Staging and cancellation
+
+Every job uses its own working directory at `<library>/.vidclipx-partial/<uuid>`. Media
+and sidecars stay there until publication. Cancellation sends SIGTERM and then SIGKILL
+after 3 seconds if needed. VidClipX waits for the process group to exit before removing the
+job directory. App termination waits for the same cleanup. At launch, VidClipX removes
+unlocked UUID directories that have been idle for at least a day, which allows time for
+work left by an abrupt termination to settle.
 
 ### Progress parsing
 `--progress-template` prints raw numbers (downloaded/total/estimated bytes, speed, ETA,
 fragment index/count, codecs) separated by `|`, rather than yt-dlp's formatted
 `_percent_str`, which can contain padding and colour codes. Post-processor steps (merging,
-thumbnail conversion) get their own template, and `--print after_move:filepath` reports the
-final path.
+thumbnail conversion) get their own template. Progress is read from both output streams.
+`--print after_move:filepath` reports the staged output path on stdout.
 
 ### "Wait" in the one-download-at-a-time prompt
 "Wait" keeps the current download running and holds the new URL; when the current download
-ends (finished, failed or cancelled), the new URL's Download sheet opens. Only one URL is
-held — a later one replaces it — so this is not a download queue (out of scope for v1).
+finishes, fails or is cancelled, metadata lookup starts for the waiting URL. A successful
+download keeps ownership until the library refresh finishes. Only one waiting URL is held,
+and accepting Wait for a later URL replaces it.
 
 ### Extractor-breakage hint
 A failure is treated as "update yt-dlp" when stderr contains yt-dlp's own "please report this

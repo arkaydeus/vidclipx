@@ -83,6 +83,16 @@ import Testing
         #expect(MediaFormatting.clock(.infinity) == nil)
     }
 
+    @Test func outOfRangeProgressSpeedIsOmitted() throws {
+        let event = YtDlpOutput.parse("[vidclipx:progress] downloading|10|100|NA|1e30|NA|NA|NA|avc1|none")
+        guard case let .progress(update)? = event else {
+            Issue.record("Expected progress")
+            return
+        }
+        #expect(MediaFormatting.progressLine(update) == "10%")
+        #expect(MediaFormatting.clock(Double(Int.max)) == nil)
+    }
+
     @Test func formatsProgressLines() {
         let progress = DownloadProgress(stage: .downloading(.video), fraction: 0.426, speed: 3_100_000, eta: 12)
         #expect(MediaFormatting.progressLine(progress) == "42% · 3.1 MB/s · 0:12 left")

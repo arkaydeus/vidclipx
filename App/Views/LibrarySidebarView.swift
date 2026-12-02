@@ -13,7 +13,8 @@ struct LibrarySidebarView: View {
             if let active = downloads.activeDownload {
                 Section("Downloading") {
                     ActiveDownloadRow(
-                        download: active, isCancelling: downloads.isCancelling, queuedURL: downloads.queuedURL
+                        download: active, isCancelling: downloads.isCancelling,
+                        canCancel: downloads.canCancelDownload, queuedURL: downloads.queuedURL
                     ) { downloads.cancelDownload() }
                     .selectionDisabled()
                 }
@@ -75,6 +76,7 @@ private struct LibraryRow: View {
 private struct ActiveDownloadRow: View {
     let download: DownloadModel.ActiveDownload
     let isCancelling: Bool
+    let canCancel: Bool
     let queuedURL: URL?
     let onCancel: () -> Void
 
@@ -95,12 +97,15 @@ private struct ActiveDownloadRow: View {
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
-                    .disabled(isCancelling)
+                    .disabled(!canCancel)
                     .help("Cancel Download")
             }
             if isCancelling {
                 ProgressView().progressViewStyle(.linear)
                 Text("Cancelling…").font(.caption).foregroundStyle(.secondary)
+            } else if !canCancel {
+                ProgressView().progressViewStyle(.linear)
+                Text("Refreshing library…").font(.caption).foregroundStyle(.secondary)
             } else {
                 if let fraction = download.progress.fraction {
                     ProgressView(value: fraction).progressViewStyle(.linear)

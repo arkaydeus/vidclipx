@@ -13,6 +13,12 @@ Start the app with `make run`. Tools must be ready (first-run Tools sheet).
 downloads a short YouTube video with the real managed tools and checks the file, sidecars and
 library listing. Set `VIDCLIPX_TEST_VIDEO_URL` to try another site.
 
+## Offline pinned-tool checks
+
+With the pinned managed tools already installed, run
+`cd Packages/VidClipXCore && VIDCLIPX_PINNED_FIXTURES=1 swift test --filter PinnedDownloadFixtureTests`
+to check format selection, merge progress and audio extraction using local fixtures.
+
 ## M1 — Download
 
 ### YouTube
@@ -29,9 +35,14 @@ library listing. Set `VIDCLIPX_TEST_VIDEO_URL` to try another site.
 - [ ] In Finder, the library folder (`~/Movies/VidClipX` by default) contains
       `<title> [<id>].mp4`, `<title> [<id>].info.json` and `<title> [<id>].jpg`, and no
       `.vidclipx-partial` folder or `.part` files.
-- [ ] Download at 2160p on a 4K video: the file is VP9 or AV1 as labelled (in an MP4 or MKV),
-      not 1080p H.264.
-- [ ] Download "Audio only": an `.m4a` file appears in the library.
+- [ ] Choose 2160p on a 4K video whose H.264 formats top out at 1080p. The picker shows
+      “2160p max · 1080p · H.264” and the downloaded file is 1080p H.264. Choose Best to get
+      yt-dlp’s preferred 4K format and verify its codec matches the label.
+- [ ] Download “Audio only” from a combined MP4 with AAC. The library shows an audio file
+      with no video track.
+- [ ] Download the same video twice. Both copies appear, and the first still opens.
+- [ ] Quit with Cmd-Q during a download. VidClipX exits after removing the job directory
+      and stopping yt-dlp and ffmpeg.
 - [ ] Drag a YouTube link from Safari or Chrome (the address bar or a link on a page) onto the
       window. The window shows a blue outline while dragging, and the Download sheet opens.
 
@@ -43,6 +54,8 @@ library listing. Set `VIDCLIPX_TEST_VIDEO_URL` to try another site.
 - [ ] Start a long download, then click the ⓧ in the sidebar row. It shows "Cancelling…",
       then disappears within a few seconds. In Activity Monitor, no `yt-dlp` or
       `ffmpeg` process is left running. No partial files remain in the library folder.
+- [ ] Start a long download and reinstall a tool in Settings. The progress row and Cancel
+      button remain accessible during maintenance and after a failed reinstall.
 - [ ] Start a long download, then paste another URL. An alert asks whether to cancel the
       current download or wait.
   - [ ] **Wait:** the first download continues; the sidebar row shows "Next: <site>". When it

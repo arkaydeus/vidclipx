@@ -56,9 +56,16 @@ final class LibraryModel {
 
     private let settings: DownloadSettingsModel
     private var generation = 0
+    private let scan: @Sendable (URL) async -> [LibraryVideo]
 
-    init(settings: DownloadSettingsModel) {
+    init(
+        settings: DownloadSettingsModel,
+        scan: @escaping @Sendable (URL) async -> [LibraryVideo] = { folder in
+            await Task.detached(priority: .userInitiated) { LibraryScanner.scan(folder) }.value
+        }
+    ) {
         self.settings = settings
+        self.scan = scan
     }
 
     var folder: URL { settings.libraryFolder }
@@ -69,8 +76,8 @@ final class LibraryModel {
         generation += 1
         let current = generation
         let folder = folder
-        let scanned = await Task.detached(priority: .userInitiated) { LibraryScanner.scan(folder) }.value
-        guard current == generation else { return }
+        let scanned = await scan(folder)
+        guard current == generation, folder == self.folder else { return }
         items = scanned
         if let selection, !scanned.contains(where: { $0.id == selection }) { self.selection = nil }
     }
