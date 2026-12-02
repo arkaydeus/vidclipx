@@ -24,3 +24,7 @@ extension DownloadError: LocalizedError {
 extension VideoMetadata.DecodeError: LocalizedError {
     public var errorDescription: String? { description }
 }
+
+extension IngestError: LocalizedError {
+    public var errorDescription: String? { description }
+}
