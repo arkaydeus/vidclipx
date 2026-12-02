@@ -21,6 +21,45 @@ import Testing
     ])
     func rejectsInvalidManifests(json: String) {
         #expect(throws: ToolManifestError.self) { try ToolManifest.decode(Data(json.utf8)) }
+        #expect(throws: ToolManifestError.self) { try JSONDecoder().decode(ToolManifest.self, from: Data(json.utf8)) }
+    }
+
+    @Test func rejectsDuplicateIDsAtEveryManifestEntryPoint() throws {
+        let tool = try #require(try ToolManifest.bundled()[.deno])
+        #expect(throws: ToolManifestError.duplicateTool) { try ToolManifest(tools: [tool, tool]) }
+        let duplicates = try JSONEncoder().encode(["tools": [tool, tool]])
+        #expect(throws: ToolManifestError.duplicateTool) {
+            try JSONDecoder().decode(ToolManifest.self, from: duplicates)
+        }
+    }
+
+    @Test(arguments: [".install.json", ".INSTALL.JSON", "../deno"])
+    func rejectsUnsafeExecutableNames(name: String) throws {
+        let manifest = try ToolManifest.bundled()
+        var tool = try #require(manifest[.deno])
+        tool.executable = name
+        let expected = ToolManifestError.unsafePathComponent(.deno, name)
+        #expect(throws: expected) { try manifest.replacing(tool) }
+        #expect(throws: expected) {
+            try JSONDecoder().decode(ToolManifest.self, from: JSONEncoder().encode(["tools": [tool]]))
+        }
+    }
+
+    @Test(arguments: ["", "/bin/tool", "../file", "../extracted-evil/file", "dir/../file", "dir//file", "./file"])
+    func rejectsUnsafeArchiveMembers(path: String) throws {
+        var tool = try #require(try ToolManifest.bundled()[.deno])
+        tool.pathInArchive = path
+        let expected = ToolManifestError.unsafePathComponent(.deno, path)
+        #expect(throws: expected) { try ToolManifest(tools: [tool]) }
+        #expect(throws: expected) {
+            try JSONDecoder().decode(ToolManifest.self, from: JSONEncoder().encode(["tools": [tool]]))
+        }
+    }
+
+    @Test func rejectsNonASCIIChecksums() throws {
+        var tool = try #require(try ToolManifest.bundled()[.deno])
+        tool.sha256 = String(repeating: "Ａ", count: 64)
+        #expect(throws: ToolManifestError.invalidChecksum(.deno)) { try ToolManifest(tools: [tool]) }
     }
 
     @Test func checksumOfKnownData() {
@@ -58,6 +97,18 @@ import Testing
 
         await #expect(throws: YtDlpRelease.ResolveError.invalidVersion("nightly")) {
             try await YtDlpRelease.spec(version: "nightly", basedOn: base, fetcher: fetcher)
+        }
+    }
+
+    @Test func rejectsChecksumListWithoutMacOSAsset() async throws {
+        let version = "2025.01.02"
+        let base = try #require(try ToolManifest.bundled()[.ytDlp])
+        let fetcher = LocalFetcher(data: [
+            YtDlpRelease.releaseURL(version: version, file: "SHA2-256SUMS"):
+                Data("\(String(repeating: "1", count: 64))  yt-dlp_macos.zip".utf8),
+        ])
+        await #expect(throws: YtDlpRelease.ResolveError.assetNotListed(version: version)) {
+            try await YtDlpRelease.spec(version: version, basedOn: base, fetcher: fetcher)
         }
     }
 }

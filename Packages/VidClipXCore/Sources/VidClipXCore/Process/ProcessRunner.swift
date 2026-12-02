@@ -39,6 +39,7 @@ public struct ProcessResult: Sendable, Hashable {
 
 public enum ProcessRunnerError: Error, Sendable, Hashable, CustomStringConvertible {
     case launchFailed(executable: String, errno: Int32)
+    case waitFailed(pid: Int32, errno: Int32)
     case nonZeroExit(code: Int32, stderrTail: [String])
     case killedBySignal(Int32, stderrTail: [String])
     case timedOut(after: Duration)
@@ -47,6 +48,8 @@ public enum ProcessRunnerError: Error, Sendable, Hashable, CustomStringConvertib
         switch self {
         case let .launchFailed(executable, errno):
             "Could not launch \(executable): \(String(cString: strerror(errno)))"
+        case let .waitFailed(pid, errno):
+            "Could not obtain exit status for process \(pid): \(String(cString: strerror(errno)))"
         case let .nonZeroExit(code, tail):
             "Process exited with code \(code)" + (tail.isEmpty ? "" : ":\n" + tail.joined(separator: "\n"))
         case let .killedBySignal(signal, tail):
@@ -70,6 +73,14 @@ public enum ProcessRunner {
     public static func stream(
         _ command: Command,
         gracePeriod: Duration = defaultGracePeriod
+    ) -> AsyncThrowingStream<ProcessOutput, any Error> {
+        stream(command, gracePeriod: gracePeriod, reap: Darwin.waitpid)
+    }
+
+    typealias Reap = @Sendable (pid_t, UnsafeMutablePointer<Int32>, Int32) -> pid_t
+
+    static func stream(
+        _ command: Command, gracePeriod: Duration = defaultGracePeriod, reap: @escaping Reap
     ) -> AsyncThrowingStream<ProcessOutput, any Error> {
         AsyncThrowingStream { continuation in
             let child: SpawnedChild
@@ -95,20 +106,22 @@ public enum ProcessRunner {
                         }
                     }
                 }
-                switch await child.exitStatus() {
-                case .exited(0):
+                switch await child.exitStatus(reap: reap) {
+                case .success(.exited(0)):
                     continuation.finish()
-                case let .exited(code):
+                case let .success(.exited(code)):
                     continuation.finish(throwing: ProcessRunnerError.nonZeroExit(code: code, stderrTail: tail.lines))
-                case let .signaled(signal):
+                case let .success(.signaled(signal)):
                     continuation.finish(throwing: ProcessRunnerError.killedBySignal(signal, stderrTail: tail.lines))
+                case let .failure(error):
+                    continuation.finish(throwing: error)
                 }
             }
 
             continuation.onTermination = { termination in
                 if case .cancelled = termination {
-                    reader.cancel()
                     child.terminate(gracePeriod: gracePeriod)
+                    reader.cancel()
                 }
             }
         }
@@ -122,6 +135,7 @@ public enum ProcessRunner {
         gracePeriod: Duration = defaultGracePeriod
     ) async throws -> ProcessResult {
         let collect: @Sendable () async throws -> ProcessResult = {
+            try Task.checkCancellation()
             var out: [String] = []
             var err: [String] = []
             for try await line in stream(command, gracePeriod: gracePeriod) {
@@ -190,18 +204,17 @@ private final class SpawnedChild: Sendable {
     /// Read ends of the output pipes. Ownership passes to `PipeLines`, which closes them.
     let stdoutFD: Int32
     let stderrFD: Int32
-    private let exit: Mutex<ExitState>
+    private let group = Mutex(GroupState())
 
-    private struct ExitState {
-        var status: ExitStatus?
-        var waiters: [CheckedContinuation<ExitStatus, Never>] = []
+    private struct GroupState {
+        var cleanup: Task<Void, Never>?
+        var reaped = false
     }
 
     private init(pid: pid_t, stdoutFD: Int32, stderrFD: Int32) {
         self.pid = pid
         self.stdoutFD = stdoutFD
         self.stderrFD = stderrFD
-        self.exit = Mutex(ExitState())
     }
 
     static func spawn(_ command: Command) throws -> SpawnedChild {
@@ -253,46 +266,53 @@ private final class SpawnedChild: Sendable {
             throw ProcessRunnerError.launchFailed(executable: path, errno: rc)
         }
 
-        let child = SpawnedChild(pid: pid, stdoutFD: outFDs[0], stderrFD: errFDs[0])
-        child.startReaping()
-        return child
+        return SpawnedChild(pid: pid, stdoutFD: outFDs[0], stderrFD: errFDs[0])
     }
 
-    private func startReaping() {
-        let pid = self.pid
-        DispatchQueue.global(qos: .utility).async { [self] in
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) == -1, errno == EINTR {}
-            let exitStatus = ExitStatus(waitStatus: status)
-            let waiters = exit.withLock { state in
-                state.status = exitStatus
-                defer { state.waiters = [] }
-                return state.waiters
+    func exitStatus(reap: @escaping ProcessRunner.Reap) async -> Result<ExitStatus, ProcessRunnerError> {
+        let waitError: Int32? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [pid] in
+                // Keep the leader's PID reserved until a concurrent group cleanup finishes.
+                var info = siginfo_t()
+                var result: Int32
+                repeat { result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) }
+                while result == -1 && errno == EINTR
+                continuation.resume(returning: result == -1 ? errno : nil)
             }
-            waiters.forEach { $0.resume(returning: exitStatus) }
+        }
+        let decision = group.withLock { state -> Result<ExitStatus, ProcessRunnerError>? in
+            if let waitError {
+                state.reaped = true
+                return .failure(.waitFailed(pid: pid, errno: waitError))
+            }
+            guard state.cleanup == nil else { return nil }
+            state.reaped = true
+            return reapLeader(reap)
+        }
+        if let decision { return decision }
+        await group.withLock { $0.cleanup }?.value
+        return group.withLock { state in
+            state.reaped = true
+            return reapLeader(reap)
         }
     }
 
-    func exitStatus() async -> ExitStatus {
-        await withCheckedContinuation { continuation in
-            let ready: ExitStatus? = exit.withLock { state in
-                if let status = state.status { return status }
-                state.waiters.append(continuation)
-                return nil
-            }
-            if let ready { continuation.resume(returning: ready) }
-        }
+    private func reapLeader(_ reap: ProcessRunner.Reap) -> Result<ExitStatus, ProcessRunnerError> {
+        var status: Int32 = 0
+        var result: pid_t
+        repeat { result = reap(pid, &status, 0) } while result == -1 && errno == EINTR
+        guard result == pid else { return .failure(.waitFailed(pid: pid, errno: errno)) }
+        return .success(ExitStatus(waitStatus: status))
     }
 
-    private var hasExited: Bool { exit.withLock { $0.status != nil } }
-
-    /// SIGTERM the whole process group, then SIGKILL it if the leader is still alive.
+    /// SIGTERM and SIGKILL target the group even if its leader already exited.
     func terminate(gracePeriod: Duration) {
-        guard !hasExited else { return }
-        kill(-pid, SIGTERM)
-        Task.detached { [self] in
-            try? await Task.sleep(for: gracePeriod)
-            if !hasExited { kill(-pid, SIGKILL) }
+        group.withLock { state in
+            guard !state.reaped, state.cleanup == nil, kill(-pid, SIGTERM) == 0 else { return }
+            state.cleanup = Task.detached { [pid] in
+                try? await Task.sleep(for: gracePeriod)
+                kill(-pid, SIGKILL)
+            }
         }
     }
 }

@@ -68,7 +68,8 @@ What was checked for each pin:
 - yt-dlp is always invoked with `--ffmpeg-location <managed>` and
   `--no-js-runtimes --js-runtimes deno:<managed path>`, so whatever happens to be
   installed on the system never changes which tools are used.
-- Old versions are garbage-collected once a new version installs successfully.
+- Installed versions stay available so another window or app instance can keep
+  using its pinned path.
 
 > JS runtime: **Deno** (decided). yt-dlp (checked against 2026.10.26) supports deno, node,
 > quickjs and bun. Deno is enabled by default and has the highest priority.

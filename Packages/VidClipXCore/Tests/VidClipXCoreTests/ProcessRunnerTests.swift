@@ -62,13 +62,22 @@ private let sh = URL(filePath: "/bin/sh")
     }
 
     @Test func timeoutKillsProcess() async throws {
+        let directory = try TemporaryDirectory()
+        let pidFile = directory.url.appending(path: "descendant.pid")
         let clock = ContinuousClock()
         let started = clock.now
         let error = await #expect(throws: ProcessRunnerError.self) {
-            try await ProcessRunner.run(Command(sh, ["-c", "sleep 30"]), timeout: .milliseconds(300))
+            try await ProcessRunner.run(
+                Command(sh, ["-c", #"sleep 30 & echo "$!" > "$1"; wait"#, "fixture", pidFile.path]),
+                timeout: .seconds(1),
+                gracePeriod: .milliseconds(150)
+            )
         }
-        #expect(error == .timedOut(after: .milliseconds(300)))
+        #expect(error == .timedOut(after: .seconds(1)))
         #expect(clock.now - started < .seconds(5))
+        let text = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = try #require(pid_t(text))
+        #expect(try await eventually { kill(pid, 0) == -1 && errno == ESRCH })
     }
 
     /// Cancelling must kill grandchildren too (e.g. the ffmpeg that yt-dlp spawns).
@@ -98,5 +107,56 @@ private let sh = URL(filePath: "/bin/sh")
             alive = kill(sleeper, 0) == 0
         }
         #expect(!alive, "grandchild \(sleeper) survived cancellation")
+    }
+
+    @Test(arguments: [true, false])
+    func cancelsTermIgnoringDescendantsWhenLeaderExits(leaderExitsBeforeCancellation: Bool) async throws {
+        let script = #"""
+        echo "leader $$"
+        /bin/sh -c 'trap "" TERM; echo "descendant $$"; exec /bin/sleep 30' &
+        """# + (leaderExitsBeforeCancellation ? "\nexit 0" : "\nwait")
+        let pids = Mutex<[String: pid_t]>([:])
+        let consumer = Task {
+            for try await line in ProcessRunner.stream(Command(sh, ["-c", script]), gracePeriod: .milliseconds(200)) {
+                guard case let .stdout(text) = line else { continue }
+                let fields = text.split(separator: " ")
+                if fields.count == 2, let pid = pid_t(fields[1]) {
+                    pids.withLock { $0[String(fields[0])] = pid }
+                }
+            }
+        }
+        defer { consumer.cancel() }
+        try await #require(eventually { pids.withLock { $0.count } == 2 })
+        let leader = try #require(pids.withLock { $0["leader"] })
+        let descendant = try #require(pids.withLock { $0["descendant"] })
+        #expect(kill(descendant, 0) == 0)
+        if leaderExitsBeforeCancellation {
+            try await #require(eventually {
+                let process = try? await ProcessRunner.run(Command(URL(filePath: "/bin/ps"), ["-o", "stat=", "-p", "\(leader)"]))
+                return process == nil || process?.stdout.hasPrefix("Z") == true
+            })
+        }
+
+        consumer.cancel()
+        _ = await consumer.result
+        #expect(try await eventually { kill(descendant, 0) == -1 && errno == ESRCH })
+        #expect(try await eventually { kill(leader, 0) == -1 && errno == ESRCH })
+    }
+
+    @Test func reportsWaitpidFailureAfterSpawn() async throws {
+        let error = await #expect(throws: ProcessRunnerError.self) {
+            let stream = ProcessRunner.stream(Command(sh, ["-c", "exit 0"])) { pid, status, options in
+                guard Darwin.waitpid(pid, status, options) == pid else { return -1 }
+                errno = ECHILD
+                return -1
+            }
+            for try await _ in stream {}
+        }
+        guard case let .waitFailed(pid, code) = error else {
+            Issue.record("Unexpected error: \(String(describing: error))")
+            return
+        }
+        #expect(pid > 0)
+        #expect(code == ECHILD)
     }
 }

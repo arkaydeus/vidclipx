@@ -10,9 +10,10 @@ Requires Xcode 27+ (Swift 6) and [mise](https://mise.jdx.dev) (pins XcodeGen).
 
 ```sh
 mise install        # XcodeGen 2.46.0
-make project        # generate VidClipX.xcodeproj from project.yml
+make project        # generate VidClipX.xcodeproj using mise's pinned XcodeGen
 make run            # build and launch
 make test           # VidClipXCore unit tests
+make test-app       # app tool setup and readiness tests
 make test-network   # download the real pinned tools into a temp dir and run them
 ```
 

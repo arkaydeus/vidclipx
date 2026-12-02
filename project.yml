@@ -38,4 +38,17 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.video
     scheme:
       testTargets:
+        - VidClipXTests
         - package: VidClipXCore/VidClipXCoreTests
+  VidClipXTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: AppTests
+    dependencies:
+      - target: VidClipX
+      - package: VidClipXCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"

@@ -41,7 +41,7 @@ struct ToolsSetupView: View {
                     Task { await tools.installMissing() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(tools.isBusy || tools.configurationError != nil)
+                .disabled(!tools.canManageTools)
             }
         }
         .padding(28)

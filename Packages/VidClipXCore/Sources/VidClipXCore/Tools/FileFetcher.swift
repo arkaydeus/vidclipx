@@ -38,11 +38,12 @@ public struct URLSessionFileFetcher: FileFetcher {
         defer { session.finishTasksAndInvalidate() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                delegate.start(task: session.downloadTask(with: url), continuation: continuation)
+                delegate.start(continuation: continuation) { session.downloadTask(with: url) }
             }
         } onCancel: {
             delegate.cancel()
         }
+        try Task.checkCancellation()
     }
 
     public func data(from url: URL) async throws -> Data {
@@ -54,7 +55,7 @@ public struct URLSessionFileFetcher: FileFetcher {
     }
 }
 
-private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, Sendable {
+final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, Sendable {
     private struct State {
         var task: URLSessionDownloadTask?
         var continuation: CheckedContinuation<Void, any Error>?
@@ -71,16 +72,20 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, Send
         self.progress = progress
     }
 
-    func start(task: URLSessionDownloadTask, continuation: CheckedContinuation<Void, any Error>) {
-        let alreadyCancelled = state.withLock { state in
+    func start(
+        continuation: CheckedContinuation<Void, any Error>, makeTask: () -> URLSessionDownloadTask
+    ) {
+        let task = state.withLock { state -> URLSessionDownloadTask? in
+            guard !state.cancelled else { return nil }
+            let task = makeTask()
             state.task = task
             state.continuation = continuation
-            return state.cancelled
+            return task
         }
-        if alreadyCancelled {
-            finish(with: CancellationError())
-        } else {
+        if let task {
             task.resume()
+        } else {
+            continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -94,7 +99,10 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, Send
 
     private func finish(with error: (any Error)?) {
         let continuation = state.withLock { state in
-            defer { state.continuation = nil }
+            defer {
+                state.continuation = nil
+                state.task = nil
+            }
             return state.continuation
         }
         if let error {

@@ -20,7 +20,7 @@ private struct ToolsSettingsView: View {
                     ToolRowView(row: row) {
                         Task { await tools.reinstall(row.id) }
                     }
-                    .disabled(tools.isBusy)
+                    .disabled(!tools.canManageTools)
                     .padding(.vertical, 8)
                     if row.id != tools.rows.last?.id { Divider() }
                 }
@@ -31,14 +31,14 @@ private struct ToolsSettingsView: View {
                 Spacer()
                 if tools.isBusy { ProgressView().controlSize(.small) }
                 Button("Verify Checksums") {
-                    Task { await tools.refresh(deep: true) }
+                    Task { await tools.refresh() }
                 }
-                .disabled(tools.isBusy)
+                .disabled(!tools.canManageTools)
                 if !tools.allReady {
                     Button("Download Missing") {
                         Task { await tools.installMissing() }
                     }
-                    .disabled(tools.isBusy)
+                    .disabled(!tools.canManageTools)
                 }
             }
         }
