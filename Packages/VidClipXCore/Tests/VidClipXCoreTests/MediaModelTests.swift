@@ -85,6 +85,14 @@ import Testing
         #expect(unknown.lastFrame(duration: nil) == 0)
     }
 
+    @Test func stepsWholeSecondsOnTheGrid() {
+        #expect(grid24.frame(10, offsetBySeconds: 1) == 34)
+        #expect(grid24.frame(10, offsetBySeconds: -1) == 0)
+        #expect(gridNTSC.frame(0, offsetBySeconds: 1) == 30)
+        #expect(gridNTSC.frame(0, offsetBySeconds: 10) == 299)  // 299.7 frames in
+        #expect(gridNTSC.frame(300, offsetBySeconds: -10) == 0)
+    }
+
     @Test func snapsToTheStartOfTheContainingFrame() {
         #expect(grid24.snap(RationalTime(value: 13, timescale: 24 * 2)) == RationalTime(value: 6, timescale: 24))
     }

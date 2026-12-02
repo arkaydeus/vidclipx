@@ -2,6 +2,7 @@ import SwiftUI
 import VidClipXCore
 
 /// Library sidebar: the running download (if any), then every download in the library folder.
+/// Selecting a download opens it in the editor.
 struct LibrarySidebarView: View {
     @Environment(LibraryModel.self) private var library
     @Environment(DownloadModel.self) private var downloads
@@ -25,6 +26,9 @@ struct LibrarySidebarView: View {
                         .tag(item.id)
                         .contextMenu {
                             Button("Show in Finder") { library.reveal(item) }
+                            if let page = item.webpageURL {
+                                Link("Open Original Page", destination: page)
+                            }
                         }
                 }
             }
@@ -127,51 +131,5 @@ private struct ActiveDownloadRow: View {
             }
         }
         .padding(.vertical, 4)
-    }
-}
-
-/// Details for a library item. Opening it in the editor arrives in M2.
-struct LibraryVideoDetailView: View {
-    let item: LibraryVideo
-    @Environment(LibraryModel.self) private var library
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                LocalThumbnail(url: item.thumbnailURL)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .frame(maxWidth: 640)
-                    .clipShape(.rect(cornerRadius: 10))
-                Text(item.title)
-                    .font(.title2.weight(.semibold))
-                    .textSelection(.enabled)
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                    if let duration = MediaFormatting.clock(item.duration) {
-                        row("Duration", duration)
-                    }
-                    if let uploader = item.uploader { row("Uploader", uploader) }
-                    row("File", item.mediaURL.lastPathComponent)
-                    if let size = item.fileSize { row("Size", size.formatted(.byteCount(style: .file))) }
-                }
-                HStack {
-                    Button("Show in Finder", systemImage: "folder") { library.reveal(item) }
-                    if let page = item.webpageURL {
-                        Link(destination: page) { Label("Open Original Page", systemImage: "safari") }
-                    }
-                }
-                Text("Preview and editing arrive in a later version.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func row(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(.secondary)
-            Text(value).textSelection(.enabled)
-        }
     }
 }

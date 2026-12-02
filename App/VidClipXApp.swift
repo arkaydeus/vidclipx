@@ -9,6 +9,7 @@ struct VidClipXApp: App {
     @State private var settings: DownloadSettingsModel
     @State private var library: LibraryModel
     @State private var downloads: DownloadModel
+    @State private var editor: EditorModel
 
     init() {
         let tools = ToolsModel()
@@ -17,14 +18,19 @@ struct VidClipXApp: App {
         _tools = State(initialValue: tools)
         _settings = State(initialValue: settings)
         _library = State(initialValue: library)
-        _downloads = State(initialValue: DownloadModel(settings: settings, library: library) {
+        let downloads = DownloadModel(settings: settings, library: library) {
             guard let paths = tools.paths,
                   [paths.ytDlp, paths.ffmpeg, paths.ffprobe, paths.deno].allSatisfy({
                       FileManager.default.isExecutableFile(atPath: $0.path)
                   })
             else { return nil }
             return Downloader(tools: try YtDlpTools.managed(paths))
-        })
+        }
+        let editor = EditorModel(makeIngest: EditorModel.managedIngest(tools))
+        // A finished download opens in the editor.
+        downloads.onFinished = { [weak editor] file in editor?.open(file) }
+        _downloads = State(initialValue: downloads)
+        _editor = State(initialValue: editor)
     }
 
     var body: some Scene {
@@ -34,13 +40,18 @@ struct VidClipXApp: App {
                 .environment(settings)
                 .environment(library)
                 .environment(downloads)
-                .onAppear { delegate.downloads = downloads }
+                .environment(editor)
+                .onAppear {
+                    delegate.downloads = downloads
+                    delegate.editor = editor
+                }
                 .task {
                     let folder = settings.libraryFolder
                     await Task.detached(priority: .utility) { Downloader.removeStaleDownloads(in: folder) }.value
                 }
         }
-        .defaultSize(width: 1100, height: 700)
+        .defaultSize(width: 1280, height: 800)
+        .commands { VidClipXCommands(editor: editor) }
 
         Settings {
             SettingsView()
@@ -51,17 +62,23 @@ struct VidClipXApp: App {
 }
 
 
+/// Quitting waits for a running download or ingest to stop its tools and remove partial files.
 @MainActor
 private final class DownloadTerminationDelegate: NSObject, NSApplicationDelegate {
     weak var downloads: DownloadModel?
+    weak var editor: EditorModel?
     private var isWaiting = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isWaiting { return .terminateLater }
-        guard let downloads, downloads.hasPendingTask else { return .terminateNow }
+        let downloads = downloads?.hasPendingTask == true ? downloads : nil
+        let editor = editor?.hasPendingTask == true ? editor : nil
+        guard downloads != nil || editor != nil else { return .terminateNow }
         isWaiting = true
         Task {
-            await downloads.finishForTermination()
+            async let download: Void? = downloads?.finishForTermination()
+            async let ingest: Void? = editor?.finishForTermination()
+            _ = await (download, ingest)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

@@ -84,6 +84,10 @@ public struct MediaCache: Sendable, Hashable {
 public struct MediaCacheEntry: Sendable, Hashable {
     public var directory: URL
 
+    public init(directory: URL) {
+        self.directory = directory
+    }
+
     /// The ingest record: fingerprint, probe, plan and keyframe index.
     public var recordURL: URL { directory.appending(path: "ingest.json") }
     /// The remuxed MP4 or H.264 proxy, when the plan needs one.

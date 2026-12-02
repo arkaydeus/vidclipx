@@ -167,4 +167,13 @@ public struct FrameGrid: Sendable, Hashable, Codable {
 
     /// The start of the frame containing `time`.
     public func snap(_ time: RationalTime) -> RationalTime { self.time(ofFrame: frame(at: time)) }
+
+    /// The frame exactly `seconds` away from the start of `frame` (one second at 29.97 fps is
+    /// 29 or 30 frames, depending on where it starts).
+    public func frame(_ frame: Int64, offsetBySeconds seconds: Int64) -> Int64 {
+        let start = time(ofFrame: frame)
+        let (shift, overflow) = seconds.multipliedReportingOverflow(by: Int64(start.timescale))
+        guard !overflow else { return seconds < 0 ? 0 : .max }
+        return self.frame(at: RationalTime(value: start.value + shift, timescale: start.timescale))
+    }
 }

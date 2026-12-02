@@ -73,6 +73,18 @@ public struct IngestedMedia: Sendable, Hashable {
     /// The remux or proxy came from the cache (always false for direct previews).
     public var reusedPreview: Bool
 
+    public init(
+        source: URL, previewURL: URL, record: IngestRecord, cache: MediaCacheEntry,
+        reusedRecord: Bool = false, reusedPreview: Bool = false
+    ) {
+        self.source = source
+        self.previewURL = previewURL
+        self.record = record
+        self.cache = cache
+        self.reusedRecord = reusedRecord
+        self.reusedPreview = reusedPreview
+    }
+
     public var info: MediaInfo { record.info }
     public var plan: IngestPlan { record.plan }
     public var keyframes: KeyframeIndex { record.keyframes }

@@ -1,0 +1,470 @@
+import AppKit
+import SwiftUI
+import VidClipXCore
+
+enum TimelineScrub: Equatable {
+    case began
+    case moved(toFrame: Int64)
+    case ended
+}
+
+/// What the timeline draws for one source.
+struct TimelineContent: Equatable {
+    var sourceID: String
+    var duration: Double
+    var rate: FrameRate
+    var lastFrame: Int64
+    /// Keyframe times in seconds (drawing positions only).
+    var keyframes: [Double]
+    var hasVideo: Bool
+    var hasAudio: Bool
+
+    init(media: IngestedMedia, lastFrame: Int64) {
+        sourceID = media.cache.directory.lastPathComponent
+        let grid = media.frameGrid
+        let end = grid.time(ofFrame: lastFrame + 1).seconds
+        duration = max(media.duration?.seconds ?? end, end, 0.001)
+        rate = grid.rate
+        self.lastFrame = lastFrame
+        keyframes = media.keyframes.times.map(\.seconds)
+        hasVideo = media.info.video != nil
+        hasAudio = media.info.audio != nil
+    }
+}
+
+/// The timeline (spec §4.4): ruler, keyframe ticks, filmstrip and waveform, with pinch,
+/// ⌘+/⌘− zoom and horizontal scrolling. Clicking or dragging moves the playhead.
+struct TimelineView: NSViewRepresentable {
+    let content: TimelineContent
+    let thumbnails: ThumbnailProvider?
+    let waveform: WaveformPeaks?
+    let waveformLoaded: Bool
+    let playheadFrame: Int64
+    let isPlaying: Bool
+    let zoomRequest: EditorModel.ZoomRequest?
+    let onScrub: (TimelineScrub) -> Void
+
+    func makeNSView(context: Context) -> TimelineScrollView {
+        TimelineScrollView()
+    }
+
+    func updateNSView(_ view: TimelineScrollView, context: Context) {
+        view.canvas.onScrub = onScrub
+        view.configure(content: content, thumbnails: thumbnails)
+        view.canvas.setWaveform(waveform, loaded: waveformLoaded)
+        if let zoomRequest { view.apply(zoomRequest) }
+        view.movePlayhead(to: playheadFrame, isPlaying: isPlaying)
+    }
+}
+
+final class TimelineScrollView: NSScrollView {
+    let canvas = TimelineCanvas()
+    /// 1 shows the whole source; larger values zoom in.
+    private var zoomScale: CGFloat = 1
+    private var appliedZoomRequestID: Int?
+    private var isLayingOut = false
+    private var lastPlayheadFrame: Int64?
+
+    /// The closest zoom: this many points per frame.
+    static let maximumPointsPerFrame: CGFloat = 48
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        drawsBackground = true
+        backgroundColor = .textBackgroundColor
+        hasHorizontalScroller = true
+        hasVerticalScroller = false
+        horizontalScrollElasticity = .allowed
+        verticalScrollElasticity = .none
+        scrollerStyle = .overlay
+        documentView = canvas
+        setAccessibilityLabel("Timeline")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    private var visibleWidth: CGFloat { max(1, contentView.bounds.width) }
+    private var fitPointsPerSecond: CGFloat { visibleWidth / CGFloat(max(canvas.content?.duration ?? 1, 0.001)) }
+    private var maximumScale: CGFloat {
+        guard let content = canvas.content else { return 1 }
+        let maximum = CGFloat(content.rate.framesPerSecond) * Self.maximumPointsPerFrame
+        return max(1, maximum / fitPointsPerSecond)
+    }
+
+    func configure(content: TimelineContent, thumbnails: ThumbnailProvider?) {
+        if canvas.content?.sourceID != content.sourceID {
+            zoomScale = 1
+            lastPlayheadFrame = nil
+            appliedZoomRequestID = nil
+            canvas.content = content
+            canvas.thumbnails = thumbnails
+            thumbnails?.onUpdate = { [weak canvas] in
+                guard let canvas else { return }
+                canvas.setNeedsDisplay(canvas.visibleRect)
+            }
+            layoutCanvas(anchor: nil)
+            contentView.scroll(to: .zero)
+            reflectScrolledClipView(contentView)
+        } else if canvas.content != content {
+            canvas.content = content
+            layoutCanvas(anchor: nil)
+        }
+    }
+
+    override func tile() {
+        super.tile()
+        layoutCanvas(anchor: nil)
+    }
+
+    /// Sizes the canvas for the zoom. `anchor` keeps a time at the same on-screen position.
+    private func layoutCanvas(anchor: (time: Double, viewX: CGFloat)?) {
+        guard !isLayingOut, let content = canvas.content else { return }
+        isLayingOut = true
+        defer { isLayingOut = false }
+        zoomScale = min(max(1, zoomScale), maximumScale)
+        let pointsPerSecond = fitPointsPerSecond * zoomScale
+        let width = max(visibleWidth, (CGFloat(content.duration) * pointsPerSecond).rounded(.up))
+        let size = NSSize(width: width, height: contentView.bounds.height)
+        let changed = canvas.pointsPerSecond != pointsPerSecond || canvas.frame.size != size
+        canvas.pointsPerSecond = pointsPerSecond
+        if canvas.frame.size != size { canvas.setFrameSize(size) }
+        if let anchor {
+            let maxX = max(0, width - visibleWidth)
+            let x = min(max(0, CGFloat(anchor.time) * pointsPerSecond - anchor.viewX), maxX)
+            contentView.scroll(to: NSPoint(x: x, y: 0))
+            reflectScrolledClipView(contentView)
+        }
+        if changed { canvas.needsDisplay = true }
+    }
+
+    private func zoom(by factor: CGFloat, anchorViewX: CGFloat) {
+        guard canvas.content != nil, factor.isFinite, factor > 0 else { return }
+        let time = Double((contentView.bounds.minX + anchorViewX) / canvas.pointsPerSecond)
+        zoomScale = min(max(1, zoomScale * factor), maximumScale)
+        layoutCanvas(anchor: (time, anchorViewX))
+    }
+
+    func apply(_ request: EditorModel.ZoomRequest) {
+        guard request.id != appliedZoomRequestID else { return }
+        appliedZoomRequestID = request.id
+        // Zoom around the playhead when it's on screen, otherwise around the middle.
+        let playheadX = canvas.playheadX - contentView.bounds.minX
+        let anchor = (0...visibleWidth).contains(playheadX) ? playheadX : visibleWidth / 2
+        switch request.action {
+        case .zoomIn: zoom(by: 2, anchorViewX: anchor)
+        case .zoomOut: zoom(by: 0.5, anchorViewX: anchor)
+        case .fit: zoom(by: 1 / zoomScale, anchorViewX: 0)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        zoom(by: 1 + event.magnification, anchorViewX: point.x - contentView.frame.minX)
+    }
+
+    /// Vertical wheel or trackpad motion scrolls the timeline sideways.
+    override func scrollWheel(with event: NSEvent) {
+        let (dx, dy) = (event.scrollingDeltaX, event.scrollingDeltaY)
+        guard abs(dy) > abs(dx) else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let delta = event.hasPreciseScrollingDeltas ? dy : dy * 12
+        let maxX = max(0, canvas.frame.width - visibleWidth)
+        let x = min(max(0, contentView.bounds.minX - delta), maxX)
+        contentView.scroll(to: NSPoint(x: x, y: 0))
+        reflectScrolledClipView(contentView)
+    }
+
+    /// Moves the playhead, scrolling to keep it in view when it moves off screen.
+    func movePlayhead(to frame: Int64, isPlaying: Bool) {
+        guard frame != lastPlayheadFrame else { return }
+        lastPlayheadFrame = frame
+        canvas.playheadFrame = frame
+        guard !canvas.isScrubbing else { return }
+        let x = canvas.playheadX
+        let visible = contentView.bounds
+        guard x < visible.minX || x > visible.maxX - 2 else { return }
+        let maxX = max(0, canvas.frame.width - visible.width)
+        // While playing, page forward with a little lead; otherwise centre the playhead.
+        let target = isPlaying ? x - visible.width * 0.1 : x - visible.width / 2
+        contentView.scroll(to: NSPoint(x: min(max(0, target), maxX), y: 0))
+        reflectScrolledClipView(contentView)
+    }
+}
+
+/// Draws the timeline rows and handles playhead dragging.
+final class TimelineCanvas: NSView {
+    var content: TimelineContent? {
+        didSet { needsDisplay = true }
+    }
+    var thumbnails: ThumbnailProvider?
+    var pointsPerSecond: CGFloat = 100
+    var onScrub: (TimelineScrub) -> Void = { _ in }
+    private(set) var isScrubbing = false
+    private var waveform: WaveformPeaks?
+    private var waveformLoaded = false
+
+    var playheadFrame: Int64 = 0 {
+        didSet {
+            guard playheadFrame != oldValue else { return }
+            setNeedsDisplay(playheadRect(for: oldValue))
+            setNeedsDisplay(playheadRect(for: playheadFrame))
+        }
+    }
+
+    private enum Layout {
+        static let ruler: CGFloat = 20
+        static let keyframes: CGFloat = 8
+        static let filmstrip: CGFloat = 54
+        static let gap: CGFloat = 2
+        static var filmstripTop: CGFloat { ruler + keyframes }
+        static var waveformTop: CGFloat { filmstripTop + filmstrip + gap }
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+
+    func setWaveform(_ peaks: WaveformPeaks?, loaded: Bool) {
+        guard peaks != waveform || loaded != waveformLoaded else { return }
+        waveform = peaks
+        waveformLoaded = loaded
+        needsDisplay = true
+    }
+
+    private var frameDuration: Double { content.map { 1 / $0.rate.framesPerSecond } ?? 1 / 30 }
+
+    var playheadX: CGFloat { x(ofFrame: playheadFrame) }
+
+    private func x(ofFrame frame: Int64) -> CGFloat {
+        CGFloat(Double(frame) * frameDuration) * pointsPerSecond
+    }
+
+    private func playheadRect(for frame: Int64) -> NSRect {
+        let width = max(1, CGFloat(frameDuration) * pointsPerSecond)
+        return NSRect(x: x(ofFrame: frame) - 8, y: 0, width: width + 16, height: bounds.height)
+    }
+
+    // MARK: Drawing
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.textBackgroundColor.setFill()
+        dirtyRect.fill()
+        guard let content else { return }
+        let endX = CGFloat(content.duration) * pointsPerSecond
+
+        drawRuler(in: dirtyRect, content: content, endX: endX)
+        drawKeyframes(in: dirtyRect, content: content)
+        if content.hasVideo { drawFilmstrip(in: dirtyRect, content: content, endX: endX) }
+        drawWaveform(in: dirtyRect, content: content, endX: endX)
+        drawPlayhead()
+    }
+
+    private func drawRuler(in dirtyRect: NSRect, content: TimelineContent, endX: CGFloat) {
+        NSColor.windowBackgroundColor.setFill()
+        NSRect(x: dirtyRect.minX, y: 0, width: dirtyRect.width, height: Layout.filmstripTop).fill()
+        let step = Self.rulerStep(pointsPerSecond: pointsPerSecond, frameDuration: frameDuration)
+        let minorCount = step.minorDivisions
+        let minorWidth = CGFloat(step.seconds / Double(minorCount)) * pointsPerSecond
+        let firstMajor = Int64((Double(dirtyRect.minX - 80) / Double(pointsPerSecond) / step.seconds).rounded(.down))
+        let lastMajor = Int64((Double(min(dirtyRect.maxX, endX)) / Double(pointsPerSecond) / step.seconds).rounded(.up))
+        let ticks = NSBezierPath()
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        for major in max(0, firstMajor)...max(0, lastMajor) {
+            let seconds = Double(major) * step.seconds
+            let x = CGFloat(seconds) * pointsPerSecond
+            guard x <= endX else { break }
+            ticks.move(to: NSPoint(x: x + 0.5, y: 8))
+            ticks.line(to: NSPoint(x: x + 0.5, y: Layout.ruler))
+            let label = MediaFormatting.rulerLabel(seconds: seconds, showsFraction: step.seconds < 1)
+            (label as NSString).draw(at: NSPoint(x: x + 3, y: 2), withAttributes: attributes)
+            if minorWidth >= 6 {
+                for minor in 1..<minorCount {
+                    let minorX = x + CGFloat(minor) * minorWidth
+                    guard minorX <= endX else { break }
+                    ticks.move(to: NSPoint(x: minorX + 0.5, y: Layout.ruler - 4))
+                    ticks.line(to: NSPoint(x: minorX + 0.5, y: Layout.ruler))
+                }
+            }
+        }
+        NSColor.tertiaryLabelColor.setStroke()
+        ticks.lineWidth = 1
+        ticks.stroke()
+        NSColor.separatorColor.setFill()
+        NSRect(x: dirtyRect.minX, y: Layout.filmstripTop - 1, width: dirtyRect.width, height: 1).fill()
+    }
+
+    struct RulerStep: Equatable {
+        var seconds: Double
+        var minorDivisions: Int
+    }
+
+    /// The smallest "nice" interval that leaves room for a label (at least 80 points).
+    static func rulerStep(pointsPerSecond: CGFloat, frameDuration: Double) -> RulerStep {
+        let frameSteps = [1.0, 2, 5, 10].map { RulerStep(seconds: $0 * frameDuration, minorDivisions: $0 == 1 ? 1 : Int($0)) }
+        let secondSteps: [RulerStep] = [
+            (0.5, 5), (1, 5), (2, 4), (5, 5), (10, 5), (15, 3), (30, 6), (60, 6), (120, 4), (300, 5),
+            (600, 5), (900, 3), (1800, 6), (3600, 6), (7200, 4),
+        ].map { RulerStep(seconds: $0.0, minorDivisions: $0.1) }
+        let candidates = frameSteps.filter { $0.seconds < 0.5 } + secondSteps
+        return candidates.first { CGFloat($0.seconds) * pointsPerSecond >= 80 } ?? secondSteps[secondSteps.count - 1]
+    }
+
+    private func drawKeyframes(in dirtyRect: NSRect, content: TimelineContent) {
+        let keyframes = content.keyframes
+        guard !keyframes.isEmpty else { return }
+        let start = Double(dirtyRect.minX - 2) / Double(pointsPerSecond)
+        let end = Double(dirtyRect.maxX + 2) / Double(pointsPerSecond)
+        var low = 0, high = keyframes.count
+        while low < high {
+            let mid = (low + high) / 2
+            if keyframes[mid] < start { low = mid + 1 } else { high = mid }
+        }
+        let path = NSBezierPath()
+        var lastX = -CGFloat.infinity
+        for index in low..<keyframes.count {
+            let time = keyframes[index]
+            guard time <= end else { break }
+            let x = (CGFloat(time) * pointsPerSecond).rounded() + 0.5
+            // Dense keyframes collapse into one mark per two points.
+            guard x - lastX >= 2 else { continue }
+            lastX = x
+            path.move(to: NSPoint(x: x, y: Layout.ruler + 1))
+            path.line(to: NSPoint(x: x, y: Layout.filmstripTop - 2))
+        }
+        NSColor.systemOrange.setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+    }
+
+    private func drawFilmstrip(in dirtyRect: NSRect, content: TimelineContent, endX: CGFloat) {
+        let rowRect = NSRect(x: dirtyRect.minX, y: Layout.filmstripTop, width: dirtyRect.width, height: Layout.filmstrip)
+        NSColor.quaternaryLabelColor.setFill()
+        rowRect.intersection(NSRect(x: 0, y: 0, width: endX, height: bounds.height)).fill()
+        guard let thumbnails else { return }
+        thumbnails.beginPass()
+        let tileWidth = max(24, Layout.filmstrip * thumbnails.aspectRatio)
+        let step = Filmstrip.frameStep(tileSeconds: Double(tileWidth / pointsPerSecond), rate: content.rate)
+        // Request every visible tile (newest last, so it loads first), but draw only the dirty ones.
+        let visible = visibleRect
+        let first = Int((visible.minX / tileWidth).rounded(.down))
+        let last = Int((min(visible.maxX, endX) / tileWidth).rounded(.up))
+        guard first <= last else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSRect(x: 0, y: Layout.filmstripTop, width: endX, height: Layout.filmstrip).clip()
+        for tile in first...last {
+            let x = CGFloat(tile) * tileWidth
+            guard x < endX else { break }
+            let rect = NSRect(x: x, y: Layout.filmstripTop, width: tileWidth, height: Layout.filmstrip)
+            let frame = Filmstrip.frame(
+                forTileAt: Double(x / pointsPerSecond), step: step, rate: content.rate, lastFrame: content.lastFrame
+            )
+            let image = thumbnails.image(forFrame: frame) ?? thumbnails.placeholder(forFrame: frame)
+            guard rect.intersects(dirtyRect), let image else { continue }
+            NSImage(cgImage: image, size: rect.size).draw(
+                in: rect, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil
+            )
+            NSColor.black.withAlphaComponent(0.25).setFill()
+            NSRect(x: rect.maxX - 1, y: rect.minY, width: 1, height: rect.height).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func drawWaveform(in dirtyRect: NSRect, content: TimelineContent, endX: CGFloat) {
+        let top = content.hasVideo ? Layout.waveformTop : Layout.filmstripTop
+        let height = max(10, bounds.height - top - 2)
+        let rowRect = NSRect(x: 0, y: top, width: endX, height: height)
+        NSColor.controlBackgroundColor.setFill()
+        rowRect.intersection(dirtyRect).fill()
+        let mid = top + height / 2
+        guard content.hasAudio else {
+            drawCaption("No audio", in: rowRect)
+            return
+        }
+        guard let waveform else {
+            drawCaption(waveformLoaded ? "Waveform unavailable" : "Loading waveform…", in: rowRect)
+            return
+        }
+        let path = NSBezierPath()
+        let first = max(0, Int(dirtyRect.minX.rounded(.down)))
+        let last = Int(min(dirtyRect.maxX, endX).rounded(.up))
+        let halfHeight = height / 2 - 2
+        if first < last {
+            for x in first..<last {
+                let start = Double(CGFloat(x) / pointsPerSecond)
+                let end = Double(CGFloat(x + 1) / pointsPerSecond)
+                let peak = CGFloat(waveform.maxPeak(from: start, to: end))
+                let h = max(0.5, peak * halfHeight)
+                path.appendRect(NSRect(x: CGFloat(x), y: mid - h, width: 1, height: h * 2))
+            }
+        }
+        NSColor.controlAccentColor.withAlphaComponent(0.8).setFill()
+        path.fill()
+    }
+
+    private func drawCaption(_ text: String, in rect: NSRect) {
+        let visible = rect.intersection(visibleRect)
+        guard !visible.isEmpty else { return }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let size = (text as NSString).size(withAttributes: attributes)
+        (text as NSString).draw(
+            at: NSPoint(x: visible.minX + 8, y: visible.midY - size.height / 2), withAttributes: attributes
+        )
+    }
+
+    private func drawPlayhead() {
+        let x = playheadX
+        let frameWidth = CGFloat(frameDuration) * pointsPerSecond
+        if frameWidth >= 4 {
+            NSColor.systemRed.withAlphaComponent(0.15).setFill()
+            NSRect(x: x, y: Layout.ruler, width: frameWidth, height: bounds.height - Layout.ruler).fill()
+        }
+        NSColor.systemRed.setFill()
+        NSRect(x: x - 0.75, y: 0, width: 1.5, height: bounds.height).fill()
+        let handle = NSBezierPath()
+        handle.move(to: NSPoint(x: x - 6, y: 0))
+        handle.line(to: NSPoint(x: x + 6, y: 0))
+        handle.line(to: NSPoint(x: x, y: 8))
+        handle.close()
+        handle.fill()
+    }
+
+    // MARK: Scrubbing
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        isScrubbing = true
+        onScrub(.began)
+        scrub(to: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        autoscroll(with: event)
+        scrub(to: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        scrub(to: event)
+        isScrubbing = false
+        onScrub(.ended)
+    }
+
+    private func scrub(to event: NSEvent) {
+        guard let content else { return }
+        let x = convert(event.locationInWindow, from: nil).x
+        let seconds = max(0, Double(x / pointsPerSecond))
+        let frame = Int64((seconds * content.rate.framesPerSecond).rounded(.down))
+        onScrub(.moved(toFrame: min(max(0, frame), content.lastFrame)))
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { "Timeline" }
+}

@@ -78,6 +78,8 @@ final class DownloadModel {
     private var isTerminating = false
 
     var hasPendingTask: Bool { task != nil }
+    /// Called with the published file when a download finishes, to open it in the editor.
+    var onFinished: ((URL) -> Void)?
 
     init(
         settings: DownloadSettingsModel, library: LibraryModel,
@@ -288,6 +290,7 @@ final class DownloadModel {
                 if library.folder == downloadRequest.libraryFolder {
                     library.select(fileNamed: file.lastPathComponent)
                 }
+                onFinished?(file)
             }
         case .failure(is CancellationError):
             break
