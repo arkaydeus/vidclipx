@@ -3,7 +3,7 @@ import VidClipXCore
 
 struct SettingsView: View {
     enum Tab: String {
-        case downloads, tools
+        case downloads, tools, updates
     }
 
     /// Lets other windows open Settings on a particular tab (e.g. the yt-dlp update hint).
@@ -18,6 +18,9 @@ struct SettingsView: View {
             ToolsSettingsView()
                 .tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }
                 .tag(Tab.tools)
+            UpdatesSettingsView()
+                .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
+                .tag(Tab.updates)
         }
         .frame(width: 560)
     }

@@ -30,3 +30,16 @@ their SHA-256, and installs them into `~/Library/Application Support/VidClipX/to
 
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.
+
+## Releases
+
+Release builds are Developer ID signed, notarized and stapled, and update themselves with
+Sparkle from GitHub Releases. Debug builds are ad-hoc signed and need no certificate.
+
+```sh
+make bump VERSION=x.y.z   # set the version and increment the build number
+make release              # signed, notarized dmg + update zip + signed appcast in build/release/
+make publish              # upload them to a new GitHub release (run by hand)
+```
+
+See [docs/RELEASING.md](docs/RELEASING.md) for the one-time setup and the full checklist.
