@@ -1,6 +1,6 @@
 # VidClipX — Product & Technical Spec (v1)
 
-Status: draft for review · 2026-12-02
+Status: draft for review · 2026-12-02 · decisions recorded in §12
 
 ## 1. Summary
 
@@ -18,7 +18,8 @@ with frame-accurate "smart render" cuts.
 | Architecture | Apple Silicon first (arm64); Intel not a v1 target |
 | Distribution | Developer ID signed, notarized, hardened runtime, **not sandboxed** |
 | App name | VidClipX |
-| Bundle ID | TBD |
+| Bundle ID | `com.arktech.vidclipx` (decided 2026-12-02, §12) |
+| Signing | The user's Developer ID certificate; notarization with the `orkestrator-notary` notarytool keychain profile (§12) |
 
 ## 3. External tools (managed, not bundled)
 
@@ -67,7 +68,11 @@ What was checked for each pin:
   against that release's `SHA2-256SUMS`. The bundled default can be restored at any time.
 - yt-dlp is always invoked with `--ffmpeg-location <managed>` and
   `--no-js-runtimes --js-runtimes deno:<managed path>`, so whatever happens to be
-  installed on the system never changes which tools are used.
+  installed on the system never changes which tools are used. It also gets
+  `--ignore-config`, so a user's own yt-dlp config file can't change behaviour either.
+  Because yt-dlp looks for `ffprobe` in the same directory as `ffmpeg`, `<managed>` is a
+  small directory of symlinks to the two managed binaries, in
+  `~/Library/Caches/VidClipX/ffmpeg-location/<hash of their paths>/`.
 - Installed versions stay available so another window or app instance can keep
   using its pinned path.
 
@@ -81,15 +86,19 @@ What was checked for each pin:
 - The app fetches metadata (`yt-dlp -J`) and shows the title, thumbnail, duration and a
   **quality picker** built from the formats that are actually available
   (e.g. 2160p / 1440p / 1080p / 720p / 480p / audio-only, plus "Best").
-- Format preference at the chosen height: **H.264 > HEVC > anything else**, so the result
-  can be previewed natively whenever possible. The audio preference is m4a/AAC > opus.
-  The generated selector looks roughly like this:
-  `bv*[height<=H][vcodec^=avc1]+ba[ext=m4a] / bv*[height<=H][vcodec^=hvc1]+ba / bv*[height<=H]+ba / b`
-- The picker labels each quality with the codec it will get, e.g. "1080p · H.264" or
-  "2160p · VP9 (needs preview proxy)".
+- A chosen height is a cap. At or below it the codec preference is **H.264 > HEVC >
+  anything else**, including combined streams. For separate audio, prefer m4a, then AAC
+  in another container, then the best remaining audio.
+- The picker shows the codec and actual height, with the cap included when it differs
+  (e.g. "2160p max · 1080p · H.264"). Best uses yt-dlp's own selected tracks. Audio only
+  uses a separate audio stream when available and extracts audio from a combined stream otherwise.
 - Progress (percent, speed, ETA) is parsed from `--newline --progress-template`. Downloads
   can be cancelled (SIGTERM, then SIGKILL).
-- Output goes into a library folder that you can change in Settings.
+- Output goes into a library folder that you can change in Settings (default
+  `~/Movies/VidClipX`), named `<title> [<id>].<ext>`, with yt-dlp's info JSON and a jpg
+  thumbnail beside it. All job files stay in a private directory under `.vidclipx-partial`
+  until yt-dlp succeeds. VidClipX publishes the validated output with its sidecars, and
+  removes the job directory on completion, cancellation or failure.
 - Errors from yt-dlp are shown verbatim, with a hint to update yt-dlp when the failure
   looks like an extractor breakage.
 
@@ -254,7 +263,68 @@ multiple audio tracks · Intel builds.
 
 ## 11. Open items
 
-- **Bundle identifier and signing team.**
+- **Bundle identifier and signing:** decided on 2026-12-02 (`com.arktech.vidclipx`, the user's
+  Developer ID certificate, `orkestrator-notary` notarytool profile; see §2 and §12). Applying
+  them to `project.yml` and the release pipeline belongs to the separate Release & Updates work;
+  until that lands, `project.yml` still carries the placeholder `com.example.VidClipX`.
+- **yt-dlp version override UI:** Settings → Tools can reinstall the pinned yt-dlp, but the
+  custom-version override described in §3 (`YtDlpRelease` in `VidClipXCore`) has no UI yet.
+  The download error hint points users to Settings → Tools.
 - **ffmpeg provider risk:** martin-riedl.de is run by one person. If it disappears, the fallback
   is to mirror the pinned zips to our own GitHub release. Only the manifest URLs would change;
   the checksums stay the same.
+
+## 12. Decisions (2026-12-02)
+
+Product decisions settled with the user on 2026-12-02. Later milestones build on them.
+Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISIONS.md).
+
+### Distribution
+- **Bundle ID:** `com.arktech.vidclipx`.
+- **Signing:** the user's existing Developer ID certificate; notarization with the
+  `orkestrator-notary` notarytool keychain profile. Applied by the Release & Updates work.
+- **App icon:** a placeholder for now (Release & Updates work).
+- **Auto-update:** Sparkle 2 (Release & Updates work).
+
+### App structure
+- **One main window, one source open at a time.** Projects are opened and saved through the
+  File menu; VidClipX is not a `DocumentGroup` app.
+- **Autosave:** edits autosave to a hidden per-source project in Application Support, so
+  reopening a source restores its ranges. Explicit `.vidclipx` saves are for sharing and
+  archiving (built in M6).
+- **Visual style:** the standard native macOS look (system materials, SF Symbols, follows
+  light and dark mode).
+
+### Download (M1)
+- **Default library folder:** `~/Movies/VidClipX`, changeable in Settings.
+- **File names.** VidClipX publishes `<title> [<id>].<ext>`, with info JSON and a JPG
+  thumbnail beside it when available. Titles are capped at 200 bytes after normalization
+  and shortened further when needed to fit the volume's filename limit, usually 255 bytes.
+  Long or sanitized IDs get a hash suffix, and repeat downloads get a numbered suffix
+  after the title so existing files are preserved.
+- **Merge container:** MP4 when the chosen streams allow it, otherwise MKV
+  (`--merge-output-format mp4/mkv`).
+- **Default download quality:** 1080p, changeable in Settings.
+- **One download at a time.** Starting another while one runs asks the user to cancel the
+  current download or wait for it.
+- **Library sidebar:** lists downloads by scanning the library folder (with their info JSON and
+  thumbnail). Recent projects in the sidebar arrive in M6.
+- Opening a downloaded file in the editor arrives in M2; in M1, selecting a library item shows
+  its details and Show in Finder.
+
+### Export
+- **Destination:** a save panel each time, prefilled with `<title> (clip).mp4` in
+  `<library>/Exports`.
+- **Default preset:** Passthrough (smart render) when the source video is H.264 or HEVC,
+  otherwise an H.264 (VideoToolbox) re-encode.
+- **Passthrough audio:** copy the source audio when there are no audio adjustments and the
+  codec can be copied into the target container and played by Apple players (AAC, ALAC, MP3,
+  AC-3, E-AC-3); otherwise encode AAC.
+
+### Process
+- **Blocker policy:** if a technical wall is hit, ship the spec's fallback, record it in
+  `docs/DECISIONS.md`, and keep going.
+- **Testing:** automated tests use synthetic media (ffmpeg `testsrc2` plus a sine tone) and
+  fixture yt-dlp output. Live-network checks (real YouTube and other sites; playback in
+  QuickTime, Safari and Chrome) go on the manual checklist in
+  [docs/MANUAL_CHECKS.md](MANUAL_CHECKS.md).

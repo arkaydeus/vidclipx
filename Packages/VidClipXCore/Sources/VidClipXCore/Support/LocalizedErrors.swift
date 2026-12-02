@@ -16,3 +16,11 @@ extension FileFetcherError: LocalizedError {
 extension YtDlpRelease.ResolveError: LocalizedError {
     public var errorDescription: String? { description }
 }
+
+extension DownloadError: LocalizedError {
+    public var errorDescription: String? { description }
+}
+
+extension VideoMetadata.DecodeError: LocalizedError {
+    public var errorDescription: String? { description }
+}
