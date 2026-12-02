@@ -18,7 +18,7 @@ public struct RationalTime: Sendable, Hashable, Codable, Comparable, CustomStrin
             value = -value
             timescale = -timescale
         }
-        let divisor = Self.gcd(Swift.abs(value), timescale)
+        let divisor = Self.gcd(Swift.abs(value % timescale), timescale)
         self.value = divisor > 1 ? value / divisor : value
         self.timescale = Int32(divisor > 1 ? timescale / divisor : timescale)
     }
@@ -64,7 +64,8 @@ public struct RationalTime: Sendable, Hashable, Codable, Comparable, CustomStrin
         else { return nil }
         let (product, overflow) = wholeValue.multipliedReportingOverflow(by: scale)
         guard !overflow else { return nil }
-        let total = product + fractionValue
+        let (total, sumOverflow) = product.addingReportingOverflow(fractionValue)
+        guard !sumOverflow else { return nil }
         self.init(value: negative ? -total : total, timescale: Int32(scale))
     }
 
@@ -109,46 +110,63 @@ public struct FrameRate: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 }
 
-/// The source frame grid: frame `n` starts at exactly `n × frameDuration`.
-///
-/// Seeks target the middle of a frame (`seekTime(forFrame:)`), so a seek lands on the
-/// intended frame even when a container stores frame times rounded to its own timebase
-/// (Matroska uses milliseconds, so frame 1 at 24 fps is stored at 42 ms, not 41.67 ms).
+/// Frame positions on the preview timeline. Video uses the actual presentation times;
+/// audio-only and unindexed assets use a uniform grid at the nominal frame rate.
 public struct FrameGrid: Sendable, Hashable, Codable {
     public var rate: FrameRate
-    /// The number of frames in the source, when known.
     public var frameCount: Int64?
+    public private(set) var presentationTimes: [RationalTime]?
+    public private(set) var videoEnd: RationalTime?
 
-    public init(rate: FrameRate, frameCount: Int64? = nil) {
+    public init(
+        rate: FrameRate, frameCount: Int64? = nil,
+        presentationTimes: [RationalTime]? = nil, videoEnd: RationalTime? = nil
+    ) {
         self.rate = rate
-        self.frameCount = frameCount.map { Swift.max(0, $0) }
+        self.presentationTimes = presentationTimes.flatMap { $0.isEmpty ? nil : $0 }
+        self.frameCount = self.presentationTimes.map { Int64($0.count) } ?? frameCount.map { Swift.max(0, $0) }
+        self.videoEnd = videoEnd
     }
 
     public var frameDuration: RationalTime { rate.frameDuration }
 
-    /// The start of frame `n`.
+    /// The start of frame `n`. The frame after the final video frame starts at end of video.
     public func time(ofFrame frame: Int64) -> RationalTime {
-        RationalTime(value: frame * Int64(rate.denominator), timescale: rate.numerator)
-    }
-
-    /// The middle of frame `n`, used as the seek target.
-    public func seekTime(forFrame frame: Int64) -> RationalTime {
-        let (numerator, overflow) = rate.numerator.multipliedReportingOverflow(by: 2)
-        if overflow {
-            return time(ofFrame: frame)
+        if let times = presentationTimes, frame >= 0 {
+            if frame < times.count { return times[Int(frame)] }
+            if let videoEnd { return videoEnd }
+            return RationalTime(CMTimeAdd(times[times.count - 1].cmTime, frameDuration.cmTime)) ?? times[times.count - 1]
         }
-        return RationalTime(value: (2 * frame + 1) * Int64(rate.denominator), timescale: numerator)
+        let value = Int128(frame) * Int128(rate.denominator)
+        return RationalTime(value: Int64(clamping: value), timescale: rate.numerator)
     }
 
-    /// The frame on screen at `time`. A time up to a quarter frame before a frame's start
-    /// counts as that frame, because containers store frame times rounded to their timebase
-    /// (frame 2 at 24 fps is 83 ms in Matroska, a little before 83.33 ms). Seek targets in the
-    /// middle of a frame are unaffected. Negative times map to frame 0.
+    /// A position within the frame interval, including a short final interval.
+    public func seekTime(forFrame frame: Int64, before duration: RationalTime? = nil) -> RationalTime {
+        let start = time(ofFrame: frame)
+        var end = time(ofFrame: frame == .max ? frame : frame + 1)
+        if let duration, duration > .zero { end = min(end, duration) }
+        guard end > start else {
+            return duration.map { $0 > .zero && $0 <= start ? .zero : start } ?? start
+        }
+        let offset = CMTimeMultiplyByRatio(CMTimeSubtract(end.cmTime, start.cmTime), multiplier: 1, divisor: 2)
+        let middle = RationalTime(CMTimeAdd(start.cmTime, offset))
+        return middle.flatMap { $0 >= start && $0 < end ? $0 : nil } ?? start
+    }
+
+    /// The frame whose presentation interval contains `time`.
     public func frame(at time: RationalTime) -> Int64 {
+        if let times = presentationTimes {
+            var low = 0, high = times.count
+            while low < high {
+                let mid = (low + high) / 2
+                if times[mid] <= time { low = mid + 1 } else { high = mid }
+            }
+            return Int64(max(0, low - 1))
+        }
         guard time.value > 0 else { return 0 }
-        // floor(time × rate + 1/4) = floor((4·value·num + timescale·den) / (4·timescale·den))
-        let numerator = 4 * Int128(time.value) * Int128(rate.numerator) + Int128(time.timescale) * Int128(rate.denominator)
-        let denominator = 4 * Int128(time.timescale) * Int128(rate.denominator)
+        let numerator = Int128(time.value) * Int128(rate.numerator)
+        let denominator = Int128(time.timescale) * Int128(rate.denominator)
         return Int64(clamping: numerator / denominator)
     }
 
@@ -156,24 +174,21 @@ public struct FrameGrid: Sendable, Hashable, Codable {
         RationalTime(time).map(frame(at:)) ?? 0
     }
 
-    /// The last frame, from the frame count or (failing that) the duration.
+    /// The last frame, from the frame count or the half-open duration interval.
     public func lastFrame(duration: RationalTime?) -> Int64 {
         if let frameCount, frameCount > 0 { return frameCount - 1 }
         guard let duration else { return 0 }
         let frames = frame(at: duration)
-        // A duration that ends exactly on a frame boundary doesn't include that frame.
-        return Swift.max(0, time(ofFrame: frames) == duration ? frames - 1 : frames)
+        return max(0, time(ofFrame: frames) == duration ? frames - 1 : frames)
     }
 
     /// The start of the frame containing `time`.
     public func snap(_ time: RationalTime) -> RationalTime { self.time(ofFrame: frame(at: time)) }
 
-    /// The frame exactly `seconds` away from the start of `frame` (one second at 29.97 fps is
-    /// 29 or 30 frames, depending on where it starts).
+    /// The frame containing the time `seconds` away from the start of `frame`.
     public func frame(_ frame: Int64, offsetBySeconds seconds: Int64) -> Int64 {
         let start = time(ofFrame: frame)
-        let (shift, overflow) = seconds.multipliedReportingOverflow(by: Int64(start.timescale))
-        guard !overflow else { return seconds < 0 ? 0 : .max }
-        return self.frame(at: RationalTime(value: start.value + shift, timescale: start.timescale))
+        let value = Int128(start.value) + Int128(seconds) * Int128(start.timescale)
+        return self.frame(at: RationalTime(value: Int64(clamping: value), timescale: start.timescale))
     }
 }

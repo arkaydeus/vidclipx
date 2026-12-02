@@ -11,8 +11,8 @@ public struct Shuttle: Sendable, Hashable {
         self.rate = rate
     }
 
-    public mutating func forward() {
-        rate = rate > 0 ? min(rate * 2, Self.maximumRate) : 1
+    public mutating func forward(upTo maximum: Float = Self.maximumRate) {
+        rate = min(rate > 0 ? rate * 2 : 1, maximum)
     }
 
     public mutating func reverse() {
@@ -33,10 +33,8 @@ extension MediaFormatting {
     public static func timecode(frame: Int64, rate: FrameRate) -> String {
         let nominal = max(1, Int64(rate.framesPerSecond.rounded()))
         let frame = max(0, frame)
-        let totalSeconds = Int64((Double(frame) / rate.framesPerSecond).rounded(.down))
-        // Frame within the second, from the exact start of that second on the grid.
-        let secondStart = Int64((Double(totalSeconds) * rate.framesPerSecond).rounded(.up))
-        let frames = min(nominal - 1, max(0, frame - secondStart))
+        let totalSeconds = frame / nominal
+        let frames = frame % nominal
         return String(
             format: "%02lld:%02lld:%02lld:%02lld",
             totalSeconds / 3600, totalSeconds / 60 % 60, totalSeconds % 60, frames

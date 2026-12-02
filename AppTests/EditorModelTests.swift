@@ -28,7 +28,7 @@ import VidClipXCore
         #expect(fixture.model.player.isLoaded)
         #expect(fixture.model.player.lastFrame == 47)
         #expect(fixture.model.thumbnails != nil)
-        #expect(fixture.recents.urls.map(\.lastPathComponent) == ["clip.mkv"])
+        #expect(try await fixture.eventually { fixture.recents.urls.map(\.lastPathComponent) == ["clip.mkv"] })
         #expect(try await fixture.eventually { fixture.model.waveformLoaded })
         #expect(fixture.model.waveform?.peaks == [1, 2, 3])
         #expect(fixture.model.focusRequest > 0)
@@ -69,7 +69,160 @@ import VidClipXCore
         #expect(try await fixture.eventually { fixture.model.isReady })
         #expect(fixture.model.media?.source.lastPathComponent == "second.mp4")
         #expect(fixture.ingest.sawCancellation)
-        #expect(fixture.recents.urls.map(\.lastPathComponent) == ["second.mp4"])
+        #expect(try await fixture.eventually { fixture.recents.urls.map(\.lastPathComponent) == ["second.mp4"] })
+    }
+
+    @Test func menuRecentDropAndLibraryRoutesUseTheEditor() async throws {
+        let fixture = try EditorFixture()
+        let menuFile = try fixture.file("menu.mov")
+        let droppedFile = try fixture.file("dropped.mov")
+        let libraryFile = try fixture.file("library.mov")
+
+        fixture.model.showOpenPanel { menuFile }
+        try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
+        #expect(fixture.model.sourceURL?.path == menuFile.resolvingSymlinksInPath().path)
+        fixture.model.close()
+
+        fixture.model.openRecent(try #require(fixture.recents.urls.first))
+        try await #require(fixture.eventually { fixture.model.isReady })
+        #expect(fixture.model.sourceURL?.lastPathComponent == "menu.mov")
+
+        let web = URL(string: "https://example.invalid/")!
+        #expect(!fixture.model.openDroppedFile(in: [web]))
+        #expect(fixture.model.openDroppedFile(in: [web, droppedFile]))
+        try await #require(fixture.eventually { fixture.model.isReady })
+        #expect(fixture.model.sourceURL?.lastPathComponent == "dropped.mov")
+
+        let settings = DownloadSettingsModel(defaults: UserDefaults(suiteName: fixture.suite)!)
+        settings.libraryFolder = libraryFile.deletingLastPathComponent()
+        let library = LibraryModel(settings: settings)
+        await library.refresh()
+        library.select(fileNamed: libraryFile.lastPathComponent)
+        library.openSelection(library.selection, in: fixture.model)
+        try await #require(fixture.eventually { fixture.model.isReady })
+        #expect(fixture.model.sourceURL?.lastPathComponent == "library.mov")
+        #expect(fixture.ingest.calls == 4)
+    }
+
+    @Test func aCancelledQueuedOpenReturnsToEmptyAndAllowsReopen() async throws {
+        let fixture = try EditorFixture()
+        fixture.ingest.hold = true
+        fixture.ingest.holdCleanup = true
+        fixture.model.open(try fixture.file("first.mkv"))
+        try await #require(fixture.eventually { fixture.ingest.calls == 1 })
+
+        let replacement = try fixture.file("replacement.mkv")
+        fixture.model.open(replacement)
+        fixture.model.cancelOpening()
+        try await #require(fixture.eventually { fixture.ingest.sawCancellation })
+        #expect(fixture.model.hasPendingTask)
+        fixture.ingest.hold = false
+        fixture.ingest.release()
+        try await #require(fixture.eventually { fixture.model.state == .empty })
+        #expect(fixture.ingest.calls == 1)
+
+        fixture.model.open(replacement)
+        try await #require(fixture.eventually { fixture.model.isReady })
+        #expect(fixture.ingest.calls == 2)
+    }
+
+    @Test func aSameFileReopenReplacesAnOpenBeingCancelled() async throws {
+        let fixture = try EditorFixture()
+        fixture.ingest.hold = true
+        fixture.ingest.holdCleanup = true
+        let file = try fixture.file("same.mkv")
+        fixture.model.open(file)
+        try await #require(fixture.eventually { fixture.ingest.calls == 1 })
+        fixture.model.cancelOpening()
+        fixture.model.open(file)
+        try await #require(fixture.eventually { fixture.ingest.sawCancellation })
+        fixture.ingest.hold = false
+        fixture.ingest.release()
+        try await #require(fixture.eventually { fixture.model.isReady })
+        #expect(fixture.ingest.calls == 2)
+    }
+
+    @Test func cancellationDiscardsLateSuccessAndCloseRetainsPendingCleanup() async throws {
+        let fixture = try EditorFixture()
+        fixture.ingest.hold = true
+        fixture.ingest.holdCleanup = true
+        fixture.ingest.succeedAfterCancellation = true
+        let file = try fixture.file("late.mkv")
+        fixture.model.open(file)
+        try await #require(fixture.eventually { fixture.ingest.calls == 1 })
+        fixture.model.cancelOpening()
+        try await #require(fixture.eventually { fixture.ingest.sawCancellation })
+        fixture.ingest.release()
+        try await #require(fixture.eventually { !fixture.model.hasPendingTask })
+        #expect(fixture.model.state == .empty)
+        #expect(fixture.recents.urls.isEmpty)
+
+        fixture.model.open(file)
+        try await #require(fixture.eventually { fixture.ingest.calls == 2 })
+        fixture.model.close()
+        #expect(fixture.model.state == .empty)
+        #expect(fixture.model.hasPendingTask)
+        fixture.ingest.release()
+        await fixture.model.finishForTermination()
+        #expect(!fixture.model.hasPendingTask)
+        fixture.model.open(file)
+        #expect(fixture.model.state == .empty)
+    }
+
+    @Test func reopeningAChangedOrDeletedSourceRevalidatesTheFingerprint() async throws {
+        let fixture = try EditorFixture()
+        let file = try fixture.file("revised.mov")
+        fixture.model.open(file)
+        try await #require(fixture.eventually { fixture.model.isReady })
+        let fingerprint = try #require(fixture.model.media?.record.fingerprint)
+        try Data("replaced media".utf8).write(to: file, options: .atomic)
+        fixture.model.open(file)
+        try await #require(fixture.eventually { fixture.model.isReady && fixture.ingest.calls == 2 })
+        #expect(fixture.model.media?.record.fingerprint != fingerprint)
+        try FileManager.default.removeItem(at: file)
+        fixture.model.open(file)
+        try await #require(fixture.eventually {
+            if case .failed = fixture.model.state { true } else { false }
+        })
+    }
+
+    @Test func switchingAndClosingCancelWaveformBeforeContinuing() async throws {
+        let cancelled = Mutex<[String]>([])
+        let started = Mutex<[String]>([])
+        let fixture = try EditorFixture(loadWaveform: { media in
+            started.withLock { $0.append(media.source.lastPathComponent) }
+            do {
+                try await Task.sleep(for: .seconds(30))
+            } catch {
+                cancelled.withLock { $0.append(media.source.lastPathComponent) }
+                throw error
+            }
+            return nil
+        })
+        fixture.model.open(try fixture.file("first.mov"))
+        try await #require(fixture.eventually { started.withLock { $0 == ["first.mov"] } })
+        fixture.model.open(try fixture.file("second.mov"))
+        try await #require(fixture.eventually { started.withLock { $0 == ["first.mov", "second.mov"] } })
+        #expect(cancelled.withLock { $0 == ["first.mov"] })
+        fixture.model.close()
+        try await #require(fixture.eventually { !fixture.model.hasPendingTask })
+        #expect(cancelled.withLock { $0 == ["first.mov", "second.mov"] })
+    }
+
+    @Test func aMissingPreviewShowsAnErrorAndRetryCanLoadIt() async throws {
+        let fixture = try EditorFixture(playablePreview: false)
+        fixture.model.open(try fixture.file("missing-preview.mov"))
+        try await #require(fixture.eventually {
+            if case .failed = fixture.model.state { true } else { false }
+        })
+        guard case let .failed(failure) = fixture.model.state else { return }
+        #expect(failure.message.contains("couldn’t play the preview"))
+        #expect(!fixture.model.player.isLoaded)
+        #expect(fixture.recents.urls.isEmpty)
+        try fixture.writePreview()
+        fixture.model.retry()
+        try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
+        #expect(fixture.model.isReady)
     }
 
     @Test func failuresShowTheErrorAndCanBeRetried() async throws {
@@ -109,6 +262,9 @@ import VidClipXCore
         fixture.model.zoom(.zoomIn)
         fixture.model.zoom(.zoomOut)
         #expect(fixture.model.zoomRequest == EditorModel.ZoomRequest(id: 2, action: .zoomOut))
+        fixture.model.open(try fixture.file("another.mp4"))
+        #expect(fixture.model.zoomRequest == nil)
+        try await #require(fixture.eventually { fixture.model.isReady })
         fixture.model.close()
         #expect(fixture.model.state == .empty)
     }
@@ -217,6 +373,94 @@ struct PlayerControllerTests {
         #expect(!player.isPlaying)
     }
 
+    @Test(arguments: [false, true])
+    func scrubbingToThePlaybackEndpointKeepsTheFinalSeek(reverse: Bool) async throws {
+        let fixture = try await PlayerFixture()
+        let player = fixture.player
+        if reverse {
+            try #require(player.player.currentItem?.canPlayReverse == true)
+            player.seek(toFrame: 30)
+            try await fixture.settle(on: 30)
+            player.shuttleReverse()
+        } else {
+            player.shuttleForward()
+        }
+        #expect(player.rate == (reverse ? -1 : 1))
+        player.beginScrubbing()
+        let endpoint = reverse ? 0 : player.lastFrame
+        player.scrub(toFrame: endpoint)
+        player.endScrubbing()
+        try await fixture.settle(on: endpoint)
+        #expect(player.rate == 0)
+        #expect(player.player.rate == 0)
+    }
+
+    @Test func delayedSeekFromUnloadedItemCannotDrainReplacementQueue() async throws {
+        let fixture = try await PlayerFixture()
+        var calls: [(time: CMTime, completion: @Sendable (Bool) -> Void)] = []
+        let player = PlayerController { _, time, completion in calls.append((time, completion)) }
+        player.load(fixture.media)
+        player.load(fixture.media)
+        player.seek(toFrame: 12)
+        player.seek(toFrame: 19)
+        try #require(calls.count == 2)
+        calls[0].completion(false)
+        await Task { @MainActor in }.value
+        #expect(calls.count == 2)
+        calls[1].completion(true)
+        await Task { @MainActor in }.value
+        try #require(calls.count == 3)
+        #expect(player.grid.frame(at: calls[2].time) == 19)
+        calls[2].completion(true)
+    }
+
+    @Test func endAndExternalPauseSettleTheCurrentFrame() async throws {
+        let fixture = try await PlayerFixture()
+        let player = fixture.player
+        player.shuttleForward()
+        try await #require(fixture.eventually { player.currentFrame > 1 })
+        player.player.pause()
+        try await #require(fixture.eventually { player.rate == 0 })
+        try await fixture.settle(on: player.currentFrame)
+
+        player.seek(toFrame: player.lastFrame - 4)
+        try await fixture.settle(on: player.lastFrame - 4)
+        player.shuttleForward()
+        try await #require(fixture.eventually { player.rate == 0 })
+        try await fixture.settle(on: player.lastFrame)
+    }
+
+    @Test func realPlayerStepsThroughVariablePresentationTimes() async throws {
+        let fixture = try await PlayerFixture(sourceKind: .variableRate)
+        let player = fixture.player
+        #expect(player.grid.presentationTimes?.map(\.seconds) == [0, 0.1, 0.9])
+        #expect(player.lastFrame == 2)
+        try await fixture.settle(on: 0)
+        for frame in Int64(1)...2 {
+            player.step(frames: 1)
+            try await fixture.settle(on: frame)
+        }
+        player.goToStart()
+        try await fixture.settle(on: 0)
+    }
+
+    @Test func nonzeroSourcePTSUseTheRemuxTimelineInPlayerAndCanvas() async throws {
+        let fixture = try await PlayerFixture(sourceKind: .transportStream)
+        let media = fixture.media
+        let player = fixture.player
+        #expect(try #require(media.keyframes.times.first).seconds > 1)
+        let content = TimelineContent(media: media, lastFrame: player.lastFrame)
+        let canvas = TimelineCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 158))
+        canvas.content = content
+        canvas.pointsPerSecond = 200
+        let x = (CGFloat(player.grid.time(ofFrame: 0).seconds) * canvas.pointsPerSecond).rounded() + 0.5
+        #expect(canvas.keyframePositions(in: canvas.bounds).first == x)
+        player.step(frames: 1)
+        try await fixture.settle(on: 1)
+        player.goToEnd()
+        try await fixture.settle(on: player.lastFrame)
+    }
+
     @Test func shuttleDoublesAndStops() async throws {
         let fixture = try await PlayerFixture()
         let player = fixture.player
@@ -224,6 +468,9 @@ struct PlayerControllerTests {
         #expect(player.rate == 1)
         player.shuttleForward()
         #expect(player.rate == 2)
+        player.shuttleForward()
+        // AVFoundation can update its capability asynchronously while playback is starting.
+        #expect([2, 4].contains(player.rate))
         player.stop()
         #expect(player.rate == 0)
         #expect(fixture.player.player.rate == 0)
@@ -234,17 +481,123 @@ struct PlayerControllerTests {
     }
 }
 
+@MainActor
+@Suite struct TimelineViewTests {
+    @Test func zoomKeepsTheVisiblePlayheadAnchoredAndResetsForANewSource() async throws {
+        let fixture = try EditorFixture()
+        let timeline = TimelineScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 158))
+        fixture.model.open(try fixture.file("first.mov"))
+        try await #require(fixture.eventually { fixture.model.isReady })
+        let content = try #require(fixture.model.timelineContent)
+        timeline.configure(content: content, thumbnails: nil)
+        timeline.movePlayhead(to: 24, isPlaying: false)
+        let anchor = timeline.canvas.playheadX - timeline.contentView.bounds.minX
+        let fitted = timeline.canvas.pointsPerSecond
+        fixture.model.zoom(.zoomIn)
+        timeline.apply(try #require(fixture.model.zoomRequest))
+        #expect(timeline.canvas.pointsPerSecond == fitted * 2)
+        #expect(abs(timeline.canvas.playheadX - timeline.contentView.bounds.minX - anchor) <= 1)
+        timeline.apply(try #require(fixture.model.zoomRequest))
+        #expect(timeline.canvas.pointsPerSecond == fitted * 2)
+
+        fixture.model.open(try fixture.file("second.mov"))
+        try await #require(fixture.eventually { fixture.model.isReady })
+        timeline.configure(content: try #require(fixture.model.timelineContent), thumbnails: nil)
+        #expect(timeline.canvas.pointsPerSecond == fitted)
+        #expect(timeline.contentView.bounds.minX == 0)
+        #expect(fixture.model.zoomRequest == nil)
+    }
+
+    @Test func rulerAndKeyframeMarksUseVisibleTimelineCoordinates() async throws {
+        let fixture = try EditorFixture()
+        fixture.model.open(try fixture.file("ticks.mov"))
+        try await #require(fixture.eventually { fixture.model.isReady })
+        let content = try #require(fixture.model.timelineContent)
+        let canvas = TimelineCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 158))
+        canvas.content = content
+        canvas.pointsPerSecond = 200
+        let step = TimelineCanvas.rulerStep(pointsPerSecond: 200, frameDuration: 1 / 24)
+        #expect(abs(step.seconds - 10.0 / 24) < 0.000_001)
+        #expect(step.minorDivisions == 10)
+        #expect(canvas.keyframePositions(in: NSRect(x: 96, y: 0, width: 110, height: 20)) == [100.5, 200.5])
+        let bitmap = try #require(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+        canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
+        #expect(bitmap.pixelsWide >= 400)
+    }
+
+    @Test func filmstripUsesDisplayOrientationForRotatedVideo() async throws {
+        guard AppMediaTools.paths != nil else { return }
+        let fixture = try await PlayerFixture(sourceKind: .rotated)
+        let thumbnails = ThumbnailProvider(media: fixture.media)
+        #expect(abs(thumbnails.aspectRatio - 9.0 / 16) < 0.001)
+    }
+
+    @Test func filmstripLimitsConcurrentCallsPrioritizesNewTilesAndEvictsOldImages() async throws {
+        let fixture = try EditorFixture()
+        let media = try FakeIngest.media(for: fixture.file("tiles.mov"), root: fixture.root)
+        let gate = ThumbnailGate()
+        let provider = ThumbnailProvider(media: media, memoryLimit: 2, concurrency: 2) { frame in
+            try await gate.image(frame)
+        }
+        for frame in Int64(0)...3 { #expect(provider.image(forFrame: frame) == nil) }
+        #expect(provider.image(forFrame: 0) == nil)
+        try await #require(fixture.eventually { gate.started.withLock { Set($0) == [0, 1] } })
+
+        provider.beginPass() // Frames 2 and 3 are no longer visible.
+        #expect(provider.image(forFrame: 4) == nil)
+        #expect(provider.image(forFrame: 5) == nil)
+        await gate.release(0)
+        try await #require(fixture.eventually { gate.started.withLock { $0.contains(5) } })
+        #expect(provider.image(forFrame: 0) != nil)
+        #expect(gate.started.withLock { !$0.contains(4) })
+        await gate.release(1)
+        try await #require(fixture.eventually { gate.started.withLock { $0.contains(4) } })
+        await gate.release(5)
+        try await #require(fixture.eventually { provider.image(forFrame: 5) != nil })
+        #expect(provider.placeholder(forFrame: 0) == nil)
+        #expect(provider.placeholder(forFrame: 3) != nil)
+        await gate.release(4)
+        try await #require(fixture.eventually { provider.image(forFrame: 4) != nil })
+        #expect(gate.started.withLock { Set($0) == [0, 1, 4, 5] && $0.count == 4 })
+        provider.stop()
+    }
+}
+
+private actor ThumbnailGate {
+    nonisolated let started = Mutex<[Int64]>([])
+    private var pending: [Int64: CheckedContinuation<Void, Never>] = [:]
+
+    func image(_ frame: Int64) async throws -> CGImage {
+        await withCheckedContinuation {
+            pending[frame] = $0
+            started.withLock { $0.append(frame) }
+        }
+        let context = try #require(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        return try #require(context.makeImage())
+    }
+
+    func release(_ frame: Int64) { pending.removeValue(forKey: frame)?.resume() }
+}
+
 // MARK: - Fixtures
 
 @MainActor
-private final class EditorFixture {
+final class EditorFixture {
     let root: URL
     let suite = "VidClipXTests.editor.\(UUID().uuidString)"
     let recents: RecentFilesModel
-    let ingest = FakeIngest()
+    fileprivate let ingest = FakeIngest()
     let model: EditorModel
 
-    init(toolsReady: Bool = true) throws {
+    init(
+        toolsReady: Bool = true, playablePreview: Bool = true,
+        loadWaveform: @escaping @Sendable (IngestedMedia) async throws -> WaveformPeaks? = { _ in
+            WaveformPeaks(sampleRate: 100, samplesPerPeak: 1, peaks: [1, 2, 3])
+        }
+    ) throws {
         root = FileManager.default.temporaryDirectory.appending(path: "vidclipx-editor-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         recents = RecentFilesModel(defaults: UserDefaults(suiteName: suite)!)
@@ -252,12 +605,22 @@ private final class EditorFixture {
         let root = root
         model = EditorModel(
             recents: recents,
-            loadWaveform: { _ in WaveformPeaks(sampleRate: 100, samplesPerPeak: 1, peaks: [1, 2, 3]) },
+            loadWaveform: loadWaveform,
             makeIngest: {
                 guard toolsReady else { return nil }
                 return { url, progress in try await ingest.run(url, root: root, progress: progress) }
             }
         )
+        if playablePreview { try writePreview() }
+    }
+
+    func writePreview() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1))
+        let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
+        pcm.frameLength = pcm.frameCapacity
+        pcm.floatChannelData?[0].update(repeating: 0, count: Int(pcm.frameLength))
+        let file = try AVAudioFile(forWriting: root.appending(path: "preview.wav"), settings: format.settings)
+        try file.write(from: pcm)
     }
 
     func file(_ name: String) throws -> URL {
@@ -289,6 +652,8 @@ private final class FakeIngest: Sendable {
         var hold = false
         var released = false
         var sawCancellation = false
+        var holdCleanup = false
+        var succeedAfterCancellation = false
         var failure: IngestError?
         var progress: [IngestProgress] = []
     }
@@ -300,6 +665,14 @@ private final class FakeIngest: Sendable {
     var hold: Bool {
         get { state.withLock { $0.hold } }
         set { state.withLock { $0.hold = newValue } }
+    }
+    var holdCleanup: Bool {
+        get { state.withLock { $0.holdCleanup } }
+        set { state.withLock { $0.holdCleanup = newValue } }
+    }
+    var succeedAfterCancellation: Bool {
+        get { state.withLock { $0.succeedAfterCancellation } }
+        set { state.withLock { $0.succeedAfterCancellation = newValue } }
     }
     var failure: IngestError? {
         get { state.withLock { $0.failure } }
@@ -325,15 +698,22 @@ private final class FakeIngest: Sendable {
                     try await Task.sleep(for: .milliseconds(5))
                 } catch {
                     state.withLock { $0.sawCancellation = true }
+                    if holdCleanup {
+                        // Model a process-reaping wait that is independent of cancellation.
+                        await Task.detached { [self] in
+                            while !state.withLock({ $0.released }) { try? await Task.sleep(for: .milliseconds(5)) }
+                        }.value
+                    }
+                    if succeedAfterCancellation { break }
                     throw error
                 }
             }
         }
         if let failure { throw failure }
-        return Self.media(for: url, root: root)
+        return try Self.media(for: url, root: root)
     }
 
-    static func media(for url: URL, root: URL) -> IngestedMedia {
+    static func media(for url: URL, root: URL) throws -> IngestedMedia {
         let probe = MediaProbe(
             streams: [
                 MediaProbe.Stream(
@@ -346,7 +726,7 @@ private final class FakeIngest: Sendable {
         )
         let path = EditorModel.canonicalPath(url)
         let record = IngestRecord(
-            fingerprint: SourceFingerprint(path: path, size: 5, modifiedSeconds: 1, modifiedNanoseconds: 0),
+            fingerprint: try SourceFingerprint.of(url),
             info: MediaInfo(probe: probe), plan: .direct,
             keyframes: KeyframeIndex(
                 streamIndex: 0, timeBase: RationalTime(value: 1, timescale: 12288), keyframePTS: [0, 6144, 12288, 18432],
@@ -354,7 +734,7 @@ private final class FakeIngest: Sendable {
             )
         )
         return IngestedMedia(
-            source: URL(filePath: path), previewURL: URL(filePath: path), record: record,
+            source: URL(filePath: path), previewURL: root.appending(path: "preview.wav"), record: record,
             cache: MediaCacheEntry(directory: root.appending(path: "cache/\(url.lastPathComponent)"))
         )
     }
@@ -380,17 +760,42 @@ private final class PlayerFixture {
     let player = PlayerController()
     let media: IngestedMedia
 
-    init() async throws {
+    enum SourceKind {
+        case matroska, variableRate, rotated, transportStream
+    }
+
+    init(sourceKind: SourceKind = .matroska) async throws {
         let tools = try #require(AppMediaTools.paths)
         root = FileManager.default.temporaryDirectory.appending(path: "vidclipx-player-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        // 24 fps H.264 in Matroska, so the player reads a remux whose timestamps were rounded to milliseconds.
-        let source = root.appending(path: "clip.mkv")
-        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
-            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2",
-            "-c:v", "libx264", "-g", "12", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", source.path,
-        ]), timeout: .seconds(60))
+        let name = switch sourceKind {
+        case .matroska: "clip.mkv"
+        case .transportStream: "clip.ts"
+        case .variableRate, .rotated: "clip.mp4"
+        }
+        let source = root.appending(path: name)
+        if sourceKind == .variableRate {
+            _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+                "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=1",
+                "-vf", "select=eq(n\\,0)+eq(n\\,1)+eq(n\\,9)", "-fps_mode", "vfr",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", source.path,
+            ]), timeout: .seconds(60))
+        } else {
+            let needsSecondPass = sourceKind == .rotated || sourceKind == .transportStream
+            let encoded = needsSecondPass ? root.appending(path: "original.mp4") : source
+            // The MKV fixture stores timestamps at millisecond precision before remuxing.
+            _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+                "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2",
+                "-c:v", "libx264", "-g", "12", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", encoded.path,
+            ]), timeout: .seconds(60))
+            if needsSecondPass {
+                let rotation = sourceKind == .rotated ? ["-display_rotation", "90"] : []
+                _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+                    "-nostdin", "-v", "error",
+                ] + rotation + ["-i", encoded.path, "-c", "copy", source.path]))
+            }
+        }
         let ingestor = MediaIngestor(
             ffmpeg: tools.ffmpeg, ffprobe: tools.ffprobe, cache: MediaCache(root: root.appending(path: "cache"))
         )
@@ -402,6 +807,14 @@ private final class PlayerFixture {
             try await Task.sleep(for: .milliseconds(20))
         }
         try #require(item.status == .readyToPlay)
+    }
+
+    func eventually(_ condition: () -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
     }
 
     /// Waits for the seek to finish and checks both the model and AVPlayer's own clock.

@@ -3,8 +3,8 @@ import Foundation
 /// Every keyframe of the source's video stream, from ffprobe's packet flags (no decoding).
 ///
 /// Times are kept as raw presentation timestamps in the stream's timebase, so later export
-/// work (smart render, spec §6) can address the exact packets; `times` gives them as
-/// rational seconds on the container timeline, which is what the player and ffmpeg use.
+/// work (smart render, spec §6) can address the exact packets. `times` converts the source
+/// timestamps to rational seconds. IngestedMedia maps these to preview coordinates for display.
 public struct KeyframeIndex: Sendable, Hashable, Codable {
     public var streamIndex: Int
     public var timeBase: RationalTime
@@ -12,12 +12,15 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
     public var keyframePTS: [Int64]
     /// Video packets seen, which is the frame count for ordinary streams.
     public var packetCount: Int64
+    /// The earliest presented packet, used to align source and preview video origins.
+    public var firstPresentationPTS: Int64?
 
-    public init(streamIndex: Int, timeBase: RationalTime, keyframePTS: [Int64], packetCount: Int64) {
+    public init(streamIndex: Int, timeBase: RationalTime, keyframePTS: [Int64], packetCount: Int64, firstPresentationPTS: Int64? = nil) {
         self.streamIndex = streamIndex
         self.timeBase = timeBase
         self.keyframePTS = keyframePTS
         self.packetCount = packetCount
+        self.firstPresentationPTS = firstPresentationPTS
     }
 
     /// An index for sources without video.
@@ -70,6 +73,7 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
         /// The highest timestamp seen, for progress.
         public private(set) var latestPTS: Int64?
         private var isSorted = true
+        private var firstPresentationPTS: Int64?
 
         public init() {}
 
@@ -78,6 +82,7 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
             var dts: Int64?
             var isKey = false
             var sawField = false
+            var discard = false
             for field in line.split(separator: "|") {
                 guard let equals = field.firstIndex(of: "=") else { continue }
                 let key = field[..<equals]
@@ -92,6 +97,7 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
                 case "flags":
                     sawField = true
                     isKey = value.first == "K"
+                    discard = value.contains("D")
                 default:
                     break
                 }
@@ -100,8 +106,11 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
             packetCount += 1
             guard let time = pts ?? dts else { return }
             latestPTS = Swift.max(latestPTS ?? time, time)
-            if isKey {
-                if let last = keyframes.last, time <= last { isSorted = false }
+            if let pts, !discard {
+                firstPresentationPTS = min(firstPresentationPTS ?? pts, pts)
+            }
+            if isKey, time != keyframes.last {
+                if let last = keyframes.last, time < last { isSorted = false }
                 keyframes.append(time)
             }
         }
@@ -109,7 +118,10 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
         public func build(streamIndex: Int, timeBase: RationalTime) -> KeyframeIndex {
             var pts = keyframes
             if !isSorted { pts = Array(Set(pts)).sorted() }
-            return KeyframeIndex(streamIndex: streamIndex, timeBase: timeBase, keyframePTS: pts, packetCount: packetCount)
+            return KeyframeIndex(
+                streamIndex: streamIndex, timeBase: timeBase, keyframePTS: pts, packetCount: packetCount,
+                firstPresentationPTS: firstPresentationPTS
+            )
         }
     }
 }

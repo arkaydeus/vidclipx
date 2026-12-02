@@ -68,14 +68,30 @@ import Testing
         }
     }
 
-    @Test func containerRoundedTimestampsMapToTheirFrame() {
-        // Matroska stores 24 fps frames in milliseconds: 0, 42, 83, 125, …
-        for frame: Int64 in 0..<200 {
-            let milliseconds = (Double(frame) * 1000 / 24).rounded()
-            let stored = RationalTime(value: Int64(milliseconds), timescale: 1000)
-            #expect(grid24.frame(at: stored) == frame, "frame \(frame) at \(milliseconds) ms")
-        }
+    @Test func clockWaitsForActualPresentationBoundaries() {
+        #expect(grid24.frame(at: RationalTime(value: 39, timescale: 1000)) == 0)
         #expect(grid24.frame(at: RationalTime(value: -5, timescale: 1)) == 0)
+        let times = [0, 100, 900].map { RationalTime(value: $0, timescale: 1000) }
+        let grid = FrameGrid(rate: FrameRate("3")!, presentationTimes: times, videoEnd: RationalTime(value: 1, timescale: 1))
+        #expect(grid.lastFrame(duration: nil) == 2)
+        for frame in Int64(0)...2 {
+            #expect(grid.time(ofFrame: frame) == times[Int(frame)])
+            #expect(grid.frame(at: grid.seekTime(forFrame: frame)) == frame)
+        }
+        #expect(grid.frame(at: RationalTime(value: 899, timescale: 1000)) == 1)
+        #expect(Filmstrip.frame(forTileAt: 0.85, step: 1, grid: grid, lastFrame: 2) == 1)
+        #expect(Filmstrip.frame(forTileAt: 0.95, step: 1, grid: grid, lastFrame: 2) == 2)
+    }
+
+    @Test func endSeekStaysInsideShortFinalIntervals() {
+        let grid = FrameGrid(rate: FrameRate("30")!)
+        for (milliseconds, lastFrame): (Int64, Int64) in [(999, 29), (1000, 29), (1001, 30)] {
+            let duration = RationalTime(value: milliseconds, timescale: 1000)
+            #expect(grid.lastFrame(duration: duration) == lastFrame)
+            let target = grid.seekTime(forFrame: lastFrame, before: duration)
+            #expect(target < duration)
+            #expect(grid.frame(at: target) == lastFrame)
+        }
     }
 
     @Test func lastFrameUsesFrameCountThenDuration() {
@@ -88,7 +104,7 @@ import Testing
     @Test func stepsWholeSecondsOnTheGrid() {
         #expect(grid24.frame(10, offsetBySeconds: 1) == 34)
         #expect(grid24.frame(10, offsetBySeconds: -1) == 0)
-        #expect(gridNTSC.frame(0, offsetBySeconds: 1) == 30)
+        #expect(gridNTSC.frame(0, offsetBySeconds: 1) == 29)
         #expect(gridNTSC.frame(0, offsetBySeconds: 10) == 299)  // 299.7 frames in
         #expect(gridNTSC.frame(300, offsetBySeconds: -10) == 0)
     }
@@ -206,11 +222,15 @@ import Testing
         #expect(hevc == IngestPlan(kind: .remux, video: .copy(retagHVC1: true), audio: .copy))
     }
 
-    @Test func hev1TaggedHEVCAndUnplayableAudioInMP4AreRemuxed() throws {
-        let hev1 = try IngestPlanner.plan(for: info(format: Self.mp4, video: "hevc", tag: "hev1", audio: "aac"))
-        #expect(hev1 == IngestPlan(kind: .remux, video: .copy(retagHVC1: true), audio: .copy))
-        let opus = try IngestPlanner.plan(for: info(format: Self.mp4, video: "h264", tag: "avc1", audio: "opus"))
-        #expect(opus == IngestPlan(kind: .remux, video: .copy(retagHVC1: false), audio: .encodeAAC))
+    @Test func quickTimeAudioUsesOriginalPlayabilityWithMP4Fallback() throws {
+        let hev1 = info(format: Self.mp4, video: "hevc", tag: "hev1", audio: "aac")
+        #expect(try IngestPlanner.plan(for: hev1) == .direct)
+        #expect(IngestPlanner.fallback(for: hev1) == IngestPlan(kind: .remux, video: .copy(retagHVC1: true), audio: .copy))
+        for codec in ["pcm_s16le", "opus"] {
+            let source = info(format: Self.mp4, video: "h264", tag: "avc1", audio: codec)
+            #expect(try IngestPlanner.plan(for: source) == .direct)
+            #expect(IngestPlanner.fallback(for: source) == IngestPlan(kind: .remux, video: .copy(retagHVC1: false), audio: .encodeAAC))
+        }
     }
 
     @Test func otherVideoCodecsGetAnH264Proxy() throws {
@@ -273,11 +293,22 @@ import Testing
     @Test func fallbackRemuxesAppleCodecsAndProxiesTheRest() {
         #expect(IngestPlanner.fallback(for: info(format: Self.mp4, video: "h264", audio: "aac"))
             == IngestPlan(kind: .remux, video: .copy(retagHVC1: false), audio: .copy))
-        #expect(IngestPlanner.fallback(for: info(format: Self.mp4, audio: "aac")) == IngestPlan(kind: .proxy, audio: .encodeAAC))
+        #expect(IngestPlanner.fallback(for: info(format: Self.mp4, audio: "aac")) == IngestPlan(kind: .remux, audio: .copy))
     }
 }
 
 @Suite struct KeyframeIndexTests {
+    @Test func sortedDuplicatePacketsKeepOneKeyframeAndThePresentationOrigin() {
+        var builder = KeyframeIndex.Builder()
+        builder.add(line: "pts=8|dts=7|flags=K_D")
+        builder.add(line: "pts=10|dts=8|flags=K__")
+        builder.add(line: "pts=10|dts=9|flags=K__")
+        let index = builder.build(streamIndex: 0, timeBase: RationalTime(value: 1, timescale: 10))
+        #expect(index.firstPresentationPTS == 10)
+        #expect(index.keyframePTS == [8, 10])
+        #expect(index.packetCount == 3)
+    }
+
     @Test func collectsKeyframesFromPacketFlags() {
         var builder = KeyframeIndex.Builder()
         for line in [
@@ -376,6 +407,13 @@ import Testing
 }
 
 @Suite struct WaveformPeaksTests {
+    @Test func preservesGapsAndMergesBuffersSharingABucket() {
+        var peaks = PeakAccumulator(samplesPerPeak: 2, channels: 1)
+        peaks.add([0.5, 0.5, 1], startingAt: 4)
+        peaks.add([0.25, 0.25], startingAt: 7)
+        #expect(peaks.finish() == [0, 0, 128, 255, 64])
+    }
+
     @Test func accumulatesTheLoudestSampleOfEachBucketAcrossChannels() {
         var accumulator = PeakAccumulator(samplesPerPeak: 2, channels: 2)
         // Frames: (0.1, -0.5) (0.2, 0) | (1.5, 0) (0, 0) | (-0.25, 0)
@@ -405,6 +443,24 @@ import Testing
 }
 
 @Suite struct TransportTests {
+    @Test func shuttleStopsIncreasingAtTheReportedForwardLimit() {
+        var shuttle = Shuttle()
+        let rates = (0..<5).map { _ in
+            shuttle.forward(upTo: 2)
+            return shuttle.rate
+        }
+        #expect(rates == [1, 2, 2, 2, 2])
+        shuttle.forward()
+        #expect(shuttle.rate == 4)
+    }
+
+    @Test func fractionalNonDropCountsEveryNominalFrameLabel() {
+        let rate = FrameRate("30000/1001")!
+        #expect(MediaFormatting.timecode(frame: 1798, rate: rate) == "00:00:59:28")
+        #expect(MediaFormatting.timecode(frame: 1799, rate: rate) == "00:00:59:29")
+        #expect(MediaFormatting.timecode(frame: 1800, rate: rate) == "00:01:00:00")
+    }
+
     @Test func shuttleDoublesUpToTheLimitAndReversesAtOneX() {
         var shuttle = Shuttle()
         shuttle.forward()

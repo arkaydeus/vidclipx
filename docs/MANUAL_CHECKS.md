@@ -84,12 +84,11 @@ to check format selection, merge progress and audio extraction using local fixtu
 
 ## M2 — Ingest and preview
 
-Real-world files and interactive checks. Synthetic H.264/HEVC/VP9 sources are covered by
-`make test` and `make test-app`. Keep Activity Monitor open to watch for leftover `ffmpeg` processes.
+Real-world files and interactive checks. `make test` and `make test-app` cover synthetic
+H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftover `ffmpeg` processes.
 
 ### Opening files
-- [ ] File → Open… (⌘O) an H.264 MP4 from YouTube. It opens immediately with no progress bar,
-      and the inspector says "Preview: Original file".
+- [ ] File → Open… (⌘O) an H.264 MP4 from YouTube. The inspector says "Preview: Original file".
 - [ ] Open an HEVC `.mov` from an iPhone. It previews directly, and the picture is the right way up.
 - [ ] Download a video whose best formats are VP9 or AV1 (pick "2160p · VP9 (needs preview proxy)"
       or Best). When the download finishes, it opens in the editor with "Creating preview proxy…",
@@ -112,22 +111,23 @@ Real-world files and interactive checks. Synthetic H.264/HEVC/VP9 sources are co
       and Try Again / Close buttons.
 
 ### Player and keyboard (click the video or timeline first)
-- [ ] Space plays and pauses. L plays; pressing L again goes 2×, 4×, 8×. J plays backwards
-      (1×, 2×, …), and K stops.
+- [ ] Space plays and pauses. Repeated L presses double the speed up to the item's forward rate
+      limit. J plays backwards at the supported rates, and K stops.
 - [ ] ← and → step exactly one frame (the timecode's frame field changes by one, and testsrc-style
       frame counters advance by one). ⇧← and ⇧→ move one second. Home and End go to the first and
       last frame.
 - [ ] Hold → to step repeatedly. The picture keeps up, with no backlog after releasing the key.
 - [ ] Drag the playhead quickly across a long 4K proxy and a long 1080p H.264 file. The picture
-      follows smoothly, and stops on the frame under the pointer when you let go.
+      follows smoothly. When paused, it settles on the frame under the pointer. During playback,
+      it resumes from there unless the scrub ends at the endpoint in the playback direction.
 - [ ] With the URL field focused, Space types a space; after clicking the video, Space plays.
 
 ### Timeline
 - [ ] The filmstrip fills in as thumbnails load. Orange keyframe ticks appear below the ruler, and
       the waveform matches loud and quiet passages.
 - [ ] Pinch on the trackpad zooms around the pointer. View → Zoom In/Out (⌘+/⌘−) zoom around the
-      playhead, and Zoom to Fit shows the whole source. At full zoom, each frame is about 48 points
-      wide and the playhead shows a frame-wide band.
+      playhead, and Zoom to Fit shows the whole source. At full zoom, a nominal frame interval
+      is about 48 points wide and the playhead band spans the displayed frame's actual interval.
 - [ ] Two-finger swipe and the mouse wheel scroll the timeline sideways. While playing, the view
       pages to keep the playhead visible.
 - [ ] Quit (⌘Q) while a proxy is being made. VidClipX exits after stopping ffmpeg.

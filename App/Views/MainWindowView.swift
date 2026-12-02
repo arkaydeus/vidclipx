@@ -46,10 +46,7 @@ struct MainWindowView: View {
         }
         .dropDestination(for: URL.self) { urls, _ in
             // A file opens in the editor; a web link starts a download.
-            if let file = urls.first(where: \.isFileURL) {
-                editor.open(file)
-                return true
-            }
+            if editor.openDroppedFile(in: urls) { return true }
             guard let url = urls.lazy.compactMap({ DownloadURL.parse($0.absoluteString) }).first else { return false }
             downloads.request(url)
             return true
@@ -74,8 +71,7 @@ struct MainWindowView: View {
             Text("“\(conflict.currentTitle)” is still downloading. VidClipX downloads one video at a time. Cancel it and start the new one, or wait and start the new one when it finishes?")
         }
         .onChange(of: library.selection) { _, selection in
-            // Selecting a download opens it. Re-selecting the open file does nothing.
-            if let item = library.items.first(where: { $0.id == selection }) { editor.open(item.mediaURL) }
+            library.openSelection(selection, in: editor)
         }
         .onChange(of: editor.sourceURL) { _, source in syncLibrarySelection(to: source) }
         .onChange(of: library.items) { _, _ in syncLibrarySelection(to: editor.sourceURL) }

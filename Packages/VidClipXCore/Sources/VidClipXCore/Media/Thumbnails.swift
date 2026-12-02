@@ -20,8 +20,11 @@ public enum Filmstrip {
 
     /// The frame for a tile starting at `seconds` (drawing position), clamped to the source.
     public static func frame(forTileAt seconds: Double, step: Int64, rate: FrameRate, lastFrame: Int64) -> Int64 {
-        let raw = max(0, seconds) * rate.framesPerSecond
-        let frame = raw.isFinite ? Int64(raw.rounded(.down)) : 0
+        frame(forTileAt: seconds, step: step, grid: FrameGrid(rate: rate), lastFrame: lastFrame)
+    }
+
+    public static func frame(forTileAt seconds: Double, step: Int64, grid: FrameGrid, lastFrame: Int64) -> Int64 {
+        let frame = grid.frame(at: CMTime(seconds: max(0, seconds), preferredTimescale: 1_000_000_000))
         let snapped = (frame / max(1, step)) * max(1, step)
         return min(max(0, lastFrame), snapped)
     }
@@ -68,6 +71,7 @@ public actor ThumbnailCache {
             return image
         }
         let image = try await generate(at: grid.seekTime(forFrame: frame).cmTime)
+        try Task.checkCancellation()
         Self.write(image, to: url)
         return image
     }
@@ -85,8 +89,12 @@ public actor ThumbnailCache {
     }
 
     private static func write(_ image: CGImage, to url: URL) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let partial = url.deletingLastPathComponent().appending(path: ".\(UUID().uuidString).jpg")
+        let sizeDirectory = url.deletingLastPathComponent()
+        let thumbnails = sizeDirectory.deletingLastPathComponent()
+        // A previous source's loader must not recreate an evicted media cache entry.
+        try? FileManager.default.createDirectory(at: thumbnails, withIntermediateDirectories: false)
+        try? FileManager.default.createDirectory(at: sizeDirectory, withIntermediateDirectories: false)
+        let partial = sizeDirectory.appending(path: ".\(UUID().uuidString).jpg")
         guard let destination = CGImageDestinationCreateWithURL(partial as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { return }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)

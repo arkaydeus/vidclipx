@@ -7,6 +7,7 @@ public enum IngestError: Error, Sendable, Hashable, CustomStringConvertible {
     case probeFailed(String)
     case unreadableProbe(String)
     case noPlayableStreams
+    case previewUnavailable(String)
     case conversionFailed(kind: IngestPlan.Kind, details: String)
     case cacheWriteFailed(path: String, reason: String)
     case sourceChanged
@@ -21,6 +22,8 @@ public enum IngestError: Error, Sendable, Hashable, CustomStringConvertible {
             "ffprobe’s description of this file couldn’t be read: \(details)"
         case .noPlayableStreams:
             "This file has no video or audio that VidClipX can preview."
+        case let .previewUnavailable(details):
+            "VidClipX couldn’t read the preview. Check the source and try again.\n\n" + details
         case let .conversionFailed(kind, details):
             (kind == .remux ? "Remuxing the file for preview failed." : "Creating the preview proxy failed.")
                 + (details.isEmpty ? "" : "\n\n\(details)")
@@ -88,9 +91,27 @@ public struct IngestedMedia: Sendable, Hashable {
     public var info: MediaInfo { record.info }
     public var plan: IngestPlan { record.plan }
     public var keyframes: KeyframeIndex { record.keyframes }
-    public var duration: RationalTime? { record.info.duration }
+    public var duration: RationalTime? { record.previewTiming?.duration ?? record.info.duration }
     public var frameGrid: FrameGrid {
-        record.info.frameGrid(frameCount: record.keyframes.packetCount > 0 ? record.keyframes.packetCount : nil)
+        let fallback = record.info.frameGrid(frameCount: record.keyframes.packetCount > 0 ? record.keyframes.packetCount : nil)
+        return FrameGrid(
+            rate: fallback.rate, frameCount: fallback.frameCount,
+            presentationTimes: record.previewTiming?.videoFrameTimes, videoEnd: record.previewTiming?.videoEnd
+        )
+    }
+
+    /// Source keyframes on the preview's timeline. The video's first presented sample
+    /// anchors the mapping even when audio starts ahead of video or remuxing rebases PTS.
+    public var previewKeyframeTimes: [RationalTime] {
+        let firstSource = keyframes.firstPresentationPTS.map(keyframes.time(ofPTS:)) ?? .zero
+        let firstPreview = record.previewTiming?.videoFrameTimes.first ?? .zero
+        let offset = CMTimeSubtract(firstPreview.cmTime, firstSource.cmTime)
+        let end = record.previewTiming?.videoEnd ?? duration
+        return keyframes.times.compactMap { time in
+            guard let mapped = RationalTime(CMTimeAdd(time.cmTime, offset)), mapped >= max(.zero, firstPreview),
+                  end.map({ mapped < $0 }) ?? true else { return nil }
+            return mapped
+        }
     }
 }
 
@@ -119,66 +140,119 @@ public struct MediaIngestor: Sendable {
     public func ingest(
         _ source: URL, progress: @escaping @Sendable (IngestProgress) -> Void = { _ in }
     ) async throws -> IngestedMedia {
+        try Task.checkCancellation()
         let fingerprint = try SourceFingerprint.of(source)
         let original = URL(filePath: fingerprint.path)
         let entry = cache.entry(for: fingerprint)
-        cache.removeStaleVersions(of: fingerprint)
-
-        if let record = IngestRecord.read(from: entry.recordURL),
-           record.formatVersion == MediaCache.formatVersion, record.fingerprint == fingerprint {
-            if record.plan.kind == .direct {
-                return IngestedMedia(source: original, previewURL: original, record: record, cache: entry,
-                                     reusedRecord: true, reusedPreview: false)
+        let cached = IngestRecord.read(from: entry.recordURL).flatMap {
+            $0.formatVersion == MediaCache.formatVersion && $0.fingerprint == fingerprint ? $0 : nil
+        }
+        if let cached {
+            let direct = cached.plan.kind == .direct
+            let preview = direct ? original : entry.previewURL
+            if FileManager.default.fileExists(atPath: preview.path), await isPlayable(preview) {
+                try checkUnchanged(source, fingerprint)
+                return IngestedMedia(source: original, previewURL: preview, record: cached, cache: entry,
+                                     reusedRecord: true, reusedPreview: !direct)
             }
-            if FileManager.default.fileExists(atPath: entry.previewURL.path) {
-                return IngestedMedia(source: original, previewURL: entry.previewURL, record: record, cache: entry,
-                                     reusedRecord: true, reusedPreview: true)
+        }
+
+        let info: MediaInfo
+        var plan: IngestPlan
+        if let cached {
+            info = cached.info
+            plan = cached.plan.kind == .direct ? IngestPlanner.fallback(for: info) : cached.plan
+        } else {
+            progress(IngestProgress(stage: .probing))
+            info = MediaInfo(probe: try await probe(original))
+            plan = try IngestPlanner.plan(for: info)
+            if plan.kind == .direct, !(await isPlayable(original)) {
+                plan = IngestPlanner.fallback(for: info)
             }
-            // The preview was removed from the cache; rebuild just that.
-            let reporter = ProgressReporter(plan: record.plan, report: progress)
-            let preview = try await convert(original, info: record.info, plan: record.plan, entry: entry, reporter: reporter)
-            try await checkUnchanged(source, fingerprint)
-            return IngestedMedia(source: original, previewURL: preview, record: record, cache: entry,
-                                 reusedRecord: true, reusedPreview: false)
         }
+        try Task.checkCancellation()
 
-        progress(IngestProgress(stage: .probing))
-        let info = MediaInfo(probe: try await probe(original))
-        var plan = try IngestPlanner.plan(for: info)
-        if plan.kind == .direct, !(await isPlayable(original)) {
-            plan = IngestPlanner.fallback(for: info)
+        let staged = plan.kind == .direct ? nil : entry.partialURL(for: entry.previewURL)
+        if staged != nil {
+            // Check the source under the same lock used to prune other versions so an
+            // older ingest cannot remove the staging directory of a newer one.
+            try Self.cachePublication.withLock { _ in
+                try checkUnchanged(source, fingerprint)
+                try entry.createForIngest()
+            }
         }
-        do { try entry.create() } catch {
-            throw IngestError.cacheWriteFailed(path: entry.directory.path, reason: error.localizedDescription)
+        defer {
+            if let staged { try? FileManager.default.removeItem(at: staged) }
         }
-
-        let reporter = ProgressReporter(plan: plan, report: progress)
+        let reporter = ProgressReporter(plan: plan, cachedIndex: cached != nil, report: progress)
         reporter.report()
-        async let keyframes = indexKeyframes(original, info: info, reporter: reporter)
-        async let converted: URL? = plan.kind == .direct
-            ? nil
-            : convert(original, info: info, plan: plan, entry: entry, reporter: reporter)
-        let (index, preview) = try await (keyframes, converted)
 
-        try await checkUnchanged(source, fingerprint)
-        let record = IngestRecord(fingerprint: fingerprint, info: info, plan: plan, keyframes: index)
-        do { try record.write(to: entry.recordURL) } catch {
-            throw IngestError.cacheWriteFailed(path: entry.recordURL.path, reason: error.localizedDescription)
+        let selectedPlan = plan
+        var index = cached?.keyframes ?? .empty
+        var timing: PreviewTiming?
+        try await withThrowingTaskGroup(of: IngestStep.self) { group in
+            if cached == nil {
+                group.addTask { .indexed(try await indexKeyframes(original, info: info, reporter: reporter)) }
+            }
+            group.addTask {
+                let asset: URL
+                if let staged {
+                    try await convert(original, info: info, plan: selectedPlan, output: staged, reporter: reporter)
+                    asset = staged
+                    guard await isPlayable(asset) else {
+                        throw IngestError.conversionFailed(kind: selectedPlan.kind, details: "The generated MP4 could not be played.")
+                    }
+                } else {
+                    asset = original
+                }
+                try Task.checkCancellation()
+                do {
+                    return .timed(try await PreviewTiming.read(from: asset, hasVideo: info.video != nil))
+                } catch {
+                    try Task.checkCancellation()
+                    throw IngestError.previewUnavailable(error.localizedDescription)
+                }
+            }
+            for try await step in group {
+                switch step {
+                case let .indexed(result): index = result
+                case let .timed(result): timing = result
+                }
+            }
         }
-        return IngestedMedia(source: original, previewURL: preview ?? original, record: record, cache: entry,
-                             reusedRecord: false, reusedPreview: false)
+
+        let record = IngestRecord(fingerprint: fingerprint, info: info, plan: plan, keyframes: index, previewTiming: timing)
+        try Self.cachePublication.withLock { _ in
+            try checkUnchanged(source, fingerprint)
+            try entry.createForIngest()
+            do { try record.write(to: entry.recordURL) } catch {
+                throw IngestError.cacheWriteFailed(path: entry.recordURL.path, reason: error.localizedDescription)
+            }
+            if let staged { try replaceAtomically(entry.previewURL, with: staged) }
+            cache.removeStaleVersions(of: fingerprint)
+        }
+        reporter.finish()
+        return IngestedMedia(source: original, previewURL: staged == nil ? original : entry.previewURL,
+                             record: record, cache: entry, reusedRecord: cached != nil, reusedPreview: false)
+    }
+
+    private static let cachePublication = Mutex(())
+
+    private enum IngestStep: Sendable {
+        case indexed(KeyframeIndex)
+        case timed(PreviewTiming)
     }
 
     // MARK: Steps
 
     func probe(_ source: URL) async throws -> MediaProbe {
-        let result: ProcessResult
+        var lines: [String] = []
         do {
-            result = try await ProcessRunner.run(Command(ffprobe, MediaProbe.arguments(for: source)))
+            try await Self.run(Command(ffprobe, MediaProbe.arguments(for: source))) { lines.append($0) }
         } catch let error as ProcessRunnerError {
             throw IngestError.probeFailed(Self.details(error))
         }
-        return try MediaProbe.decode(Data(result.stdout.utf8))
+        return try MediaProbe.decode(Data(lines.joined(separator: "\n").utf8))
     }
 
     func indexKeyframes(_ source: URL, info: MediaInfo, reporter: ProgressReporter) async throws -> KeyframeIndex {
@@ -187,13 +261,15 @@ public struct MediaIngestor: Sendable {
             return .empty
         }
         let timeBase = video.timeBase ?? RationalTime(value: 1, timescale: 1000)
+        let start = info.probe.streams.first { $0.index == video.streamIndex }?.startPTS
         var builder = KeyframeIndex.Builder()
         var reported = -1.0
         do {
             try await Self.run(Command(ffprobe, KeyframeIndex.arguments(for: source, streamIndex: video.streamIndex))) { line in
                 builder.add(line: line)
                 guard let duration = info.duration, let latest = builder.latestPTS else { return }
-                let fraction = min(1, max(0, Double(latest) * timeBase.seconds / duration.seconds))
+                let elapsed = (Double(latest) - Double(start ?? 0)) * timeBase.seconds
+                let fraction = min(1, max(0, elapsed / duration.seconds))
                 if fraction - reported >= 0.01 {
                     reported = fraction
                     reporter.keyframes(fraction)
@@ -206,21 +282,16 @@ public struct MediaIngestor: Sendable {
         return builder.build(streamIndex: video.streamIndex, timeBase: timeBase)
     }
 
-    func convert(
-        _ source: URL, info: MediaInfo, plan: IngestPlan, entry: MediaCacheEntry, reporter: ProgressReporter
-    ) async throws -> URL {
-        do { try entry.create() } catch {
-            throw IngestError.cacheWriteFailed(path: entry.directory.path, reason: error.localizedDescription)
-        }
-        let output = entry.previewURL
-        let partial = entry.partialURL(for: output)
-        let arguments = IngestPlanner.ffmpegArguments(plan: plan, info: info, source: source, output: partial)
+    private func convert(
+        _ source: URL, info: MediaInfo, plan: IngestPlan, output: URL, reporter: ProgressReporter
+    ) async throws {
+        let arguments = IngestPlanner.ffmpegArguments(plan: plan, info: info, source: source, output: output)
         var parser = FFmpegProgress()
         var reported = -1.0
         do {
-            try await Self.run(Command(ffmpeg, arguments), cleaningUp: partial) { line in
+            try await Self.run(Command(ffmpeg, arguments)) { line in
                 guard parser.feed(line), let fraction = parser.fraction(of: info.duration) else { return }
-                if fraction - reported >= 0.005 || fraction == 1 {
+                if fraction - reported >= 0.005 {
                     reported = fraction
                     reporter.conversion(fraction)
                 }
@@ -228,39 +299,31 @@ public struct MediaIngestor: Sendable {
         } catch let error as ProcessRunnerError {
             throw IngestError.conversionFailed(kind: plan.kind, details: Self.details(error))
         }
-        try replaceAtomically(output, with: partial)
-        return output
     }
 
-    private func checkUnchanged(_ source: URL, _ fingerprint: SourceFingerprint) async throws {
+    private func checkUnchanged(_ source: URL, _ fingerprint: SourceFingerprint) throws {
+        try Task.checkCancellation()
         guard (try? SourceFingerprint.of(source)) == fingerprint else { throw IngestError.sourceChanged }
     }
 
     // MARK: Helpers
 
-    /// Runs a tool to completion, feeding stdout lines to `onLine`. On failure or cancellation,
-    /// `cleaningUp` is deleted once the process has exited (so it can't be recreated).
-    static func run(
-        _ command: Command, cleaningUp partial: URL? = nil, onLine: (String) -> Void
-    ) async throws {
-        let (exited, exitSignal) = AsyncStream.makeStream(of: Void.self)
-        let stream = ProcessRunner.stream(command, onExit: { exitSignal.finish() })
+    /// The output stream can end as soon as its consumer cancels. The exit signal
+    /// waits for reaping even in a cancelled task, before callers remove staging files.
+    static func run(_ command: Command, onLine: (String) -> Void) async throws {
+        try Task.checkCancellation()
+        let exited = ExitSignal()
         do {
-            for try await output in stream {
+            for try await output in ProcessRunner.stream(command, onExit: { exited.fire() }) {
                 if case let .stdout(line) = output { onLine(line) }
             }
-            // A cancelled consumer ends the stream early without an error.
-            try Task.checkCancellation()
         } catch {
-            if let partial {
-                Task.detached {
-                    for await _ in exited {}
-                    try? FileManager.default.removeItem(at: partial)
-                }
-            }
+            await exited.wait()
+            try Task.checkCancellation()
             throw error
         }
-        for await _ in exited {}
+        await exited.wait()
+        try Task.checkCancellation()
     }
 
     private static func details(_ error: ProcessRunnerError) -> String {
@@ -277,18 +340,6 @@ public struct MediaIngestor: Sendable {
     }
 }
 
-extension IngestPlanner {
-    /// Used when AVFoundation turns down a file the planner expected it to play directly.
-    public static func fallback(for info: MediaInfo) -> IngestPlan {
-        let audio: IngestPlan.AudioAction? = info.audio.map { appleAudioCodecs.contains($0.codec) ? .copy : .encodeAAC }
-        guard let video = info.video else { return IngestPlan(kind: .proxy, audio: .encodeAAC) }
-        if appleVideoCodecs.contains(video.codec) {
-            return IngestPlan(kind: .remux, video: .copy(retagHVC1: video.codec == "hevc"), audio: audio)
-        }
-        return IngestPlan(kind: .proxy, video: .encodeH264, audio: audio)
-    }
-}
-
 /// Combines keyframe-index and conversion progress, which run at the same time.
 final class ProgressReporter: Sendable {
     private struct State {
@@ -298,38 +349,56 @@ final class ProgressReporter: Sendable {
 
     private let plan: IngestPlan
     private let sink: @Sendable (IngestProgress) -> Void
-    private let state = Mutex(State())
+    private let state: Mutex<State>
 
-    init(plan: IngestPlan, report: @escaping @Sendable (IngestProgress) -> Void) {
+    init(plan: IngestPlan, cachedIndex: Bool = false, report: @escaping @Sendable (IngestProgress) -> Void) {
         self.plan = plan
         sink = report
+        state = Mutex(State(keyframes: cachedIndex ? 1 : nil))
     }
 
     func keyframes(_ fraction: Double) {
-        state.withLock { $0.keyframes = fraction }
-        report()
+        state.withLock {
+            $0.keyframes = max($0.keyframes ?? 0, fraction)
+            emit($0)
+        }
     }
 
     func conversion(_ fraction: Double) {
-        state.withLock { $0.conversion = fraction }
-        report()
+        state.withLock {
+            $0.conversion = max($0.conversion ?? 0, fraction)
+            emit($0)
+        }
     }
 
     func report() {
-        let current = state.withLock { $0 }
-        let progress: IngestProgress
+        state.withLock { emit($0) }
+    }
+
+    func finish() {
+        state.withLock { _ in sink(IngestProgress(stage: stage, fraction: 1)) }
+    }
+
+    private var stage: IngestProgress.Stage {
         switch plan.kind {
+        case .direct: .indexingKeyframes
+        case .remux: .remuxing
+        case .proxy: .encodingProxy
+        }
+    }
+
+    private func emit(_ current: State) {
+        let fraction: Double? = switch plan.kind {
         case .direct:
-            progress = IngestProgress(stage: .indexingKeyframes, fraction: current.keyframes)
+            current.keyframes
         case .remux, .proxy:
-            // Conversion dominates; keyframe indexing reads the file once, alongside it.
-            let fraction: Double? = if current.conversion == nil && current.keyframes == nil {
+            if current.conversion == nil && current.keyframes == nil {
                 nil
             } else {
                 0.85 * (current.conversion ?? 0) + 0.15 * (current.keyframes ?? 0)
             }
-            progress = IngestProgress(stage: plan.kind == .remux ? .remuxing : .encodingProxy, fraction: fraction)
         }
-        sink(progress)
+        // Reserve the terminal value for a preview that has been checked and published.
+        sink(IngestProgress(stage: stage, fraction: fraction.map { min(0.99, $0) }))
     }
 }

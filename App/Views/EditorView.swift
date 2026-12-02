@@ -117,20 +117,22 @@ private struct ReadyEditorView: View {
             Divider()
             TransportBar(media: media)
             Divider()
-            TimelinePane(media: media)
-                .frame(height: 158)
+            if let content = editor.timelineContent {
+                TimelinePane(content: content)
+                    .frame(height: 158)
+            }
         }
     }
 }
 
 private struct TimelinePane: View {
-    let media: IngestedMedia
+    let content: TimelineContent
     @Environment(EditorModel.self) private var editor
 
     var body: some View {
         let player = editor.player
         TimelineView(
-            content: TimelineContent(media: media, lastFrame: player.lastFrame),
+            content: content,
             thumbnails: editor.thumbnails,
             waveform: editor.waveform,
             waveformLoaded: editor.waveformLoaded,

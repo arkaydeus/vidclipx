@@ -1,4 +1,5 @@
 import AppKit
+import CoreMedia
 import SwiftUI
 import VidClipXCore
 
@@ -9,24 +10,22 @@ enum TimelineScrub: Equatable {
 }
 
 /// What the timeline draws for one source.
-struct TimelineContent: Equatable {
-    var sourceID: String
-    var duration: Double
-    var rate: FrameRate
-    var lastFrame: Int64
+final class TimelineContent {
+    let duration: Double
+    let grid: FrameGrid
+    var rate: FrameRate { grid.rate }
+    let lastFrame: Int64
     /// Keyframe times in seconds (drawing positions only).
-    var keyframes: [Double]
-    var hasVideo: Bool
-    var hasAudio: Bool
+    let keyframes: [Double]
+    let hasVideo: Bool
+    let hasAudio: Bool
 
     init(media: IngestedMedia, lastFrame: Int64) {
-        sourceID = media.cache.directory.lastPathComponent
-        let grid = media.frameGrid
+        grid = media.frameGrid
         let end = grid.time(ofFrame: lastFrame + 1).seconds
-        duration = max(media.duration?.seconds ?? end, end, 0.001)
-        rate = grid.rate
+        duration = max(media.duration?.seconds ?? end, 0.001)
         self.lastFrame = lastFrame
-        keyframes = media.keyframes.times.map(\.seconds)
+        keyframes = media.previewKeyframeTimes.map(\.seconds)
         hasVideo = media.info.video != nil
         hasAudio = media.info.audio != nil
     }
@@ -54,8 +53,8 @@ struct TimelineView: NSViewRepresentable {
         view.canvas.onCommand = onCommand
         view.configure(content: content, thumbnails: thumbnails)
         view.canvas.setWaveform(waveform, loaded: waveformLoaded)
-        if let zoomRequest { view.apply(zoomRequest) }
         view.movePlayhead(to: playheadFrame, isPlaying: isPlaying)
+        if let zoomRequest { view.apply(zoomRequest) }
     }
 }
 
@@ -95,7 +94,7 @@ final class TimelineScrollView: NSScrollView {
     }
 
     func configure(content: TimelineContent, thumbnails: ThumbnailProvider?) {
-        if canvas.content?.sourceID != content.sourceID {
+        if canvas.content !== content {
             zoomScale = 1
             lastPlayheadFrame = nil
             appliedZoomRequestID = nil
@@ -108,9 +107,6 @@ final class TimelineScrollView: NSScrollView {
             layoutCanvas(anchor: nil)
             contentView.scroll(to: .zero)
             reflectScrolledClipView(contentView)
-        } else if canvas.content != content {
-            canvas.content = content
-            layoutCanvas(anchor: nil)
         }
     }
 
@@ -241,11 +237,11 @@ final class TimelineCanvas: NSView {
     var playheadX: CGFloat { x(ofFrame: playheadFrame) }
 
     private func x(ofFrame frame: Int64) -> CGFloat {
-        CGFloat(Double(frame) * frameDuration) * pointsPerSecond
+        CGFloat(content?.grid.time(ofFrame: frame).seconds ?? 0) * pointsPerSecond
     }
 
     private func playheadRect(for frame: Int64) -> NSRect {
-        let width = max(1, CGFloat(frameDuration) * pointsPerSecond)
+        let width = max(1, x(ofFrame: frame + 1) - x(ofFrame: frame))
         return NSRect(x: x(ofFrame: frame) - 8, y: 0, width: width + 16, height: bounds.height)
     }
 
@@ -258,7 +254,7 @@ final class TimelineCanvas: NSView {
         let endX = CGFloat(content.duration) * pointsPerSecond
 
         drawRuler(in: dirtyRect, content: content, endX: endX)
-        drawKeyframes(in: dirtyRect, content: content)
+        drawKeyframes(in: dirtyRect)
         if content.hasVideo { drawFilmstrip(in: dirtyRect, content: content, endX: endX) }
         drawWaveform(in: dirtyRect, content: content, endX: endX)
         drawPlayhead()
@@ -317,9 +313,8 @@ final class TimelineCanvas: NSView {
         return candidates.first { CGFloat($0.seconds) * pointsPerSecond >= 80 } ?? secondSteps[secondSteps.count - 1]
     }
 
-    private func drawKeyframes(in dirtyRect: NSRect, content: TimelineContent) {
-        let keyframes = content.keyframes
-        guard !keyframes.isEmpty else { return }
+    func keyframePositions(in dirtyRect: NSRect) -> [CGFloat] {
+        guard let keyframes = content?.keyframes, !keyframes.isEmpty else { return [] }
         let start = Double(dirtyRect.minX - 2) / Double(pointsPerSecond)
         let end = Double(dirtyRect.maxX + 2) / Double(pointsPerSecond)
         var low = 0, high = keyframes.count
@@ -327,15 +322,20 @@ final class TimelineCanvas: NSView {
             let mid = (low + high) / 2
             if keyframes[mid] < start { low = mid + 1 } else { high = mid }
         }
-        let path = NSBezierPath()
-        var lastX = -CGFloat.infinity
+        var positions: [CGFloat] = []
         for index in low..<keyframes.count {
             let time = keyframes[index]
             guard time <= end else { break }
             let x = (CGFloat(time) * pointsPerSecond).rounded() + 0.5
             // Dense keyframes collapse into one mark per two points.
-            guard x - lastX >= 2 else { continue }
-            lastX = x
+            if positions.last.map({ x - $0 >= 2 }) ?? true { positions.append(x) }
+        }
+        return positions
+    }
+
+    private func drawKeyframes(in dirtyRect: NSRect) {
+        let path = NSBezierPath()
+        for x in keyframePositions(in: dirtyRect) {
             path.move(to: NSPoint(x: x, y: Layout.ruler + 1))
             path.line(to: NSPoint(x: x, y: Layout.filmstripTop - 2))
         }
@@ -364,12 +364,16 @@ final class TimelineCanvas: NSView {
             guard x < endX else { break }
             let rect = NSRect(x: x, y: Layout.filmstripTop, width: tileWidth, height: Layout.filmstrip)
             let frame = Filmstrip.frame(
-                forTileAt: Double(x / pointsPerSecond), step: step, rate: content.rate, lastFrame: content.lastFrame
+                forTileAt: Double(x / pointsPerSecond), step: step, grid: content.grid, lastFrame: content.lastFrame
             )
             let image = thumbnails.image(forFrame: frame) ?? thumbnails.placeholder(forFrame: frame)
             guard rect.intersects(dirtyRect), let image else { continue }
-            NSImage(cgImage: image, size: rect.size).draw(
-                in: rect, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil
+            let scale = min(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
+            let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+            let fitted = NSRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2,
+                                width: size.width, height: size.height)
+            NSImage(cgImage: image, size: size).draw(
+                in: fitted, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil
             )
             NSColor.black.withAlphaComponent(0.25).setFill()
             NSRect(x: rect.maxX - 1, y: rect.minY, width: 1, height: rect.height).fill()
@@ -423,7 +427,7 @@ final class TimelineCanvas: NSView {
 
     private func drawPlayhead() {
         let x = playheadX
-        let frameWidth = CGFloat(frameDuration) * pointsPerSecond
+        let frameWidth = self.x(ofFrame: playheadFrame + 1) - x
         if frameWidth >= 4 {
             NSColor.systemRed.withAlphaComponent(0.15).setFill()
             NSRect(x: x, y: Layout.ruler, width: frameWidth, height: bounds.height - Layout.ruler).fill()
@@ -473,7 +477,7 @@ final class TimelineCanvas: NSView {
         guard let content else { return }
         let x = convert(event.locationInWindow, from: nil).x
         let seconds = max(0, Double(x / pointsPerSecond))
-        let frame = Int64((seconds * content.rate.framesPerSecond).rounded(.down))
+        let frame = content.grid.frame(at: CMTime(seconds: seconds, preferredTimescale: 1_000_000_000))
         onScrub(.moved(toFrame: min(max(0, frame), content.lastFrame)))
     }
 

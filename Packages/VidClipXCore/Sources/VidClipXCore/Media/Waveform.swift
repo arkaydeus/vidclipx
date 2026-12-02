@@ -33,9 +33,9 @@ public struct WaveformPeaks: Sendable, Hashable {
 
     // MARK: File format
 
-    private static let magic: [UInt8] = Array("VCXPEAK1".utf8)
+    private static let magic: [UInt8] = Array("VCXPEAK2".utf8)
 
-    /// `VCXPEAK1`, then sample rate, samples per peak and peak count as little-endian UInt32,
+    /// `VCXPEAK2`, then sample rate, samples per peak and peak count as little-endian UInt32,
     /// then one byte per peak.
     public func encoded() -> Data {
         var data = Data(Self.magic)
@@ -66,44 +66,48 @@ public struct PeakAccumulator: Sendable {
     public let samplesPerPeak: Int
     public let channels: Int
     public private(set) var peaks: [UInt8] = []
-    private var current: Float = 0
-    private var framesInCurrent = 0
+    private var nextFrame = 0
 
     public init(samplesPerPeak: Int, channels: Int) {
         self.samplesPerPeak = max(1, samplesPerPeak)
         self.channels = max(1, channels)
     }
 
-    /// Adds interleaved samples (`channels` per frame).
-    public mutating func add(_ samples: UnsafeBufferPointer<Float>) {
-        var index = 0
-        while index + channels <= samples.count {
-            for channel in 0..<channels {
-                let magnitude = abs(samples[index + channel])
-                if magnitude > current { current = magnitude }
-            }
-            index += channels
-            framesInCurrent += 1
-            if framesInCurrent == samplesPerPeak { flushCurrent() }
+    /// Adds interleaved samples at their presentation position, leaving any gap silent.
+    public mutating func add(_ samples: UnsafeBufferPointer<Float>, startingAt start: Int? = nil) {
+        let start = start ?? nextFrame
+        let frameCount = samples.count / channels
+        let (end, overflow) = start.addingReportingOverflow(frameCount)
+        guard !overflow, end > 0, frameCount > 0 else { return }
+        let first = max(0, start)
+        let bucketCount = (end - 1) / samplesPerPeak + 1
+        if peaks.count < bucketCount {
+            peaks.append(contentsOf: repeatElement(0, count: bucketCount - peaks.count))
         }
+
+        var frame = first
+        while frame < end {
+            let bucket = frame / samplesPerPeak
+            let count = min(end - frame, samplesPerPeak - frame % samplesPerPeak)
+            let sampleStart = (frame - start) * channels
+            var magnitude: Float = 0
+            for index in sampleStart..<(sampleStart + count * channels) {
+                let value = abs(samples[index])
+                if value.isFinite { magnitude = max(magnitude, value) }
+            }
+            let peak = UInt8((min(1, magnitude) * 255).rounded())
+            peaks[bucket] = max(peaks[bucket], peak)
+            frame += count
+        }
+        nextFrame = end
     }
 
-    public mutating func add(_ samples: [Float]) {
-        samples.withUnsafeBufferPointer { add($0) }
+    public mutating func add(_ samples: [Float], startingAt start: Int? = nil) {
+        samples.withUnsafeBufferPointer { add($0, startingAt: start) }
     }
 
-    /// Ends the input, keeping a final partial bucket.
-    public mutating func finish() -> [UInt8] {
-        if framesInCurrent > 0 { flushCurrent() }
-        return peaks
-    }
+    public func finish() -> [UInt8] { peaks }
 
-    private mutating func flushCurrent() {
-        let value = current.isFinite ? min(1, current) : 0
-        peaks.append(UInt8((value * 255).rounded()))
-        current = 0
-        framesInCurrent = 0
-    }
 }
 
 /// Reads a file's first audio track with `AVAssetReader` and computes its peaks,
@@ -114,28 +118,41 @@ public enum WaveformExtractor {
     public static func peaks(
         for media: URL, cachedAt cacheURL: URL, peaksPerSecond: Int = WaveformPeaks.defaultPeaksPerSecond
     ) async throws -> WaveformPeaks? {
+        try Task.checkCancellation()
         if let data = try? Data(contentsOf: cacheURL), let cached = WaveformPeaks.decode(data) {
             return cached
         }
         guard let peaks = try await extract(from: media, peaksPerSecond: peaksPerSecond) else { return nil }
+        let data = peaks.encoded()
+        try Task.checkCancellation()
         try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try peaks.encoded().write(to: cacheURL, options: .atomic)
+        try Task.checkCancellation()
+        try data.write(to: cacheURL, options: .atomic)
         return peaks
     }
 
     /// Decodes every audio sample of `media`. Cancellation is checked between buffers.
     public static func extract(from media: URL, peaksPerSecond: Int = WaveformPeaks.defaultPeaksPerSecond) async throws -> WaveformPeaks? {
-        let asset = AVURLAsset(url: media)
+        try await extract(from: AVURLAsset(url: media), peaksPerSecond: peaksPerSecond)
+    }
+
+    static func extract(from asset: AVAsset, peaksPerSecond: Int = WaveformPeaks.defaultPeaksPerSecond) async throws -> WaveformPeaks? {
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return nil }
         let formats = try await track.load(.formatDescriptions)
         let description = formats.first.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee }
         let sampleRate = Int(description?.mSampleRate ?? 48_000)
         let channels = max(1, Int(description?.mChannelsPerFrame ?? 2))
-        return try read(asset: asset, track: track, sampleRate: sampleRate, channels: channels, peaksPerSecond: peaksPerSecond)
+        return try await MediaSampleReader.run { checkCancellation in
+            try read(
+                asset: asset, track: track, sampleRate: sampleRate, channels: channels,
+                peaksPerSecond: peaksPerSecond, checkCancellation: checkCancellation
+            )
+        }
     }
 
     private static func read(
-        asset: AVURLAsset, track: AVAssetTrack, sampleRate: Int, channels: Int, peaksPerSecond: Int
+        asset: AVAsset, track: AVAssetTrack, sampleRate: Int, channels: Int,
+        peaksPerSecond: Int, checkCancellation: () throws -> Void
     ) throws -> WaveformPeaks {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -157,7 +174,7 @@ public enum WaveformExtractor {
         var accumulator = PeakAccumulator(samplesPerPeak: samplesPerPeak, channels: channels)
         var scratch: [Float] = []
         while let buffer = output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
+            try checkCancellation()
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
             let count = length / MemoryLayout<Float>.size
@@ -167,8 +184,15 @@ public enum WaveformExtractor {
                 CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size, destination: bytes.baseAddress!)
             }
             guard status == kCMBlockBufferNoErr else { continue }
-            scratch.withUnsafeBufferPointer { accumulator.add(UnsafeBufferPointer(rebasing: $0[0..<count])) }
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(buffer)
+            guard pts.isNumeric, let scale = Int32(exactly: sampleRate),
+                  let start = Int(exactly: pts.convertScale(scale, method: .roundHalfAwayFromZero).value)
+            else { continue }
+            scratch.withUnsafeBufferPointer {
+                accumulator.add(UnsafeBufferPointer(rebasing: $0[0..<count]), startingAt: start)
+            }
         }
+        try checkCancellation()
         if reader.status == .failed { throw reader.error ?? CocoaError(.fileReadCorruptFile) }
         return WaveformPeaks(sampleRate: sampleRate, samplesPerPeak: samplesPerPeak, peaks: accumulator.finish())
     }

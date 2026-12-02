@@ -266,6 +266,10 @@ final class DownloadModel {
         task?.cancel()
     }
 
+    func openFinishedDownloads(in editor: EditorModel) {
+        onFinished = { [weak editor] file in editor?.open(file) }
+    }
+
     private func run(_ downloader: Downloader, _ downloadRequest: DownloadRequest) async {
         let (updates, continuation) = AsyncStream.makeStream(
             of: DownloadProgress.self, bufferingPolicy: .bufferingNewest(1)
@@ -285,8 +289,8 @@ final class DownloadModel {
         switch outcome {
         case let .success(file):
             if let download = activeDownload { phase = .finalizing(download) }
+            if !isTerminating { await library.refresh() }
             if !isTerminating {
-                await library.refresh()
                 if library.folder == downloadRequest.libraryFolder {
                     library.select(fileNamed: file.lastPathComponent)
                 }
@@ -305,13 +309,17 @@ final class DownloadModel {
         }
     }
 
-    /// Quitting waits for the downloader to reap its process and remove its staging files.
-    func finishForTermination() async {
+    func beginTermination() {
         isTerminating = true
         queuedURL = nil
         conflict = nil
         cancelDownload()
         task?.cancel()
+    }
+
+    /// Quitting waits for the downloader to reap its process and remove its staging files.
+    func finishForTermination() async {
+        beginTermination()
         await task?.value
     }
 

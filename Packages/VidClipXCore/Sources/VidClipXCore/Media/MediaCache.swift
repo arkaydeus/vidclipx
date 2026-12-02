@@ -50,7 +50,7 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
 /// keyframe index), waveform peaks and filmstrip thumbnails, in `~/Library/Caches/VidClipX/media`.
 public struct MediaCache: Sendable, Hashable {
     /// Bump when the layout or the contents of cached files change.
-    public static let formatVersion = 1
+    public static let formatVersion = 2
 
     public var root: URL
 
@@ -99,6 +99,12 @@ public struct MediaCacheEntry: Sendable, Hashable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
+    func createForIngest() throws {
+        do { try create() } catch {
+            throw IngestError.cacheWriteFailed(path: directory.path, reason: error.localizedDescription)
+        }
+    }
+
     /// A unique file beside `final`, renamed over it once complete.
     func partialURL(for final: URL) -> URL {
         final.deletingLastPathComponent()
@@ -113,13 +119,18 @@ public struct IngestRecord: Sendable, Hashable, Codable {
     public var info: MediaInfo
     public var plan: IngestPlan
     public var keyframes: KeyframeIndex
+    public var previewTiming: PreviewTiming?
 
-    public init(fingerprint: SourceFingerprint, info: MediaInfo, plan: IngestPlan, keyframes: KeyframeIndex) {
+    public init(
+        fingerprint: SourceFingerprint, info: MediaInfo, plan: IngestPlan, keyframes: KeyframeIndex,
+        previewTiming: PreviewTiming? = nil
+    ) {
         formatVersion = MediaCache.formatVersion
         self.fingerprint = fingerprint
         self.info = info
         self.plan = plan
         self.keyframes = keyframes
+        self.previewTiming = previewTiming
     }
 
     static func read(from url: URL) -> IngestRecord? {

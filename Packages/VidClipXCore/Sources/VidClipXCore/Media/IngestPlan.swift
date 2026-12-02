@@ -41,7 +41,7 @@ public struct IngestPlan: Sendable, Hashable, Codable {
     public var displayName: String {
         switch kind {
         case .direct: "Original file"
-        case .remux: "Remuxed to MP4 (video copied)"
+        case .remux: video == nil ? "Remuxed to MP4 (audio copied)" : "Remuxed to MP4 (video copied)"
         case .proxy: video == nil ? "Audio preview (AAC)" : "H.264 preview proxy"
         }
     }
@@ -56,31 +56,26 @@ public enum IngestPlanner {
 
     public static func plan(for info: MediaInfo) throws -> IngestPlan {
         guard info.video != nil || info.audio != nil else { throw IngestError.noPlayableStreams }
-        let audioIsApple = info.audio.map { appleAudioCodecs.contains($0.codec) } ?? true
-        let audio: IngestPlan.AudioAction? = info.audio.map { _ in audioIsApple ? .copy : .encodeAAC }
-
-        guard let video = info.video else {
-            // Audio only: Apple containers with codecs AVFoundation reads play directly.
-            switch info.container {
-            case .appleAudio:
-                return .direct
-            case .quickTime where audioIsApple:
-                return .direct
-            default:
-                return IngestPlan(kind: audioIsApple ? .remux : .proxy, audio: audio)
-            }
-        }
-
-        guard appleVideoCodecs.contains(video.codec) else {
-            return IngestPlan(kind: .proxy, video: .encodeH264, audio: audio)
-        }
-        let isHEVC = video.codec == "hevc"
-        // Apple players need HEVC tagged hvc1 (parameter sets in the sample description).
-        let needsHVC1 = isHEVC && video.codecTag?.lowercased() != "hvc1"
-        if info.container == .quickTime, audioIsApple, !needsHVC1 {
+        switch info.container {
+        case .quickTime where info.video.map({ appleVideoCodecs.contains($0.codec) }) ?? true:
             return .direct
+        case .appleAudio where info.video == nil:
+            return .direct
+        default:
+            return fallback(for: info)
         }
-        return IngestPlan(kind: .remux, video: .copy(retagHVC1: isHEVC), audio: audio)
+    }
+
+    /// Used when AVFoundation turns down a direct candidate or the container needs converting.
+    public static func fallback(for info: MediaInfo) -> IngestPlan {
+        let audio: IngestPlan.AudioAction? = info.audio.map { appleAudioCodecs.contains($0.codec) ? .copy : .encodeAAC }
+        guard let video = info.video else {
+            return IngestPlan(kind: audio == .copy ? .remux : .proxy, audio: audio)
+        }
+        if appleVideoCodecs.contains(video.codec) {
+            return IngestPlan(kind: .remux, video: .copy(retagHVC1: video.codec == "hevc"), audio: audio)
+        }
+        return IngestPlan(kind: .proxy, video: .encodeH264, audio: audio)
     }
 
     /// The longest side of a preview proxy. Larger sources are scaled down; smaller ones keep their size.
@@ -109,7 +104,7 @@ public enum IngestPlanner {
                 if retagHVC1 { arguments += ["-tag:v", "hvc1"] }
             case .encodeH264:
                 // Keep every source timestamp, so the proxy has the source's frame grid.
-                arguments += ["-fps_mode", "passthrough"]
+                arguments += ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"]
                 if let size = proxySize(width: video.width, height: video.height) {
                     arguments += ["-vf", "scale=\(size.width):\(size.height)"]
                 }

@@ -27,8 +27,7 @@ struct VidClipXApp: App {
             return Downloader(tools: try YtDlpTools.managed(paths))
         }
         let editor = EditorModel(makeIngest: EditorModel.managedIngest(tools))
-        // A finished download opens in the editor.
-        downloads.onFinished = { [weak editor] file in editor?.open(file) }
+        downloads.openFinishedDownloads(in: editor)
         _downloads = State(initialValue: downloads)
         _editor = State(initialValue: editor)
     }
@@ -71,9 +70,11 @@ private final class DownloadTerminationDelegate: NSObject, NSApplicationDelegate
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isWaiting { return .terminateLater }
-        let downloads = downloads?.hasPendingTask == true ? downloads : nil
-        let editor = editor?.hasPendingTask == true ? editor : nil
-        guard downloads != nil || editor != nil else { return .terminateNow }
+        let downloads = downloads
+        let editor = editor
+        downloads?.beginTermination()
+        editor?.beginTermination()
+        guard downloads?.hasPendingTask == true || editor?.hasPendingTask == true else { return .terminateNow }
         isWaiting = true
         Task {
             async let download: Void? = downloads?.finishForTermination()

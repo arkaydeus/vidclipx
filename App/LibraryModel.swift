@@ -83,6 +83,10 @@ final class LibraryModel {
         if let selection, !scanned.contains(where: { $0.id == selection }) { self.selection = nil }
     }
 
+    func openSelection(_ id: LibraryVideo.ID?, in editor: EditorModel) {
+        if let item = items.first(where: { $0.id == id }) { editor.open(item.mediaURL) }
+    }
+
     /// The library item for a file, comparing resolved paths.
     func item(for file: URL) -> LibraryVideo? {
         let path = EditorModel.canonicalPath(file)

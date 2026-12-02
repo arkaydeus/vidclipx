@@ -56,6 +56,13 @@ actor SyntheticMedia {
         "-c:a", "libopus",
     ])
 
+    static let h264PCMMOV = Source(name: "h264-pcm.mov", rate: "24", gop: 12, seconds: 2, arguments: [
+        "-c:v", "libx264", "-g", "12", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le",
+    ])
+    static let av1WebM = Source(name: "av1.webm", rate: "24", gop: 12, seconds: 2, arguments: [
+        "-c:v", "libaom-av1", "-cpu-used", "8", "-threads", "2", "-g", "12", "-c:a", "libopus",
+    ])
+
     private let directory: URL
     private var made: [String: URL] = [:]
 

@@ -82,7 +82,7 @@ public enum LibraryScanner {
                 duration: sidecar?.duration,
                 thumbnailURL: thumbnail,
                 infoJSONURL: info,
-                webpageURL: sidecar?.webpageURL.flatMap(URL.init(string:)),
+                webpageURL: sidecar?.webpageURL.flatMap(DownloadURL.absoluteWebURL),
                 uploader: sidecar?.uploader,
                 fileSize: values.fileSize.map(Int64.init),
                 addedAt: values.creationDate ?? values.contentModificationDate ?? .distantPast

@@ -82,6 +82,7 @@ final class EditorModel {
     /// Waveform extraction finished (with or without peaks).
     private(set) var waveformLoaded = false
     private(set) var thumbnails: ThumbnailProvider?
+    private(set) var timelineContent: TimelineContent?
     private(set) var zoomRequest: ZoomRequest?
     /// Bumped to move keyboard focus to the editor (after opening a file, or a click).
     private(set) var focusRequest = 0
@@ -93,6 +94,8 @@ final class EditorModel {
     private var task: Task<Void, Never>?
     private var auxiliaryTask: Task<Void, Never>?
     private var openID: UUID?
+    private var auxiliaryID: UUID?
+    private var isTerminating = false
 
     init(
         player: PlayerController = PlayerController(),
@@ -106,6 +109,14 @@ final class EditorModel {
         self.recents = recents
         self.loadWaveform = loadWaveform
         self.makeIngest = makeIngest
+        player.onFailure = { [weak self] message in
+            guard let self, let media = self.media else { return }
+            self.close()
+            if media.plan.kind != .direct, media.previewURL == media.cache.previewURL {
+                try? FileManager.default.removeItem(at: media.previewURL)
+            }
+            self.state = .failed(Failure(url: media.source, message: message))
+        }
     }
 
     /// Ingest with the managed ffmpeg/ffprobe, once tools are ready.
@@ -134,45 +145,48 @@ final class EditorModel {
     }
 
     var isReady: Bool { media != nil }
-    var hasPendingTask: Bool { task != nil }
+    var hasPendingTask: Bool { task != nil || auxiliaryTask != nil }
 
     // MARK: Opening
 
-    /// Opens a file in the editor. Opening the file that is already open (or opening) does nothing.
+    /// An unchanged ready source or an active open for the same file only needs focus.
     func open(_ url: URL) {
+        guard !isTerminating else { return }
         let path = Self.canonicalPath(url)
-        if let current = sourceURL, Self.canonicalPath(current) == path, !isFailed {
+        let source = URL(filePath: path)
+        if case let .opening(opening) = state, !opening.isCancelling, opening.url == source {
             requestFocus()
             return
         }
-        let previous = task
-        previous?.cancel()
-        auxiliaryTask?.cancel()
-        auxiliaryTask = nil
-        player.unload()
-        waveform = nil
-        waveformLoaded = false
-        thumbnails = nil
-
-        guard let ingest = makeIngest() else {
-            task = nil
-            openID = nil
-            state = .failed(Failure(
-                url: url,
-                message: "VidClipX needs its managed ffmpeg and ffprobe to open files. Install them in Settings → Tools."
-            ))
+        if let media, media.source.path == path, (try? SourceFingerprint.of(source)) == media.record.fingerprint {
+            requestFocus()
             return
         }
 
+        let previous = task
+        let previousAuxiliary = auxiliaryTask
+        previous?.cancel()
+        clearPreview()
+        let ingest = makeIngest()
+        guard ingest != nil || previous != nil || previousAuxiliary != nil else {
+            state = .failed(Self.missingTools(for: source))
+            return
+        }
         let id = UUID()
         openID = id
-        let source = URL(filePath: path)
         state = .opening(Opening(url: source))
         task = Task {
-            // A replacement waits for the cancelled ffmpeg/ffprobe to be stopped.
+            // Wait for old tool and waveform writers before ingest can remove stale cache entries.
             await previous?.value
-            guard openID == id, !Task.isCancelled else {
-                if openID == id { finish(id) }
+            await previousAuxiliary?.value
+            guard openID == id else { return }
+            defer { finish(id) }
+            guard !Task.isCancelled else {
+                if case .opening = state { state = .empty }
+                return
+            }
+            guard let ingest else {
+                state = .failed(Self.missingTools(for: source))
                 return
             }
             let (updates, continuation) = AsyncStream.makeStream(of: IngestProgress.self, bufferingPolicy: .bufferingNewest(1))
@@ -186,12 +200,13 @@ final class EditorModel {
             continuation.finish()
             await observing
             guard openID == id else { return }
-            defer { finish(id) }
+            guard !Task.isCancelled else {
+                if case .opening = state { state = .empty }
+                return
+            }
             switch outcome {
             case let .success(media):
                 show(media)
-            case .failure where Task.isCancelled:
-                state = .empty
             case .failure(is CancellationError):
                 state = .empty
             case let .failure(error):
@@ -217,19 +232,27 @@ final class EditorModel {
 
     func close() {
         task?.cancel()
-        openID = nil
-        task = nil
-        auxiliaryTask?.cancel()
-        auxiliaryTask = nil
-        player.unload()
-        waveform = nil
-        waveformLoaded = false
-        thumbnails = nil
+        clearPreview()
         state = .empty
     }
 
+    private func clearPreview() {
+        auxiliaryTask?.cancel()
+        player.unload()
+        waveform = nil
+        waveformLoaded = false
+        thumbnails?.stop()
+        thumbnails = nil
+        timelineContent = nil
+        zoomRequest = nil
+    }
+
     /// File → Open…
-    func showOpenPanel() {
+    func showOpenPanel(selectFile: @MainActor () -> URL? = EditorModel.chooseFile) {
+        if let url = selectFile() { open(url) }
+    }
+
+    private static func chooseFile() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -238,7 +261,18 @@ final class EditorModel {
         panel.allowsOtherFileTypes = true
         panel.prompt = "Open"
         panel.message = "Choose a video or audio file to open in the editor."
-        if panel.runModal() == .OK, let url = panel.url { open(url) }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func openRecent(_ url: URL) {
+        guard recents.urls.contains(url) else { return }
+        open(url)
+    }
+
+    func openDroppedFile(in urls: [URL]) -> Bool {
+        guard let file = urls.first(where: \.isFileURL) else { return false }
+        open(file)
+        return true
     }
 
     func zoom(_ action: ZoomAction) {
@@ -267,29 +301,45 @@ final class EditorModel {
         return true
     }
 
-    /// Quitting stops any ffmpeg/ffprobe run and waits for its partial files to be removed.
-    func finishForTermination() async {
-        let pending = task
-        pending?.cancel()
+    func beginTermination() {
+        isTerminating = true
+        task?.cancel()
         auxiliaryTask?.cancel()
-        await pending?.value
+    }
+
+    /// Quitting waits for tool and cache writers to stop.
+    func finishForTermination() async {
+        beginTermination()
+        await task?.value
+        await auxiliaryTask?.value
     }
 
     // MARK: Internals
 
-    private var isFailed: Bool {
-        if case .failed = state { true } else { false }
+    private static func missingTools(for source: URL) -> Failure {
+        Failure(
+            url: source,
+            message: "VidClipX needs its managed ffmpeg and ffprobe to open files. Install them in Settings → Tools."
+        )
     }
 
     private func show(_ media: IngestedMedia) {
         state = .ready(media)
-        recents.note(media.source)
-        player.load(media)
+        player.load(media) { [weak self] in self?.recents.note(media.source) }
+        timelineContent = TimelineContent(media: media, lastFrame: player.lastFrame)
         thumbnails = ThumbnailProvider(media: media)
         requestFocus()
         let loadWaveform = loadWaveform
+        let id = UUID()
+        auxiliaryID = id
         auxiliaryTask = Task {
-            let peaks = await Task.detached(priority: .userInitiated) { try? await loadWaveform(media) }.value
+            defer {
+                if auxiliaryID == id {
+                    auxiliaryID = nil
+                    auxiliaryTask = nil
+                }
+            }
+            let peaks = try? await loadWaveform(media)
             guard !Task.isCancelled, self.media == media else { return }
             waveform = peaks
             waveformLoaded = true
@@ -320,26 +370,40 @@ final class EditorModel {
 @MainActor
 final class ThumbnailProvider {
     let aspectRatio: CGFloat
-    let grid: FrameGrid
-    private let cache: ThumbnailCache
+    private let load: @Sendable (Int64) async throws -> CGImage
     private var images: [Int64: CGImage] = [:]
     private var order: [Int64] = []
     private var failed: Set<Int64> = []
     private var queue: [Int64] = []
-    private var running: Set<Int64> = []
-    private let memoryLimit = 600
-    private let concurrency = 3
+    private var running: [Int64: Task<Void, Never>] = [:]
+    private var stopped = false
+    private let memoryLimit: Int
+    private let concurrency: Int
     /// Called when an image arrives, so the timeline can redraw.
     var onUpdate: (() -> Void)?
 
-    init(media: IngestedMedia) {
-        grid = media.frameGrid
-        if let width = media.info.video?.width, let height = media.info.video?.height, width > 0, height > 0 {
+    init(
+        media: IngestedMedia, memoryLimit: Int = 600, concurrency: Int = 3,
+        load: (@Sendable (Int64) async throws -> CGImage)? = nil
+    ) {
+        self.memoryLimit = memoryLimit
+        self.concurrency = concurrency
+        if let aspect = media.record.previewTiming?.videoAspectRatio {
+            aspectRatio = CGFloat(aspect)
+        } else if let width = media.info.video?.width, let height = media.info.video?.height, width > 0, height > 0 {
             aspectRatio = CGFloat(width) / CGFloat(height)
         } else {
             aspectRatio = 16 / 9
         }
-        cache = ThumbnailCache(media: media.previewURL, directory: media.cache.thumbnailsDirectory, grid: media.frameGrid)
+        let cache = ThumbnailCache(media: media.previewURL, directory: media.cache.thumbnailsDirectory, grid: media.frameGrid)
+        self.load = load ?? { try await cache.image(forFrame: $0) }
+    }
+
+    func stop() {
+        stopped = true
+        queue.removeAll()
+        for task in running.values { task.cancel() }
+        running.removeAll()
     }
 
     /// Drops queued requests that are no longer visible. Call before each drawing pass.
@@ -348,7 +412,7 @@ final class ThumbnailProvider {
     /// The image if loaded; otherwise queues it and returns nil.
     func image(forFrame frame: Int64) -> CGImage? {
         if let image = images[frame] { return image }
-        if !failed.contains(frame), !running.contains(frame), !queue.contains(frame) {
+        if !stopped, !failed.contains(frame), running[frame] == nil, !queue.contains(frame) {
             queue.append(frame)
             pump()
         }
@@ -362,11 +426,11 @@ final class ThumbnailProvider {
 
     private func pump() {
         while running.count < concurrency, let frame = queue.popLast() {
-            running.insert(frame)
-            let cache = cache
-            Task {
-                let image = try? await cache.image(forFrame: frame)
-                running.remove(frame)
+            let load = load
+            running[frame] = Task { [weak self] in
+                let image = try? await load(frame)
+                guard let self, !Task.isCancelled else { return }
+                running[frame] = nil
                 if let image {
                     store(image, for: frame)
                 } else {

@@ -32,7 +32,7 @@ private struct OpenRecentMenu: View {
     var body: some View {
         Menu("Open Recent") {
             ForEach(recents.urls, id: \.self) { url in
-                Button(url.lastPathComponent) { editor.open(url) }
+                Button(url.lastPathComponent) { editor.openRecent(url) }
             }
             if !recents.urls.isEmpty { Divider() }
             Button("Clear Menu") { recents.clear() }

@@ -2,7 +2,7 @@
 import Observation
 import VidClipXCore
 
-/// The AVPlayer behind the editor (spec §4.4): frame-accurate seeks on the source frame grid,
+/// The AVPlayer behind the editor (spec §4.4): frame-accurate seeks on the preview timeline,
 /// coalesced seeks while scrubbing, and the transport (play/pause, J/K/L, frame and second steps).
 @MainActor
 @Observable
@@ -18,15 +18,27 @@ final class PlayerController {
     private(set) var rate: Float = 0
     private(set) var isLoaded = false
 
+    typealias Seek = @MainActor (AVPlayer, CMTime, @escaping @Sendable (Bool) -> Void) -> Void
+
+    @ObservationIgnored var onFailure: ((String) -> Void)?
+    @ObservationIgnored private var onReady: (() -> Void)?
+    @ObservationIgnored private let seekPlayer: Seek
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var itemStatus: NSKeyValueObservation?
+    @ObservationIgnored private var pendingPlaybackRate: Float?
     @ObservationIgnored private var shuttle = Shuttle()
     /// The latest frame asked for while a seek was in flight. Only the newest one is kept.
     @ObservationIgnored private var pendingFrame: Int64?
-    @ObservationIgnored private var isSeeking = false
+    @ObservationIgnored private var activeSeek: UUID?
+    private var isSeeking: Bool { activeSeek != nil }
     @ObservationIgnored private var resumeRateAfterScrub: Float?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
 
-    init() {
+    init(seekPlayer: @escaping Seek = { player, time, completion in
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: completion)
+    }) {
+        self.seekPlayer = seekPlayer
         player.actionAtItemEnd = .pause
         // Preview is for judging edits; never let the system pause or dim for other apps.
         player.preventsDisplaySleepDuringVideoPlayback = true
@@ -37,26 +49,32 @@ final class PlayerController {
 
     // MARK: Loading
 
-    func load(_ media: IngestedMedia) {
+    func load(_ media: IngestedMedia, onReady: (() -> Void)? = nil) {
         unload()
         grid = media.frameGrid
         duration = media.duration ?? .zero
         lastFrame = grid.lastFrame(duration: media.duration)
         currentFrame = 0
-        player.replaceCurrentItem(with: AVPlayerItem(asset: AVURLAsset(url: media.previewURL)))
+        let item = AVPlayerItem(asset: AVURLAsset(url: media.previewURL))
+        player.replaceCurrentItem(with: item)
         isLoaded = true
-        installObservers()
+        self.onReady = onReady
+        installObservers(for: item)
         seek(toFrame: 0)
     }
 
     func unload() {
+        generation += 1
+        onReady = nil
+        itemStatus = nil
         removeObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
         shuttle.stop()
         rate = 0
         pendingFrame = nil
-        isSeeking = false
+        pendingPlaybackRate = nil
+        activeSeek = nil
         resumeRateAfterScrub = nil
         currentFrame = 0
         isLoaded = false
@@ -73,7 +91,8 @@ final class PlayerController {
     /// L: forward, faster with each press.
     func shuttleForward() {
         shuttle.sync(to: rate)
-        shuttle.forward()
+        let maximum = player.currentItem?.canPlayFastForward == true ? Shuttle.maximumRate : 2
+        shuttle.forward(upTo: maximum)
         apply(shuttle.rate)
     }
 
@@ -129,10 +148,7 @@ final class PlayerController {
     func endScrubbing() {
         guard let resume = resumeRateAfterScrub else { return }
         resumeRateAfterScrub = nil
-        if resume != 0 {
-            shuttle.sync(to: resume)
-            apply(resume)
-        }
+        apply(resume, restartAtEndpoint: false)
     }
 
     /// A frame-accurate seek (zero tolerance) to the middle of `frame`.
@@ -146,72 +162,127 @@ final class PlayerController {
 
     private func performPendingSeek() {
         guard let frame = pendingFrame else {
-            isSeeking = false
+            activeSeek = nil
+            if let playbackRate = pendingPlaybackRate {
+                pendingPlaybackRate = nil
+                player.rate = playbackRate
+            }
             return
         }
         pendingFrame = nil
-        isSeeking = true
-        let time = grid.seekTime(forFrame: frame).cmTime
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            Task { @MainActor in self?.performPendingSeek() }
+        let seek = UUID()
+        activeSeek = seek
+        let time = grid.seekTime(forFrame: frame, before: duration).cmTime
+        seekPlayer(player, time) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.activeSeek == seek else { return }
+                self.performPendingSeek()
+            }
         }
     }
 
     // MARK: Rate
 
-    private func apply(_ newRate: Float) {
+    private func apply(_ newRate: Float, restartAtEndpoint: Bool = true) {
         guard isLoaded, let item = player.currentItem else { return }
         var target = newRate
         if target < 0, !item.canPlayReverse {
             target = 0
         } else if target < -1, !item.canPlayFastReverse {
             target = -1
-        } else if target > 2, !item.canPlayFastForward {
-            target = 2
         }
         shuttle.sync(to: target)
         if target == 0 {
             pauseOnCurrentFrame()
             return
         }
-        // Playing forward from the last frame (or backwards from the first) starts over.
-        if target > 0, currentFrame >= lastFrame {
-            seek(toFrame: 0)
-        } else if target < 0, currentFrame <= 0 {
-            seek(toFrame: lastFrame)
+        let atEndpoint = target > 0 ? currentFrame >= lastFrame : currentFrame <= 0
+        if atEndpoint {
+            guard restartAtEndpoint else { return }
+            seek(toFrame: target > 0 ? 0 : lastFrame)
         }
         rate = target
-        player.rate = target
+        if isSeeking {
+            pendingPlaybackRate = target
+        } else {
+            player.rate = target
+        }
     }
 
     /// Pauses and settles on the frame on screen, so stepping starts from an exact grid frame.
     private func pauseOnCurrentFrame() {
         let wasPlaying = rate != 0 || player.rate != 0
+        pendingPlaybackRate = nil
         player.pause()
         rate = 0
         shuttle.stop()
-        guard wasPlaying, isLoaded else { return }
+        guard wasPlaying, isLoaded, !isSeeking else { return }
         seek(toFrame: grid.frame(at: player.currentTime()))
     }
 
     // MARK: Observers
 
-    private func installObservers() {
+    private func installObservers(for item: AVPlayerItem) {
+        let generation = generation
+        itemStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.generation == generation else { return }
+                self.playerItemStatusChanged()
+            }
+        }
         let interval = CMTime(value: 1, timescale: 60)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.playerTimeChanged(time) }
+            MainActor.assumeIsolated {
+                guard let self, self.generation == generation else { return }
+                self.playerTimeChanged(time)
+            }
         }
         let center = NotificationCenter.default
         observers.append(center.addObserver(
             forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.playerRateChanged() }
+            MainActor.assumeIsolated {
+                guard let self, self.generation == generation else { return }
+                self.playerRateChanged()
+            }
         })
         observers.append(center.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification, object: player.currentItem, queue: .main
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.playerReachedEnd() }
+            MainActor.assumeIsolated {
+                guard let self, self.generation == generation else { return }
+                self.playerReachedEnd()
+            }
         })
+        observers.append(center.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] note in
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? any Error)?.localizedDescription
+            MainActor.assumeIsolated {
+                guard let self, self.generation == generation else { return }
+                self.previewFailed(message)
+            }
+        })
+    }
+
+    private func playerItemStatusChanged() {
+        guard let item = player.currentItem else { return }
+        switch item.status {
+        case .readyToPlay:
+            let ready = onReady
+            onReady = nil
+            ready?()
+        case .failed:
+            previewFailed(item.error?.localizedDescription)
+        default:
+            break
+        }
+    }
+
+    private func previewFailed(_ message: String?) {
+        unload()
+        let detail = message.map { "\n\n\($0)" } ?? ""
+        onFailure?("VidClipX couldn’t play the preview. Check that the file is available, then try again." + detail)
     }
 
     private func removeObservers() {
@@ -229,13 +300,14 @@ final class PlayerController {
 
     private func playerRateChanged() {
         // Playback stopped by itself (reached either end, or the item stalled).
-        guard player.rate == 0, rate != 0 else { return }
+        guard player.rate == 0, rate != 0, pendingPlaybackRate == nil else { return }
         rate = 0
         shuttle.stop()
         seek(toFrame: grid.frame(at: player.currentTime()))
     }
 
     private func playerReachedEnd() {
+        pendingPlaybackRate = nil
         rate = 0
         shuttle.stop()
         seek(toFrame: lastFrame)
