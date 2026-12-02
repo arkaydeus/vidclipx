@@ -46,7 +46,9 @@ the credentials below. Only `make release` needs them.
 
    **Do not lose the private key.** Installed copies use it to verify the appcast and update ZIPs.
    Keep an exported copy in a password manager.
-4. **GitHub CLI** signed in for publishing: `gh auth status`.
+4. **GitHub CLI and Git credentials.** Check `gh auth status`. The publish script pushes
+   the tag over HTTPS. Run `gh auth setup-git` if Git does not already have credentials
+   for GitHub.
 
 ## Releasing a version
 
@@ -132,6 +134,8 @@ the credentials below. Only `make release` needs them.
 After resolving the pinned Sparkle tools with `make build` or `make test-app`, run
 `/usr/bin/python3 scripts/tests/release-workflow.py -v`. The tests use a disposable
 signing key, local Git repositories, and simulated Apple and GitHub commands.
+`make test-app` covers the app's signed-feed policy, preference synchronization, and
+manual update actions using the Sparkle client and hosted SwiftUI buttons.
 
 ## In the app
 
