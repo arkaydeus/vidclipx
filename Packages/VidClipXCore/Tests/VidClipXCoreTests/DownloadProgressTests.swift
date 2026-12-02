@@ -72,3 +72,21 @@ import Testing
         #expect(YtDlpOutput.finalPathTemplate == "after_move:[vidclipx:file] %(filepath)s")
     }
 }
+
+@Suite struct MediaFormattingTests {
+    @Test func formatsClockDurations() {
+        #expect(MediaFormatting.clock(0) == "0:00")
+        #expect(MediaFormatting.clock(187.4) == "3:07")
+        #expect(MediaFormatting.clock(3723) == "1:02:03")
+        #expect(MediaFormatting.clock(nil) == nil)
+        #expect(MediaFormatting.clock(-1) == nil)
+        #expect(MediaFormatting.clock(.infinity) == nil)
+    }
+
+    @Test func formatsProgressLines() {
+        let progress = DownloadProgress(stage: .downloading(.video), fraction: 0.426, speed: 3_100_000, eta: 12)
+        #expect(MediaFormatting.progressLine(progress) == "42% · 3.1 MB/s · 0:12 left")
+        #expect(MediaFormatting.progressLine(DownloadProgress(stage: .downloading(.audio), fraction: 1, eta: 0)) == "100%")
+        #expect(MediaFormatting.progressLine(.starting) == "")
+    }
+}

@@ -281,3 +281,47 @@ extension Array where Element == String {
         indices.dropLast().contains { self[$0] == first && self[$0 + 1] == second }
     }
 }
+
+/// Downloads a real video with the real managed tools (installing them into a temp folder
+/// unless they are already in the app's tools folder). Run with
+/// `VIDCLIPX_NETWORK_TESTS=1 swift test --filter LiveDownloadNetworkTests`;
+/// set `VIDCLIPX_TEST_VIDEO_URL` to try another site.
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["VIDCLIPX_NETWORK_TESTS"] == "1"))
+struct LiveDownloadNetworkTests {
+    @Test(.timeLimit(.minutes(10)))
+    func downloadsARealVideoAtTheChosenQuality() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let url = try #require(DownloadURL.parse(environment["VIDCLIPX_TEST_VIDEO_URL"] ?? "https://www.youtube.com/watch?v=jNQXAC9IVRw"))
+        let directory = try TemporaryDirectory()
+        let manifest = try ToolManifest.bundled()
+        let installed = await ToolManager(manifest: manifest, root: ToolManager.defaultRoot).installedPaths()
+        let paths: ToolPaths = if let installed {
+            installed
+        } else {
+            try await ToolManager(manifest: manifest, root: directory.url.appending(path: "tools")).installAll()
+        }
+        let tools = try YtDlpTools.managed(paths, cachesRoot: directory.url.appending(path: "caches"))
+        let downloader = Downloader(tools: tools)
+
+        let metadata = try await downloader.fetchMetadata(for: url)
+        let options = QualityPlanner.options(for: metadata)
+        #expect(options.count > 1)
+        let option = try #require(QualityPlanner.defaultOption(in: options, preferred: .height(360)))
+
+        let library = directory.url.appending(path: "Library")
+        let sawProgress = Mutex(false)
+        let file = try await downloader.download(DownloadRequest(
+            url: url, videoID: metadata.id, formatSelector: option.formatSelector, libraryFolder: library
+        )) { update in
+            if update.fraction != nil { sawProgress.withLock { $0 = true } }
+        }
+        #expect(sawProgress.withLock { $0 })
+        #expect(file.lastPathComponent.contains("[\(metadata.id)]"))
+        let item = try #require(LibraryScanner.scan(library).first)
+        #expect(item.mediaURL.lastPathComponent == file.lastPathComponent)
+        #expect(item.duration != nil)
+        #expect(item.thumbnailURL?.pathExtension == "jpg")
+        #expect(!FileManager.default.fileExists(atPath: library.appending(path: Downloader.partialFolderName).path))
+        print("Downloaded \(option.label) to \(file.lastPathComponent); library: \(try FileManager.default.contentsOfDirectory(atPath: library.path))")
+    }
+}

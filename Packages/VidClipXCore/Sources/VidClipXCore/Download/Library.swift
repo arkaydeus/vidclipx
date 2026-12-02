@@ -1,7 +1,7 @@
 import Foundation
 
 /// A downloaded (or otherwise present) media file in the library folder.
-public struct LibraryItem: Sendable, Hashable, Identifiable {
+public struct LibraryVideo: Sendable, Hashable, Identifiable {
     public var mediaURL: URL
     public var videoID: String?
     public var title: String
@@ -44,7 +44,7 @@ public enum LibraryScanner {
     static let thumbnailExtensions = ["jpg", "jpeg", "webp", "png"]
 
     /// Newest first. Returns an empty list if the folder doesn't exist yet.
-    public static func scan(_ folder: URL) -> [LibraryItem] {
+    public static func scan(_ folder: URL) -> [LibraryVideo] {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
         guard let urls = try? fm.contentsOfDirectory(
@@ -52,7 +52,7 @@ public enum LibraryScanner {
         ) else { return [] }
         let names = Set(urls.map(\.lastPathComponent))
 
-        return urls.compactMap { url -> LibraryItem? in
+        return urls.compactMap { url -> LibraryVideo? in
             guard mediaExtensions.contains(url.pathExtension.lowercased()),
                   let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true
             else { return nil }
@@ -65,7 +65,7 @@ public enum LibraryScanner {
                 .map { folder.appending(path: $0) }
             let sidecar = info.flatMap(InfoSidecar.read)
             let fromName = parse(baseName: base)
-            return LibraryItem(
+            return LibraryVideo(
                 mediaURL: url,
                 videoID: sidecar?.id ?? fromName.id,
                 title: sidecar?.title ?? fromName.title,
