@@ -70,17 +70,25 @@ public enum ProcessRunner {
 
     /// Streams output lines. The stream finishes normally on exit code 0 and throws
     /// `ProcessRunnerError` otherwise. Cancelling the consumer kills the process group.
+    ///
+    /// `onExit` runs exactly once, after the child has been reaped (or failed to launch),
+    /// including after cancellation, when the stream itself has already ended. Use it to
+    /// clean up files the process was writing only once it can no longer write them.
     public static func stream(
         _ command: Command,
-        gracePeriod: Duration = defaultGracePeriod
+        gracePeriod: Duration = defaultGracePeriod,
+        onExit: (@Sendable () -> Void)? = nil,
+        onStderrBytes: (@Sendable (Data) -> Void)? = nil
     ) -> AsyncThrowingStream<ProcessOutput, any Error> {
-        stream(command, gracePeriod: gracePeriod, reap: Darwin.waitpid)
+        stream(command, gracePeriod: gracePeriod, onExit: onExit, onStderrBytes: onStderrBytes, reap: Darwin.waitpid)
     }
 
     typealias Reap = @Sendable (pid_t, UnsafeMutablePointer<Int32>, Int32) -> pid_t
 
     static func stream(
-        _ command: Command, gracePeriod: Duration = defaultGracePeriod, reap: @escaping Reap
+        _ command: Command, gracePeriod: Duration = defaultGracePeriod,
+        onExit: (@Sendable () -> Void)? = nil,
+        onStderrBytes: (@Sendable (Data) -> Void)? = nil, reap: @escaping Reap
     ) -> AsyncThrowingStream<ProcessOutput, any Error> {
         AsyncThrowingStream { continuation in
             let child: SpawnedChild
@@ -88,6 +96,7 @@ public enum ProcessRunner {
                 child = try SpawnedChild.spawn(command)
             } catch {
                 continuation.finish(throwing: error)
+                onExit?()
                 return
             }
 
@@ -100,13 +109,15 @@ public enum ProcessRunner {
                         }
                     }
                     group.addTask {
-                        for await line in PipeLines.stream(fileDescriptor: child.stderrFD) {
+                        for await line in PipeLines.stream(fileDescriptor: child.stderrFD, onBytes: onStderrBytes) {
                             tail.append(line)
                             continuation.yield(.stderr(line))
                         }
                     }
                 }
-                switch await child.exitStatus(reap: reap) {
+                let status = await child.exitStatus(reap: reap)
+                defer { onExit?() }
+                switch status {
                 case .success(.exited(0)):
                     continuation.finish()
                 case let .success(.exited(code)):
@@ -233,7 +244,12 @@ private final class SpawnedChild: Sendable {
         posix_spawn_file_actions_adddup2(&fileActions, outFDs[1], 1)
         posix_spawn_file_actions_adddup2(&fileActions, errFDs[1], 2)
         if let cwd = command.currentDirectory {
-            posix_spawn_file_actions_addchdir_np(&fileActions, cwd.path)
+            let result = posix_spawn_file_actions_addchdir_np(&fileActions, cwd.path)
+            guard result == 0 else {
+                close(outFDs[0]); close(outFDs[1])
+                close(errFDs[0]); close(errFDs[1])
+                throw ProcessRunnerError.launchFailed(executable: command.executable.path, errno: result)
+            }
         }
 
         var attributes: posix_spawnattr_t? = nil
@@ -320,7 +336,7 @@ private final class SpawnedChild: Sendable {
 /// Reads a pipe with a GCD read source and yields complete lines as soon as they
 /// arrive (split on LF, CR and CRLF). Closes the descriptor when done or cancelled.
 enum PipeLines {
-    static func stream(fileDescriptor fd: Int32) -> AsyncStream<String> {
+    static func stream(fileDescriptor fd: Int32, onBytes: (@Sendable (Data) -> Void)? = nil) -> AsyncStream<String> {
         AsyncStream { continuation in
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             let queue = DispatchQueue(label: "VidClipX.PipeLines")
@@ -333,6 +349,7 @@ enum PipeLines {
                 while true {
                     let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                     if count > 0 {
+                        if let onBytes { onBytes(Data(buffer[0..<count])) }
                         splitter.feed(buffer[0..<count]).forEach { continuation.yield($0) }
                     } else if count == -1, errno == EINTR {
                         continue

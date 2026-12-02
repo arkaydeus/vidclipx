@@ -143,6 +143,39 @@ private let sh = URL(filePath: "/bin/sh")
         #expect(try await eventually { kill(leader, 0) == -1 && errno == ESRCH })
     }
 
+    /// Downloads clean up partial files only after yt-dlp can no longer write them.
+    @Test func onExitRunsAfterTheProcessExitsEvenWhenCancelled() async throws {
+        let exited = Mutex(0)
+        let pidValue = Mutex<pid_t?>(nil)
+        let consumer = Task {
+            let stream = ProcessRunner.stream(
+                Command(sh, ["-c", "echo $$; sleep 30 & wait"]), gracePeriod: .milliseconds(100),
+                onExit: { exited.withLock { $0 += 1 } }
+            )
+            for try await line in stream {
+                if case let .stdout(text) = line { pidValue.withLock { $0 = pid_t(text) } }
+            }
+        }
+        try await #require(eventually { pidValue.withLock { $0 } != nil })
+        #expect(exited.withLock { $0 } == 0)
+        consumer.cancel()
+        _ = await consumer.result
+        #expect(try await eventually { exited.withLock { $0 } == 1 })
+        let pid = try #require(pidValue.withLock { $0 })
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
+
+        let normal = Mutex(0)
+        for try await _ in ProcessRunner.stream(Command(sh, ["-c", "exit 0"]), onExit: { normal.withLock { $0 += 1 } }) {}
+        #expect(try await eventually { normal.withLock { $0 } == 1 })
+        let launchFailure = Mutex(0)
+        await #expect(throws: ProcessRunnerError.self) {
+            for try await _ in ProcessRunner.stream(Command(URL(filePath: "/nonexistent/tool")), onExit: {
+                launchFailure.withLock { $0 += 1 }
+            }) {}
+        }
+        #expect(launchFailure.withLock { $0 } == 1)
+    }
+
     @Test func reportsWaitpidFailureAfterSpawn() async throws {
         let error = await #expect(throws: ProcessRunnerError.self) {
             let stream = ProcessRunner.stream(Command(sh, ["-c", "exit 0"])) { pid, status, options in

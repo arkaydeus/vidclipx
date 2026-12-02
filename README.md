@@ -2,7 +2,9 @@
 
 A native macOS app for downloading videos (yt-dlp), cutting them into a clip, adjusting
 audio, and exporting H.264/HEVC with hardware encoding or passthrough. See
-[docs/SPEC.md](docs/SPEC.md).
+[docs/SPEC.md](docs/SPEC.md) for the spec and product decisions,
+[docs/DECISIONS.md](docs/DECISIONS.md) for technical decisions made during the build, and
+[docs/MANUAL_CHECKS.md](docs/MANUAL_CHECKS.md) for the live-network checklist.
 
 ## Development
 
@@ -17,11 +19,17 @@ make test-app       # app tool setup and readiness tests
 make test-network   # download the real pinned tools into a temp dir and run them
 ```
 
+A live download check (real YouTube video, real managed tools) is opt-in:
+`cd Packages/VidClipXCore && VIDCLIPX_NETWORK_TESTS=1 swift test --filter LiveDownloadNetworkTests`.
+
 `VidClipX.xcodeproj` is generated and not committed; edit `project.yml` instead.
 
 External tools (yt-dlp, ffmpeg, ffprobe, Deno) are not bundled. The app downloads the
 versions pinned in `Packages/VidClipXCore/Sources/VidClipXCore/Resources/tools.json`, verifies
 their SHA-256, and installs them into `~/Library/Application Support/VidClipX/tools`.
+
+Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
+`<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.
 
 ## Releases
 
