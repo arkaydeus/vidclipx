@@ -528,10 +528,13 @@ struct SmartRenderIntegrationTests {
 
     // MARK: HEVC
 
-    @Test(arguments: SmartRenderIntegrationTests.hevcCorpus)
-    func hevcCutsOffKeyframesNeedAFallbackAndSnappingCopiesLosslessly(source: SmartRenderCorpus.Source) async throws {
+    @Test(arguments: SmartRenderIntegrationTests.hevcCorpus, [false, true])
+    func hevcCutsOffKeyframesNeedAFallbackAndSnappingCopiesLosslessly(source: SmartRenderCorpus.Source, singleGOP: Bool) async throws {
         let media = try await open(source)
-        let edit = edit(ranges(for: source), on: media)
+        let g = source.gop
+        let n = source.frames
+        let shortRange = Int64(g + 1)...Int64(2 * g - 2)
+        let edit = edit(singleGOP ? [shortRange] : ranges(for: source), on: media)
         do {
             _ = try await export(media, edit: edit, name: "\(source.name) (clip).mp4")
             Issue.record("HEVC with re-encoded cuts should ask for a fallback")
@@ -543,10 +546,9 @@ struct SmartRenderIntegrationTests {
 
         // Snap to keyframes: every range widens to whole GOPs and is copied.
         let exportSource = ExportSource(media: media)
-        let snapped = SmartRenderPlanner.snappedToKeyframes(edit, source: exportSource)
-        let g = source.gop
-        let n = source.frames
-        let expectedRanges = [0...(3 * g - 1), (3 * g)...(4 * g - 1), (4 * g)...(6 * g - 1), (n - 2 * g)...(n - 1)]
+        let snapped = try #require(SmartRenderPlanner.check(source: exportSource, edit: edit)?.snappedEdit)
+        let expectedRanges = singleGOP ? [g...(2 * g - 1)]
+            : [0...(3 * g - 1), (3 * g)...(4 * g - 1), (4 * g)...(6 * g - 1), (n - 2 * g)...(n - 1)]
         let segments = try SmartRenderPlanner.segments(source: exportSource, edit: snapped)
         #expect(segments.allSatisfy { $0.kind == .copy })
         let output = try await export(media, edit: snapped, name: "\(source.name) (snapped).mp4")

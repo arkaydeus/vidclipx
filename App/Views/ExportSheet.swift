@@ -118,27 +118,33 @@ struct ExportSheet: View {
             Text(Self.title(of: .fullReencode, blocked: blocked)).tag(ExportModel.BlockedStrategy.fullReencode)
         }
         .pickerStyle(.radioGroup)
-        if !blocked.canSnap {
-            Text("Every cut is already on a keyframe, so snapping can’t help.")
+        if let message = Self.snapUnavailableMessage(blocked) {
+            Text(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    static func title(of strategy: ExportModel.BlockedStrategy, blocked: ExportModel.BlockedPassthrough) -> String {
+    static func snapUnavailableMessage(_ blocked: ExportModel.BlockedPassthrough) -> String? {
+        blocked.canSnap ? nil : "Snapping to keyframes can’t copy all kept video losslessly."
+    }
+
+    static func title(
+        of strategy: ExportModel.BlockedStrategy, blocked: ExportModel.BlockedPassthrough, locale: Locale = .current
+    ) -> String {
         switch strategy {
         case .snapToKeyframes:
-            "Snap to keyframes (lossless; cuts move by up to \(seconds(blocked.largestSnapShift)))"
+            "Snap to keyframes (lossless; cuts move by up to \(seconds(blocked.largestSnapShift, locale: locale)))"
         case .fullReencode:
             "Full re-encode (\(blocked.reencodeMode.title), original cut points)"
         }
     }
 
-    /// `0.4 s`, or `0.08 s` below a tenth of a second.
-    static func seconds(_ time: RationalTime) -> String {
+    /// Round up so the displayed distance bounds the actual cut movement.
+    private static func seconds(_ time: RationalTime, locale: Locale) -> String {
         let value = time.seconds
-        return value.formatted(.number.precision(.fractionLength(value < 0.1 ? 2 : 1))) + " s"
+        return value.formatted(.number.precision(.fractionLength(value < 0.1 ? 2 : 1)).rounded(rule: .up).locale(locale)) + " s"
     }
 
     // MARK: Quality
@@ -249,7 +255,7 @@ struct ExportSheet: View {
     static func passthroughAudioNote(_ audio: PassthroughAudio) -> String? {
         switch audio {
         case .none: nil
-        case .copy: "Audio copied unchanged (no fades in Passthrough)."
+        case .copy: "Audio is copied unchanged when packet timing allows. Passthrough skips default fades."
         case .encodeAdjustments: "Audio encoded to AAC: gain/fade adjustments."
         case let .encodeCodec(codec): "Audio encoded to AAC: \(ExportMode.displayName(ofCodec: codec)) can’t be copied."
         }

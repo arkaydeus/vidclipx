@@ -158,6 +158,35 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(try SmartRenderPlanner.plan(source: hevc, edit: snapped).blocker == nil)
     }
 
+    @Test func aSingleHEVCGOPStillRequiresTheExportChoice() throws {
+        let hevc = source(codec: "hevc", profile: "Main")
+        let edit = EditModel(ranges: [range(13, through: 22)])
+        let original = try SmartRenderPlanner.plan(source: hevc, edit: edit)
+        #expect(original.segments.map(\.kind) == [.encode])
+        #expect(original.blocker?.kind == .hevcCutsOffKeyframes)
+
+        let check = try #require(SmartRenderPlanner.check(source: hevc, edit: edit))
+        #expect(check.blocker == original.blocker)
+        let snapped = try #require(check.snappedEdit)
+        let plan = try SmartRenderPlanner.plan(source: hevc, edit: snapped)
+        #expect(plan.blocker == nil)
+        #expect(plan.segments.map(\.kind) == [.copy])
+        #expect(plan.segments.first?.firstPTS == 12 * Self.tick)
+        #expect(plan.segments.first?.limitPTS == 24 * Self.tick)
+        #expect(plan.segments.first?.frameCount == 12)
+    }
+
+    @Test(arguments: [Int64(10), 16])
+    func snappingCannotDropAllOrPartOfARangeBeforeTheFirstKeyframe(leadingLastFrame: Int64) throws {
+        let high10 = source(profile: "High 10", pixelFormat: "yuv420p10le", keyframes: [12, 24, 36, 48])
+        let edit = EditModel(ranges: [range(5, through: leadingLastFrame), range(24, through: 35)])
+        let check = try #require(SmartRenderPlanner.check(source: high10, edit: edit))
+        #expect(check.blocker?.kind == .unsupportedEncoder)
+        #expect(check.snappedEdit == nil)
+        #expect(check.largestSnapShift == .zero)
+        #expect(SmartRenderPlanner.snappedToKeyframes(edit, source: high10) == edit)
+    }
+
     @Test func theSheetCheckIsClearWhenNothingBlocks() throws {
         let h264 = source()
         let check = try #require(SmartRenderPlanner.check(source: h264, edit: EditModel(ranges: [range(5, through: 30)])))
@@ -187,6 +216,21 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         let profileCheck = try #require(SmartRenderPlanner.check(source: high10, edit: EditModel(ranges: [range(5, through: 30)])))
         #expect(profileCheck.blocker?.kind == .unsupportedEncoder)
         #expect(profileCheck.snappedEdit != nil)
+    }
+
+    @Test func movingCutsWithoutAFrameIndexCanStillLeaveAnEncodedTail() throws {
+        var hevc = source(codec: "hevc", profile: "Main")
+        hevc.framePTS = nil
+        let edit = EditModel(ranges: [range(49, through: 90)])
+        let candidate = SmartRenderPlanner.snappedToKeyframes(edit, source: hevc)
+        #expect(candidate.ranges.first?.start == t(48, 24))
+        #expect(candidate.ranges.first?.end == t(96, 24))
+        #expect(try SmartRenderPlanner.plan(source: hevc, edit: candidate).segments.map(\.kind) == [.copy, .encode])
+
+        let check = try #require(SmartRenderPlanner.check(source: hevc, edit: edit))
+        #expect(check.blocker?.kind == .hevcCutsOffKeyframes)
+        #expect(check.snappedEdit == nil)
+        #expect(check.largestSnapShift == .zero)
     }
 
     @Test func theEncoderMatchesProfileLevelPixelFormatAndColour() throws {

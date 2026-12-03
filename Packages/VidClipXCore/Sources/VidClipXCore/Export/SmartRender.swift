@@ -26,8 +26,7 @@ public struct SmartRenderSegment: Sendable, Hashable {
 /// Why a passthrough can't be exported as planned (spec §6).
 public struct SmartRenderBlocker: Sendable, Hashable {
     public enum Kind: Sendable, Hashable {
-        /// An HEVC source with a cut off a keyframe: Apple players can't play copied HEVC joined
-        /// to re-encoded HEVC.
+        /// An HEVC cut requires re-encoding and needs an explicit export choice.
         case hevcCutsOffKeyframes
         /// A cut needs re-encoding in a profile or pixel format VideoToolbox can't encode.
         case unsupportedEncoder
@@ -48,8 +47,8 @@ public struct SmartRenderPlan: Sendable, Hashable {
 public struct SmartRenderCheck: Sendable, Hashable {
     /// Nil when the passthrough can go ahead as planned.
     public var blocker: SmartRenderBlocker?
-    /// The edit with its cuts on keyframes, when snapping moves a cut and makes the export
-    /// lossless; nil when snapping can't help (every cut is already on a keyframe).
+    /// The edit with its cuts on keyframes, when snapping preserves all kept video and yields
+    /// a copy-only plan.
     public var snappedEdit: EditModel?
     /// How far snapping moves the furthest cut.
     public var largestSnapShift: RationalTime
@@ -59,7 +58,7 @@ public struct SmartRenderCheck: Sendable, Hashable {
 public enum PassthroughAudio: Sendable, Hashable {
     /// The source has no audio.
     case none
-    /// Stream-copied, unchanged.
+    /// Eligible for stream copy, subject to packet coverage.
     case copy
     /// Encoded once to AAC because of a gain or per-range fade the user added.
     case encodeAdjustments
@@ -142,19 +141,18 @@ public enum SmartRenderPlanner {
     /// Why this source's passthrough can't be exported as planned, so the user has to pick a
     /// fallback (Snap to keyframes or Full re-encode); nil when it can go ahead.
     public static func blocker(for segments: [SmartRenderSegment], info: MediaInfo) -> SmartRenderBlocker? {
-        let encodes = segments.contains { $0.kind == .encode }
-        let copies = segments.contains { $0.kind == .copy }
-        guard encodes else { return nil }
+        guard segments.contains(where: { $0.kind == .encode }) else { return nil }
         if case let .failure(reason) = SmartRenderEncoder.matching(info) {
             return SmartRenderBlocker(kind: .unsupportedEncoder, message: reason.message)
         }
-        if info.video?.codec == "hevc", copies {
+        if info.video?.codec == "hevc" {
             // `hvc1` keeps parameter sets only in the sample description. Apple's decoder ignores
             // the copied video's own parameter sets, so the re-encoded cuts and the copied middle
-            // can't share one track (docs/DECISIONS.md, M5).
+            // can't share one track (docs/DECISIONS.md, M5). Encode-only plans also need the user
+            // to choose between widening the cuts for stream copy and re-encoding the original edit.
             return SmartRenderBlocker(
                 kind: .hevcCutsOffKeyframes,
-                message: "HEVC cuts must be on keyframes to export without re-encoding. Apple players can’t play HEVC that mixes copied video with video re-encoded at the cuts."
+                message: "HEVC cuts must be on keyframes to export without re-encoding."
             )
         }
         return nil
@@ -166,24 +164,34 @@ public enum SmartRenderPlanner {
     public static func check(source: ExportSource, edit: EditModel) -> SmartRenderCheck? {
         guard let planned = try? plan(source: source, edit: edit) else { return nil }
         guard let blocker = planned.blocker else { return SmartRenderCheck(blocker: nil, snappedEdit: nil, largestSnapShift: .zero) }
-        let snapped = snappedToKeyframes(edit, source: source)
-        // Snapping helps only when it moves a cut and the snapped plan is no longer blocked.
-        let snapHelps = snapped != edit && (try? plan(source: source, edit: snapped))?.blocker == nil
+        let snapped = losslessSnap(edit, source: source)
         return SmartRenderCheck(
-            blocker: blocker, snappedEdit: snapHelps ? snapped : nil,
-            largestSnapShift: snapHelps ? largestSnapShift(edit, source: source) : .zero
+            blocker: blocker, snappedEdit: snapped,
+            largestSnapShift: snapped == nil ? .zero : largestSnapShift(edit, source: source)
         )
+    }
+
+    /// A changed edit that preserves every kept span and has a nonempty, copy-only video plan.
+    public static func losslessSnap(_ edit: EditModel, source: ExportSource) -> EditModel? {
+        let snapped = snappedToKeyframes(edit, source: source)
+        guard snapped != edit, let segments = try? segments(source: source, edit: snapped),
+              !segments.isEmpty, segments.allSatisfy({ $0.kind == .copy }) else { return nil }
+        return snapped
     }
 
     /// The Snap to keyframes fallback (spec §6): each range starts at the keyframe at or before
     /// its first frame and ends at the keyframe at or after its end (or the end of the video), so
     /// the whole export is stream-copied, losslessly. Ranges that come to overlap are merged,
     /// keeping the earlier range's identity, gain and fade-in and the later one's fade-out.
+    /// Returns the original edit if a range cannot be widened without dropping kept video.
     public static func snappedToKeyframes(_ edit: EditModel, source: ExportSource) -> EditModel {
         guard source.info.video?.timeBase != nil, !source.keyframePTS.isEmpty else { return edit }
         var snapped: [KeepRange] = []
         for range in edit.ranges {
             let moved = snapRange(range, source: source)
+            // A range can start before the first indexed keyframe. Moving it forward would
+            // discard kept video, even if the other ranges can all be copied.
+            guard moved.start <= range.start, moved.end >= range.end else { return edit }
             guard moved.end > moved.start else { continue }
             if let last = snapped.last, moved.start < last.end {
                 snapped[snapped.count - 1].end = max(last.end, moved.end)

@@ -42,10 +42,12 @@ final class ExportModel {
         let job: ExportEngine.Job
         var triedSnap = false
 
-        /// Snapping moves at least one cut; when every cut is already on a keyframe it can't help.
-        var canSnap: Bool { !triedSnap && snappedEdit != job.edit }
+        var canSnap: Bool { snappedEdit != nil }
 
-        var snappedEdit: EditModel { SmartRenderPlanner.snappedToKeyframes(job.edit, source: job.source) }
+        var snappedEdit: EditModel? {
+            guard !triedSnap else { return nil }
+            return SmartRenderPlanner.losslessSnap(job.edit, source: job.source)
+        }
 
         /// The full re-encode keeps the source's codec: HEVC for HEVC, H.264 otherwise.
         var reencodeMode: ExportMode { ExportModel.reencodeMode(for: job.source) }
@@ -62,7 +64,7 @@ final class ExportModel {
     /// A passthrough the planner can't smart-render as planned, as the sheet shows it.
     struct BlockedPassthrough: Equatable {
         var blocker: SmartRenderBlocker
-        /// The export's edit with its cuts on keyframes; nil when every cut is already on one.
+        /// The export's edit with its cuts on keyframes, when all kept video can be copied.
         var snappedEdit: EditModel?
         /// How far the furthest cut moves when snapping.
         var largestSnapShift: RationalTime
@@ -318,8 +320,8 @@ final class ExportModel {
 
     /// Exports again with every cut moved to a keyframe, so the whole clip is copied losslessly.
     func snapToKeyframes(_ fallback: Fallback) {
-        guard fallback.canSnap else { return }
-        start(fallback.job, snappedEdit: fallback.snappedEdit)
+        guard let snapped = fallback.snappedEdit else { return }
+        start(fallback.job, snappedEdit: snapped)
     }
 
     /// Exports again as a full re-encode (the H.264 or HEVC preset) to the same destination.

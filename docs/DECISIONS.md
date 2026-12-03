@@ -433,7 +433,8 @@ and a range running to the end of the file. All checks run in `make test`
   - **Snap to Keyframes** widens each range to the keyframe at or before its start and the keyframe
     at or after its end (or the end of the video), merging ranges that come to overlap. It retries
     passthrough, which then copies everything. It only changes the export; the editor's ranges stay
-    as they are. The button is hidden when every cut is already on a keyframe.
+    as they are. A snap must move a cut, preserve all kept video and produce a nonempty copy-only
+    plan.
   - **Full Re-encode** retries the same destination with the M4 preset in the source's codec
     (HEVC for HEVC, H.264 otherwise), the original cut points and the selected container.
   - **Cancel**.
@@ -554,38 +555,39 @@ choices below. No blocker-policy fallbacks were needed.
 - `SmartRenderPlanner.plan(source:edit:)` returns the segments and a `SmartRenderBlocker` (kind
   and message). The engine calls it and still refuses a blocked plan; the sheet calls
   `SmartRenderPlanner.check(source:edit:)`, which wraps the same `plan` call, so the two can't
-  disagree. Blocked means: an HEVC plan that mixes copied and re-encoded segments (message starts
+  disagree. Blocked means: any HEVC plan with a re-encoded segment, including a range inside one
+  GOP (message starts
   "HEVC cuts must be on keyframes to export without re-encoding"), or any re-encoded segment when
   `SmartRenderEncoder.matching` rejects the source's profile or pixel format (the message names
   the profile, for example "H.264 High 10", or the pixel format).
 - The check runs when the sheet opens. The sheet's request is a snapshot of the edit taken at that
   point and the sheet is modal, so the edit can't change while it is open. The check doesn't
   depend on the other options; the notice shows only while Passthrough is selected.
-- Snap to keyframes is offered only when snapping moves a cut and the snapped plan is no longer
-  blocked; otherwise only Full re-encode is offered and the sheet says every cut is already on a
-  keyframe. The distance shown is the largest move of any range edge to its keyframe
-  (`largestSnapShift`), per original range before overlapping ranges merge.
+- The sheet and post-export dialog offer Snap to keyframes when it moves a cut, preserves every
+  kept range and produces a nonempty copy-only plan. Otherwise Full re-encode uses the original
+  cut points. The sheet rounds up the largest move of any range edge to its keyframe
+  (`largestSnapShift`), measured before overlapping ranges merge.
 - Export runs the chosen strategy directly. Snap starts a passthrough of the snapped edit (export
   only; the editor's ranges are unchanged). If that export then fails validation, the existing
   dialog offers only Full Re-encode, as after a snap retry in M5. Full re-encode uses the same
   preset as the dialog's Full Re-encode: the source's codec (HEVC for HEVC, H.264 otherwise) at
   the source's size and frame rate with constant quality 65, the original cut points and the
   selected container.
-- The post-export dialog is unchanged and still covers validation failures (for example open GOP),
-  segment and join errors.
+- The post-export dialog still covers validation failures (for example open GOP), segment and join
+  errors.
 
 ### Q2: no default fades in passthrough
 - `SmartRenderPlanner.passthroughEdit` sets the edit's default fade to 0; the engine applies it to
   the whole passthrough job, so both the copy decision and the AAC encode (when a gain or override
   forces one) leave out the default fade. Per-range overrides above 0 and any non-zero master or
   range gain still apply. An explicit 0 ms override is not an adjustment.
-- `SmartRenderPlanner.passthroughAudio` returns the case the sheet's note names: copied, encoded for
+- `SmartRenderPlanner.passthroughAudio` returns the case the sheet's note names: eligible to copy, encoded for
   adjustments, or encoded because the codec can't be copied. When the codec can't be copied, that
   reason is shown even if there are also adjustments, because removing them wouldn't allow a copy.
   `canCopyAudio` now means the same as `passthroughAudio == .copy`.
-- As in M5, copyable audio is still encoded in the rare case its packets don't cover a range
-  (late start, a gap, or an early end away from the end of the stream); the sheet's note can't know
-  this before ffprobe lists the packets.
+- The sheet says audio is copied when packet timing allows and that default fades are skipped.
+  The engine encodes eligible audio when its packets don't cover a range (late start, a gap, or
+  an early end away from the end of the stream).
 - The re-encode planner and the Edited preview are unchanged and keep the default fades.
 
 ### Tests

@@ -72,7 +72,7 @@ import VidClipXCore
         var onChooseDestination: (() -> Void)?
         var revealed: [URL] = []
 
-        init(toolsReady: Bool = true) throws {
+        init(toolsReady: Bool = true, runExport: ExportModel.Run? = nil) throws {
             editor = try EditorFixture()
             settings = DownloadSettingsModel(defaults: UserDefaults(suiteName: editor.suite)!)
             settings.libraryFolder = editor.root.appending(path: "Library", directoryHint: .isDirectory)
@@ -81,7 +81,10 @@ import VidClipXCore
             weak var harness: Harness?
             model = ExportModel(
                 editor: editor.model, library: library,
-                makeRun: { toolsReady ? { @Sendable job, progress in try await run.run(job, progress: progress) } : nil },
+                makeRun: {
+                    guard toolsReady else { return nil }
+                    return runExport ?? { @Sendable job, progress in try await run.run(job, progress: progress) }
+                },
                 chooseDestination: { folder, name, container in
                     harness?.chosen = (folder, name, container)
                     harness?.onChooseDestination?()
@@ -352,6 +355,9 @@ import VidClipXCore
         try await harness.openWithRanges()
         harness.run.failure = .passthroughNeedsFallback("22 frames decoded instead of 24.")
         harness.model.showSheet()
+        var request = try #require(harness.model.request)
+        request.source.framePTS = (0..<48).map { Int64($0) * 512 }
+        harness.model.present(request)
         let destination = harness.editor.root.appending(path: "out.mp4")
         harness.destination = destination
         harness.model.chooseDestinationAndExport()
@@ -454,7 +460,8 @@ import VidClipXCore
         #expect(blocked.reencodeMode == .hevc)
         // 30–40 widens to 24–47: the start moves 6 frames (0.25 s), the end 7 (0.29 s).
         #expect(blocked.largestSnapShift == RationalTime(value: 7, timescale: 24))
-        #expect(ExportSheet.title(of: .snapToKeyframes, blocked: blocked).contains("cuts move by up to 0.3 s"))
+        let title = ExportSheet.title(of: .snapToKeyframes, blocked: blocked, locale: Locale(identifier: "en_US"))
+        #expect(title.contains("cuts move by up to 0.3 s"))
         #expect(ExportSheet.title(of: .fullReencode, blocked: blocked).contains("HEVC"))
         #expect(harness.model.blockedStrategy == .snapToKeyframes)
 
@@ -473,6 +480,56 @@ import VidClipXCore
         #expect(try SmartRenderPlanner.plan(source: request.source, edit: job.edit).blocker == nil)
         // The editor's own edit is unchanged.
         #expect(harness.editor.model.edit.ranges[1].start == RationalTime(value: 30, timescale: 24))
+    }
+
+    @Test(arguments: [ExportModel.BlockedStrategy.snapToKeyframes, .fullReencode])
+    func aSingleGOPHEVCCutDispatchesTheChosenStrategy(strategy: ExportModel.BlockedStrategy) async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        var request = try presentHEVC(harness)
+        request.edit = EditModel(ranges: [KeepRange(
+            start: RationalTime(value: 13, timescale: 24), end: RationalTime(value: 23, timescale: 24)
+        )])
+        harness.model.present(request)
+        let blocked = try #require(harness.model.blockedPassthrough)
+        #expect(blocked.blocker.kind == .hevcCutsOffKeyframes)
+        #expect(harness.model.effectiveBlockedStrategy == .snapToKeyframes)
+        #expect(ExportSheet.snapUnavailableMessage(blocked) == nil)
+
+        harness.model.blockedStrategy = strategy
+        harness.destination = harness.editor.root.appending(path: "out.mp4")
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.finishedURL != nil })
+        #expect(harness.model.fallback == nil)
+        let job = try #require(harness.run.jobs.first)
+        switch strategy {
+        case .snapToKeyframes:
+            #expect(job.options.mode == .passthrough)
+            let plan = try SmartRenderPlanner.plan(source: request.source, edit: job.edit)
+            #expect(plan.blocker == nil)
+            #expect(plan.segments.map(\.kind) == [.copy])
+            let segment = try #require(plan.segments.first)
+            #expect(segment.firstPTS == 6_144)
+            #expect(segment.limitPTS == 12_288)
+            #expect(segment.frameCount == 12)
+        case .fullReencode:
+            #expect(job.options.mode == .hevc)
+            #expect(job.edit == request.edit)
+        }
+    }
+
+    @Test func theSnapLabelRoundsUpInEnglishAndGerman() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        _ = try presentHEVC(harness)
+        var blocked = try #require(harness.model.blockedPassthrough)
+        for (identifier, separator) in [("en_US", "."), ("de_DE", ",")] {
+            let locale = Locale(identifier: identifier)
+            blocked.largestSnapShift = RationalTime(value: 3, timescale: 24)
+            #expect(ExportSheet.title(of: .snapToKeyframes, blocked: blocked, locale: locale).contains("up to 0\(separator)2 s"))
+            blocked.largestSnapShift = RationalTime(value: 1, timescale: 240)
+            #expect(ExportSheet.title(of: .snapToKeyframes, blocked: blocked, locale: locale).contains("up to 0\(separator)01 s"))
+        }
     }
 
     @Test func choosingFullReencodeExportsTheSourceCodecWithTheOriginalCuts() async throws {
@@ -518,6 +575,113 @@ import VidClipXCore
         #expect(harness.run.jobs.last?.edit == request.edit)
     }
 
+    @Test(.enabled(if: AppMediaTools.paths != nil, "Managed ffmpeg/ffprobe are not installed"))
+    func fullReencodeFromTheSheetPreservesTheCutsAndCodecOfAHigh10File() async throws {
+        let tools = try #require(AppMediaTools.paths)
+        let engine = ExportEngine(ffmpeg: tools.ffmpeg, ffprobe: tools.ffprobe)
+        let harness = try Harness(runExport: { job, progress in try await engine.run(job, progress: progress) })
+        let root = harness.editor.root
+        let sourceURL = root.appending(path: "high10.mp4")
+        let rawInput = root.appending(path: "source.gray")
+        let rawOutput = root.appending(path: "export.gray")
+        let destination = root.appending(path: "out.mp4")
+        let stripeWidth = 32
+        let width = 6 * stripeWidth
+        let height = 96
+        let frameSize = width * height
+
+        // Six black or white stripes store the frame number and survive lossy encoding.
+        var frames = Data()
+        for index in 0..<48 {
+            let row: [UInt8] = (0..<width).map { index & (1 << ($0 / stripeWidth)) == 0 ? 0 : 255 }
+            for _ in 0..<height { frames.append(contentsOf: row) }
+        }
+        try frames.write(to: rawInput)
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-f", "rawvideo", "-pixel_format", "gray",
+            "-video_size", "\(width)x\(height)", "-framerate", "24", "-i", rawInput.path,
+            "-c:v", "libx264", "-profile:v", "high10", "-pix_fmt", "yuv420p10le",
+            "-g", "12", "-sc_threshold", "0", sourceURL.path,
+        ]))
+        let probe = try await ProcessRunner.run(Command(tools.ffprobe, MediaProbe.arguments(for: sourceURL)))
+        let info = MediaInfo(probe: try MediaProbe.decode(Data(probe.stdout.utf8)))
+        let video = try #require(info.video)
+        #expect(video.codec == "h264")
+        #expect(video.profile == "High 10")
+        let timeBase = try #require(video.timeBase)
+        let packets = try await ProcessRunner.run(Command(tools.ffprobe, KeyframeIndex.arguments(for: sourceURL, streamIndex: video.streamIndex)))
+        var indexBuilder = KeyframeIndex.Builder()
+        for line in packets.stdout.split(separator: "\n") { indexBuilder.add(line: String(line)) }
+        let index = indexBuilder.build(streamIndex: video.streamIndex, timeBase: timeBase)
+        let source = ExportSource(
+            url: sourceURL, info: info, keyframePTS: index.keyframePTS, framePTS: index.presentationPTS,
+            videoEnd: RationalTime(value: 2, timescale: 1)
+        )
+        let edit = EditModel(ranges: [
+            KeepRange(start: RationalTime(value: 5, timescale: 24), end: RationalTime(value: 19, timescale: 24)),
+            KeepRange(start: RationalTime(value: 29, timescale: 24), end: RationalTime(value: 42, timescale: 24)),
+        ])
+        harness.model.present(ExportModel.Request(source: source, edit: edit, title: "High 10"))
+        let blocked = try #require(harness.model.blockedPassthrough)
+        #expect(blocked.blocker.kind == .unsupportedEncoder)
+        #expect(blocked.canSnap)
+        harness.model.blockedStrategy = .fullReencode
+        harness.destination = destination
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.finishedURL != nil || harness.model.failure != nil })
+        try #require(harness.model.finishedURL == destination, "\(harness.model.failure?.details ?? harness.model.failure?.message ?? "")")
+        #expect(harness.model.fallback == nil)
+
+        let outputProbe = try await ProcessRunner.run(Command(tools.ffprobe, MediaProbe.arguments(for: destination)))
+        let outputInfo = MediaInfo(probe: try MediaProbe.decode(Data(outputProbe.stdout.utf8)))
+        #expect(outputInfo.video?.codec == video.codec)
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-i", destination.path, "-map", "0:v:0",
+            "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", rawOutput.path,
+        ]))
+        let decoded = try Data(contentsOf: rawOutput)
+        let expectedFrames = Array(5...18) + Array(29...41)
+        try #require(decoded.count == expectedFrames.count * frameSize)
+        let indexes = stride(from: 0, to: decoded.count, by: frameSize).map { offset in
+            (0..<6).reduce(0) { index, bit in
+                let sample = offset + (height / 2) * width + bit * stripeWidth + stripeWidth / 2
+                return index | (decoded[sample] > 128 ? 1 << bit : 0)
+            }
+        }
+        #expect(indexes == expectedFrames)
+    }
+
+    @Test func theSheetKeepsBothOriginalRangesWhenSnappingWouldDropLeadingFrames() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        harness.model.showSheet()
+        var request = try #require(harness.model.request)
+        request.source.info.video?.profile = "High 10"
+        request.source.keyframePTS.removeFirst()
+        request.source.framePTS = (0..<48).map { Int64($0) * 512 }
+        request.edit = EditModel(ranges: [
+            KeepRange(start: RationalTime(value: 5, timescale: 24), end: RationalTime(value: 11, timescale: 24)),
+            KeepRange(start: RationalTime(value: 24, timescale: 24), end: RationalTime(value: 36, timescale: 24)),
+        ])
+        harness.model.present(request)
+        let blocked = try #require(harness.model.blockedPassthrough)
+        #expect(blocked.blocker.kind == .unsupportedEncoder)
+        #expect(!blocked.canSnap)
+        #expect(harness.model.effectiveBlockedStrategy == .fullReencode)
+
+        harness.destination = harness.editor.root.appending(path: "out.mp4")
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.finishedURL != nil })
+        #expect(harness.run.jobs.first?.options.mode == .h264)
+        #expect(harness.run.jobs.first?.edit == request.edit)
+        let passthroughJob = ExportEngine.Job(
+            source: request.source, edit: request.edit, options: .default,
+            destination: try #require(harness.destination)
+        )
+        let fallback = ExportModel.Fallback(reason: "Check failed.", job: passthroughJob)
+        #expect(!fallback.canSnap)
+    }
+
     @Test func plansThatArentBlockedShowNoNotice() async throws {
         let harness = try Harness()
         try await harness.openWithRanges()
@@ -549,7 +713,8 @@ import VidClipXCore
         #expect(harness.model.effectiveBlockedStrategy == nil)
     }
 
-    @Test func whenEveryCutIsOnAKeyframeOnlyFullReencodeIsOffered() async throws {
+    @Test(arguments: [false, true])
+    func whenSnappingStillRequiresAnEncodeOnlyFullReencodeIsOffered(cutsWouldMove: Bool) async throws {
         let harness = try Harness()
         try await harness.openWithRanges()
         harness.model.showSheet()
@@ -558,10 +723,15 @@ import VidClipXCore
         request.source.info.video?.codec = "hevc"
         request.source.info.video?.profile = "Main"
         request.source.framePTS = nil
-        request.edit = EditModel(ranges: [KeepRange(start: RationalTime(value: 1, timescale: 2), end: RationalTime(value: 2, timescale: 1))])
+        request.edit = EditModel(ranges: [KeepRange(
+            start: RationalTime(value: cutsWouldMove ? 13 : 12, timescale: 24),
+            end: RationalTime(value: cutsWouldMove ? 43 : 48, timescale: 24)
+        )])
+        #expect((SmartRenderPlanner.snappedToKeyframes(request.edit, source: request.source) != request.edit) == cutsWouldMove)
         harness.model.present(request)
         let blocked = try #require(harness.model.blockedPassthrough)
         #expect(!blocked.canSnap)
+        #expect(ExportSheet.snapUnavailableMessage(blocked) == "Snapping to keyframes can’t copy all kept video losslessly.")
         #expect(harness.model.blockedStrategy == .fullReencode)
         harness.model.blockedStrategy = .snapToKeyframes
         #expect(harness.model.effectiveBlockedStrategy == .fullReencode)
@@ -610,9 +780,12 @@ import VidClipXCore
         let audio = MediaProbe.Stream(index: 1, codecType: "audio", codecName: "aac")
         let streams = request.source.info.probe.streams.filter { $0.codecType == "video" } + [audio]
         request.source.info = MediaInfo(probe: MediaProbe(streams: streams, format: request.source.info.probe.format))
-        // Default settings: the default fade doesn't apply in passthrough.
+        // Metadata alone establishes copy eligibility. The packet timing is still unverified.
         #expect(request.edit.defaultFade > .zero)
-        #expect(ExportSheet.explanation(request, mode: .passthrough).contains("Audio copied unchanged (no fades in Passthrough)."))
+        #expect(SmartRenderPlanner.canCopyAudio(request.source.info, edit: request.edit))
+        let eligibleNote = ExportSheet.explanation(request, mode: .passthrough)
+        #expect(eligibleNote.contains("Audio is copied unchanged when packet timing allows."))
+        #expect(eligibleNote.contains("Passthrough skips default fades."))
         // Re-encodes keep the default fades.
         #expect(ExportSheet.explanation(request, mode: .h264).contains("encoded to AAC with your gains and fades"))
         var gained = request

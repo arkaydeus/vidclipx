@@ -151,7 +151,7 @@ What was checked for each pin:
 | --- | --- | --- |
 | **H.264** | Hardware `h264_videotoolbox` | AAC |
 | **HEVC** | Hardware `hevc_videotoolbox`, tagged `hvc1` for Apple compatibility | AAC |
-| **Passthrough (smart render)** | Copies the original stream and re-encodes only near cut points (see §6) | Copied when there are no gains or per-range fades (the default fade doesn't apply, §12), otherwise AAC |
+| **Passthrough (smart render)** | Copies the original stream and re-encodes only near cut points (see §6) | Copied when there are no gains or per-range fades and the codec and packet timing allow it (see §12), otherwise AAC |
 
 - Re-encode options: resolution (Source / 2160 / 1440 / 1080 / 720), quality as either
   constant quality (VideoToolbox `-q:v`) or a target bitrate, and frame rate (Source by default).
@@ -222,8 +222,8 @@ Mitigations, in order:
 2. Join through an Annex-B / MPEG-TS intermediate so the parameter sets are carried in-band,
    then remux to MP4.
 3. Validate the output with ffprobe after export.
-4. If validation fails, offer **Snap to keyframes** (lossless, cuts move to keyframes) or a
-   **full re-encode**.
+4. If validation fails, offer a **full re-encode** and offer **Snap to keyframes** when it moves a
+   cut, preserves all kept video and produces a copy-only plan.
 
 When the plan itself can't be smart-rendered (an HEVC cut off a keyframe, or a cut that needs
 re-encoding in a profile VideoToolbox can't encode), the Export sheet runs the same pure planner
@@ -323,23 +323,24 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
   `<library>/Exports`.
 - **Default preset:** Passthrough (smart render) when the source video is H.264 or HEVC,
   otherwise an H.264 (VideoToolbox) re-encode.
-- **Passthrough audio:** copy the source audio when there are no audio adjustments and the
-  codec can be copied into the target container and played by Apple players (AAC, ALAC, MP3,
-  AC-3, E-AC-3); otherwise encode AAC.
+- **Passthrough audio:** copy the source audio when there are no audio adjustments, its packet
+  timing covers the cuts, and the codec can be copied into the target container and played by
+  Apple players (AAC, ALAC, MP3, AC-3, E-AC-3). Otherwise encode AAC.
 - **No default fades in Passthrough (2026-12-03):** a Passthrough export treats the edit's
   default fade length as 0. Explicit per-range fade overrides above 0 and non-zero master or
   range gains still count as adjustments: the audio is then encoded once to AAC with them
-  applied. With none of them and an Apple-playable codec, the audio is copied. H.264/HEVC
-  re-encodes and the Edited preview keep the default fades. The Export sheet's note says which
-  case applies: "Audio copied unchanged (no fades in Passthrough)", "Audio encoded to AAC:
-  gain/fade adjustments", or "Audio encoded to AAC: <codec> can't be copied".
+  applied. H.264/HEVC re-encodes and the Edited preview keep the default fades. For copy-eligible
+  audio, the Export sheet says "Audio is copied unchanged when packet timing allows. Passthrough
+  skips default fades." It names the adjustments or incompatible codec when AAC is required
+  up front.
 - **Blocked passthrough is decided in the Export sheet (2026-12-03):** with Passthrough
   selected, the sheet runs the smart-render planner (the same pure code the export engine uses)
   on the edit. When the plan is blocked (an HEVC source with a cut off a keyframe, or a cut that
   needs re-encoding in a profile or pixel format VideoToolbox can't encode), it shows an inline
-  notice saying why and a required choice: **Snap to keyframes** (the default; lossless, shows
-  how far the cuts move, and hidden when every cut is already on a keyframe) or **Full
-  re-encode** in the source codec with the original cut points. Export runs that choice directly,
+  notice saying why and offers **Full re-encode** in the source codec with the original cut
+  points. This applies even to a short HEVC range contained in one GOP. **Snap to keyframes** is
+  the default when it moves a cut, preserves all kept video and produces a nonempty copy-only
+  plan. The sheet rounds the maximum cut movement up. Export runs the chosen strategy directly,
   with no dialog afterwards. Snap keeps the passthrough audio rule; Full re-encode uses the
   re-encode rule, so default fades apply. The post-export fallback dialog stays for failures found
   only after encoding: validation failures (for example open-GOP sources) and segment or join

@@ -227,8 +227,9 @@ HEVC video from an iPhone.
 - [ ] On an H.264 or HEVC source, the sheet opens with Passthrough selected. Resolution, Quality and
       Frame rate are hidden; the note says the video is copied and only frames near cuts re-encoded.
 - [ ] With default settings (default fade length, all gains at 0 dB, no per-range fade overrides), the
-      note says "Audio copied unchanged (no fades in Passthrough)". Set a range's gain or an explicit
-      per-range fade and it says "Audio encoded to AAC: gain/fade adjustments"; for an Opus or Vorbis
+      note says "Audio is copied unchanged when packet timing allows. Passthrough skips default
+      fades." Set a range's gain or an explicit per-range fade and it says "Audio encoded to AAC:
+      gain/fade adjustments"; for an Opus or Vorbis
       source it says the codec can't be copied. For a video-only source, the note omits audio.
       (Since the passthrough follow-up, 2026-12-03: the default fade no longer counts.)
 - [ ] Open a VP9 or AV1 source: Passthrough is disabled with its reason and H.264 is selected. Open the
@@ -246,6 +247,8 @@ HEVC video from an iPhone.
       move by up to … s") or Full re-encode (HEVC). Export with Snap: a slightly longer clip is copied
       losslessly and no dialog appears afterwards. Export again with Full re-encode: the exact cuts are
       exported as HEVC, again with no dialog. Switching the format to H.264 or HEVC hides the notice.
+- [ ] Keep just a short HEVC range between two keyframes. The sheet offers the same choice. Snap
+      copies the whole GOP, and Full re-encode exports the original short range.
 - [ ] Move every cut of the HEVC video onto keyframes (or open an H.264 source): no notice is shown and
       Export behaves as before.
 - [ ] If you have an H.264 High 10 (or 4:2:2 / 4:4:4) source, cut it away from keyframes: the sheet
