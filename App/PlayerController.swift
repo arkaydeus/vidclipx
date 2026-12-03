@@ -20,15 +20,15 @@ final class PlayerController {
 
     typealias Seek = @MainActor (AVPlayer, CMTime, @escaping @Sendable (Bool) -> Void) -> Void
 
-    @ObservationIgnored var onFailure: ((String) -> Void)?
+    @ObservationIgnored var onFailure: ((String, Int64) -> Void)?
     @ObservationIgnored private var onReady: (() -> Void)?
     @ObservationIgnored private let seekPlayer: Seek
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var itemStatus: NSKeyValueObservation?
-    @ObservationIgnored private var pendingPlaybackRate: Float?
+    @ObservationIgnored private var pendingPlayback: (rate: Float, restartAtEndpoint: Bool)?
     @ObservationIgnored private var shuttle = Shuttle()
-    /// The latest frame asked for while a seek was in flight. Only the newest one is kept.
-    @ObservationIgnored private var pendingFrame: Int64?
+    /// The latest position requested while a seek was in flight.
+    @ObservationIgnored private var pendingTime: RationalTime?
     @ObservationIgnored private var activeSeek: UUID?
     private var isSeeking: Bool { activeSeek != nil }
     @ObservationIgnored private var resumeRateAfterScrub: Float?
@@ -45,22 +45,51 @@ final class PlayerController {
     }
 
     var currentTime: RationalTime { grid.time(ofFrame: currentFrame) }
+
+    /// Use the clock during playback and the requested frame during a seek.
+    var liveFrame: Int64 {
+        guard rate != 0, !isSeeking, player.rate != 0,
+              let time = RationalTime(player.currentTime()) else { return currentFrame }
+        return min(max(0, grid.frame(at: time)), lastFrame)
+    }
     var isPlaying: Bool { rate != 0 }
 
     // MARK: Loading
 
     func load(_ media: IngestedMedia, onReady: (() -> Void)? = nil) {
+        load(
+            AVPlayerItem(asset: AVURLAsset(url: media.previewURL)), grid: media.frameGrid,
+            duration: media.duration, onReady: onReady
+        )
+    }
+
+    /// Loads any item whose frames `grid` describes: the preview file (Source) or the
+    /// composition of kept ranges (Edited). With no start frame, start at the timeline origin.
+    func load(
+        _ item: AVPlayerItem, grid: FrameGrid, duration: RationalTime?, startFrame: Int64? = nil,
+        preservingScrub: Bool = false, onReady: (() -> Void)? = nil
+    ) {
+        let scrubRate = preservingScrub ? resumeRateAfterScrub : nil
         unload()
-        grid = media.frameGrid
-        duration = media.duration ?? .zero
-        lastFrame = grid.lastFrame(duration: media.duration)
+        resumeRateAfterScrub = scrubRate
+        self.grid = grid
+        self.duration = duration ?? .zero
+        lastFrame = grid.lastFrame(duration: duration)
         currentFrame = 0
-        let item = AVPlayerItem(asset: AVURLAsset(url: media.previewURL))
         player.replaceCurrentItem(with: item)
         isLoaded = true
         self.onReady = onReady
         installObservers(for: item)
-        seek(toFrame: 0)
+        if let startFrame {
+            seek(toFrame: startFrame)
+        } else {
+            seekToOrigin()
+        }
+    }
+
+    /// Resumes the signed playback rate at the loaded position.
+    func resume(rate: Float) {
+        apply(rate, restartAtEndpoint: false)
     }
 
     func unload() {
@@ -72,8 +101,8 @@ final class PlayerController {
         player.replaceCurrentItem(with: nil)
         shuttle.stop()
         rate = 0
-        pendingFrame = nil
-        pendingPlaybackRate = nil
+        pendingTime = nil
+        pendingPlayback = nil
         activeSeek = nil
         resumeRateAfterScrub = nil
         currentFrame = 0
@@ -120,12 +149,12 @@ final class PlayerController {
     }
 
     func goToStart() {
-        pauseOnCurrentFrame()
-        seek(toFrame: 0)
+        pauseOnCurrentFrame(settle: false)
+        seekToOrigin()
     }
 
     func goToEnd() {
-        pauseOnCurrentFrame()
+        pauseOnCurrentFrame(settle: false)
         seek(toFrame: lastFrame)
     }
 
@@ -148,6 +177,7 @@ final class PlayerController {
     func endScrubbing() {
         guard let resume = resumeRateAfterScrub else { return }
         resumeRateAfterScrub = nil
+        if (resume > 0 && currentFrame >= lastFrame) || (resume < 0 && currentFrame <= 0) { return }
         apply(resume, restartAtEndpoint: false)
     }
 
@@ -155,25 +185,29 @@ final class PlayerController {
     func seek(toFrame frame: Int64) {
         guard isLoaded else { return }
         let target = min(max(0, frame), lastFrame)
-        currentFrame = target
-        pendingFrame = target
+        queueSeek(frame: target, time: grid.seekTime(forFrame: target, before: duration))
+    }
+
+    private func seekToOrigin() {
+        queueSeek(frame: 0, time: .zero)
+    }
+
+    private func queueSeek(frame: Int64, time: RationalTime) {
+        currentFrame = frame
+        pendingTime = time
         if !isSeeking { performPendingSeek() }
     }
 
     private func performPendingSeek() {
-        guard let frame = pendingFrame else {
+        guard let time = pendingTime else {
             activeSeek = nil
-            if let playbackRate = pendingPlaybackRate {
-                pendingPlaybackRate = nil
-                player.rate = playbackRate
-            }
+            resumePendingPlayback()
             return
         }
-        pendingFrame = nil
+        pendingTime = nil
         let seek = UUID()
         activeSeek = seek
-        let time = grid.seekTime(forFrame: frame, before: duration).cmTime
-        seekPlayer(player, time) { [weak self] _ in
+        seekPlayer(player, time.cmTime) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.activeSeek == seek else { return }
                 self.performPendingSeek()
@@ -185,8 +219,19 @@ final class PlayerController {
 
     private func apply(_ newRate: Float, restartAtEndpoint: Bool = true) {
         guard isLoaded, let item = player.currentItem else { return }
+        guard newRate != 0 else {
+            pauseOnCurrentFrame()
+            return
+        }
+        guard item.status == .readyToPlay else {
+            rate = newRate
+            pendingPlayback = (newRate, restartAtEndpoint)
+            return
+        }
         var target = newRate
-        if target < 0, !item.canPlayReverse {
+        if target > 2, !item.canPlayFastForward {
+            target = 2
+        } else if target < 0, !item.canPlayReverse {
             target = 0
         } else if target < -1, !item.canPlayFastReverse {
             target = -1
@@ -197,26 +242,32 @@ final class PlayerController {
             return
         }
         let atEndpoint = target > 0 ? currentFrame >= lastFrame : currentFrame <= 0
-        if atEndpoint {
-            guard restartAtEndpoint else { return }
-            seek(toFrame: target > 0 ? 0 : lastFrame)
+        if atEndpoint && restartAtEndpoint {
+            if target > 0 { seekToOrigin() } else { seek(toFrame: lastFrame) }
         }
         rate = target
         if isSeeking {
-            pendingPlaybackRate = target
+            pendingPlayback = (target, false)
         } else {
+            pendingPlayback = nil
             player.rate = target
         }
     }
 
+    private func resumePendingPlayback() {
+        guard !isSeeking, player.currentItem?.status == .readyToPlay, let pendingPlayback else { return }
+        self.pendingPlayback = nil
+        apply(pendingPlayback.rate, restartAtEndpoint: pendingPlayback.restartAtEndpoint)
+    }
+
     /// Pauses and settles on the frame on screen, so stepping starts from an exact grid frame.
-    private func pauseOnCurrentFrame() {
+    private func pauseOnCurrentFrame(settle: Bool = true) {
         let wasPlaying = rate != 0 || player.rate != 0
-        pendingPlaybackRate = nil
-        player.pause()
+        pendingPlayback = nil
         rate = 0
         shuttle.stop()
-        guard wasPlaying, isLoaded, !isSeeking else { return }
+        player.pause()
+        guard settle, wasPlaying, isLoaded, !isSeeking else { return }
         seek(toFrame: grid.frame(at: player.currentTime()))
     }
 
@@ -272,6 +323,7 @@ final class PlayerController {
             let ready = onReady
             onReady = nil
             ready?()
+            resumePendingPlayback()
         case .failed:
             previewFailed(item.error?.localizedDescription)
         default:
@@ -280,9 +332,10 @@ final class PlayerController {
     }
 
     private func previewFailed(_ message: String?) {
+        let frame = liveFrame
         unload()
         let detail = message.map { "\n\n\($0)" } ?? ""
-        onFailure?("VidClipX couldn’t play the preview. Check that the file is available, then try again." + detail)
+        onFailure?("VidClipX couldn’t play the preview. Check that the file is available, then try again." + detail, frame)
     }
 
     private func removeObservers() {
@@ -294,20 +347,22 @@ final class PlayerController {
 
     private func playerTimeChanged(_ time: CMTime) {
         // Paused positions come from seeks; only follow the clock while playing.
-        guard rate != 0, !isSeeking, pendingFrame == nil else { return }
+        guard rate != 0, !isSeeking, pendingTime == nil else { return }
         currentFrame = min(max(0, grid.frame(at: time)), lastFrame)
     }
 
     private func playerRateChanged() {
         // Playback stopped by itself (reached either end, or the item stalled).
-        guard player.rate == 0, rate != 0, pendingPlaybackRate == nil else { return }
+        guard player.rate == 0, rate != 0, pendingPlayback == nil,
+              player.currentItem?.status == .readyToPlay else { return }
         rate = 0
         shuttle.stop()
-        seek(toFrame: grid.frame(at: player.currentTime()))
+        if let time = RationalTime(player.currentTime()) { seek(toFrame: grid.frame(at: time)) }
     }
 
     private func playerReachedEnd() {
-        pendingPlaybackRate = nil
+        guard rate > 0, pendingTime == nil, !isSeeking else { return }
+        pendingPlayback = nil
         rate = 0
         shuttle.stop()
         seek(toFrame: lastFrame)

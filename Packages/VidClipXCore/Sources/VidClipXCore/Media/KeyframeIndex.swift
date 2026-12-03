@@ -62,8 +62,8 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
     public static func arguments(for source: URL, streamIndex: Int) -> [String] {
         [
             "-v", "error", "-select_streams", "\(streamIndex)",
-            "-show_entries", "packet=pts,dts,flags", "-of", "compact=p=0", "--", source.path,
-        ]
+            "-show_entries", "packet=pts,dts,flags", "-of", "compact=p=0",
+        ] + MediaProbe.localInputOptions + ["--", source.path]
     }
 
     /// Accumulates ffprobe packet lines into an index.

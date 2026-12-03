@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// File → Open / Open Recent and the View menu's timeline zoom.
+/// File → Open / Open Recent, the View menu's timeline zoom and the Clip menu (spec §4.5).
+/// Edit → Undo/Redo come from the window's undo manager, which the editor records its edits on.
 struct VidClipXCommands: Commands {
     let editor: EditorModel
 
@@ -21,6 +22,34 @@ struct VidClipXCommands: Commands {
                 Button("Zoom to Fit") { editor.zoom(.fit) }
                     .disabled(!editor.isReady)
             }
+        }
+        CommandMenu("Clip") {
+            // I, O, Escape and Delete work while the editor has focus; they have no menu
+            // equivalents so typing in text fields isn't affected.
+            Button("Mark In (I)") { editor.markInAtPlayhead() }
+                .disabled(!editor.isReady)
+            Button("Mark Out (O)") { editor.markOutAtPlayhead() }
+                .disabled(!editor.isReady)
+            Button("Clear In and Out (Esc)") { editor.clearMarks() }
+                .disabled(editor.markIn == nil && editor.markOut == nil)
+            Divider()
+            Button("Split at Playhead") { editor.splitAtPlayhead() }
+                .keyboardShortcut("b")
+                .disabled(!editor.canSplitAtPlayhead)
+            // No ⌘⌫ equivalent: in the URL field it means "delete to the start of the line".
+            Button("Delete Range (Delete)") { editor.deleteSelectedRange() }
+                .disabled(!editor.canDeleteRange)
+            Divider()
+            Picker("Preview", selection: Binding(get: { editor.previewMode }, set: { editor.setPreviewMode($0) })) {
+                Text("Source").tag(EditorModel.PreviewMode.source)
+                Text("Edited").tag(EditorModel.PreviewMode.edited)
+                    .disabled(!editor.canPreviewEdited)
+            }
+            .pickerStyle(.inline)
+            .disabled(!editor.isReady)
+            Button("Toggle Source/Edited Preview") { editor.togglePreviewMode() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(!editor.canPreviewEdited && editor.previewMode == .source)
         }
     }
 }

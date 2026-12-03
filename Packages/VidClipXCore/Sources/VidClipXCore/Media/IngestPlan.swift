@@ -95,7 +95,8 @@ public enum IngestPlanner {
     public static func ffmpegArguments(
         plan: IngestPlan, info: MediaInfo, source: URL, output: URL
     ) -> [String] {
-        var arguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", source.path]
+        var arguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+            + MediaProbe.localInputOptions + ["-i", source.path]
         if let video = info.video, let action = plan.video {
             arguments += ["-map", "0:\(video.streamIndex)"]
             switch action {

@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import AppKit
 import Observation
 import UniformTypeIdentifiers
@@ -78,6 +79,10 @@ final class EditorModel {
     typealias Ingest = @Sendable (URL, @escaping @Sendable (IngestProgress) -> Void) async throws -> IngestedMedia
 
     private(set) var state: State = .empty
+    private(set) var replacementFailure: Failure?
+    // Keep the current session alive while ingest prepares another source.
+    private var retainedState: State?
+    private var playbackRecovery: (source: URL, frame: Int64)?
     private(set) var waveform: WaveformPeaks?
     /// Waveform extraction finished (with or without peaks).
     private(set) var waveformLoaded = false
@@ -86,6 +91,44 @@ final class EditorModel {
     private(set) var zoomRequest: ZoomRequest?
     /// Bumped to move keyboard focus to the editor (after opening a file, or a click).
     private(set) var focusRequest = 0
+
+    // MARK: Editing state (spec §4.5–4.6). Methods are in EditorEditing.swift.
+
+    enum PreviewMode: String, CaseIterable, Identifiable {
+        case source, edited
+        var id: Self { self }
+        var title: String { self == .source ? "Source" : "Edited" }
+    }
+
+    /// The edit of the open source.
+    var edit = EditModel()
+    var selectedRangeID: UUID?
+    /// Pending in and out points (source frames) until both are set.
+    var markIn: Int64?
+    var markOut: Int64?
+    /// The preview the user chose. The player switches once an Edited composition is built.
+    var previewMode: PreviewMode = .source
+    /// The Edited timeline whose composition the player has loaded; nil while it shows the source.
+    var activeTimeline: EditedTimeline?
+    /// Why the Edited preview couldn't be built or played, until the next switch.
+    var editedPreviewError: String?
+    /// Edit points snap to these frames.
+    var editBounds: EditBounds?
+    /// Applies gain and fades in the Edited preview and meters the output in both modes.
+    let gainTap = AudioGainTap()
+    let editingSettings: EditingSettingsModel
+    /// The window's undo manager once the editor appears; a private one until then (and in tests).
+    @ObservationIgnored var undoManager = UndoManager()
+    @ObservationIgnored var continuousEditSnapshot: EditModel?
+    /// The range edge being dragged on the timeline.
+    @ObservationIgnored var rangeDrag: (id: UUID, edge: EditModel.Edge)?
+    @ObservationIgnored var hasEditHistory = false
+    @ObservationIgnored var previewBuilder: EditedPreviewBuilder?
+    @ObservationIgnored var buildEditedPreview: (EditedPreviewBuilder, EditedTimeline) async throws -> EditedPreviewBuilder.Preview = {
+        try await $0.makePreview(for: $1)
+    }
+    @ObservationIgnored var previewTask: Task<Void, Never>?
+    @ObservationIgnored var previewGeneration = 0
 
     let player: PlayerController
     let recents: RecentFilesModel
@@ -100,6 +143,7 @@ final class EditorModel {
     init(
         player: PlayerController = PlayerController(),
         recents: RecentFilesModel = RecentFilesModel(),
+        editingSettings: EditingSettingsModel = EditingSettingsModel(),
         loadWaveform: @escaping @Sendable (IngestedMedia) async throws -> WaveformPeaks? = { media in
             try await WaveformExtractor.peaks(for: media.previewURL, cachedAt: media.cache.waveformURL)
         },
@@ -107,15 +151,15 @@ final class EditorModel {
     ) {
         self.player = player
         self.recents = recents
+        self.editingSettings = editingSettings
         self.loadWaveform = loadWaveform
         self.makeIngest = makeIngest
-        player.onFailure = { [weak self] message in
-            guard let self, let media = self.media else { return }
-            self.close()
-            if media.plan.kind != .direct, media.previewURL == media.cache.previewURL {
-                try? FileManager.default.removeItem(at: media.previewURL)
-            }
-            self.state = .failed(Failure(url: media.source, message: message))
+        editingSettings.onChange = { [weak self] in self?.defaultFadeChanged() }
+        // Until the window's manager is attached, every edit is its own undo group.
+        undoManager.groupsByEvent = false
+        player.player.appliesMediaSelectionCriteriaAutomatically = false
+        player.onFailure = { [weak self] message, frame in
+            self?.playbackFailed(message, at: frame)
         }
     }
 
@@ -145,6 +189,13 @@ final class EditorModel {
     }
 
     var isReady: Bool { media != nil }
+
+    var blocksDownloadAutoOpen: Bool {
+        if case .opening = state { return true }
+        return hasEditHistory || markIn != nil || markOut != nil
+            || continuousEditSnapshot.map { $0 != edit } == true
+    }
+
     var hasPendingTask: Bool { task != nil || auxiliaryTask != nil }
 
     // MARK: Opening
@@ -163,13 +214,19 @@ final class EditorModel {
             return
         }
 
+        replacementFailure = nil
+        if case .ready = state {
+            retainedState = state
+        } else if case .failed = state, playbackRecovery != nil {
+            retainedState = state
+        }
         let previous = task
         let previousAuxiliary = auxiliaryTask
         previous?.cancel()
-        clearPreview()
+        previousAuxiliary?.cancel()
         let ingest = makeIngest()
         guard ingest != nil || previous != nil || previousAuxiliary != nil else {
-            state = .failed(Self.missingTools(for: source))
+            finishOpening(failure: Self.missingTools(for: source))
             return
         }
         let id = UUID()
@@ -182,18 +239,26 @@ final class EditorModel {
             guard openID == id else { return }
             defer { finish(id) }
             guard !Task.isCancelled else {
-                if case .opening = state { state = .empty }
+                if case .opening = state { finishOpening() }
                 return
             }
             guard let ingest else {
-                state = .failed(Self.missingTools(for: source))
+                finishOpening(failure: Self.missingTools(for: source))
                 return
             }
             let (updates, continuation) = AsyncStream.makeStream(of: IngestProgress.self, bufferingPolicy: .bufferingNewest(1))
             async let observing: Void = observe(updates, id: id)
-            let outcome: Result<IngestedMedia, any Error>
+            let outcome: Result<(IngestedMedia, EditedPreviewBuilder), any Error>
             do {
-                outcome = .success(try await ingest(source) { continuation.yield($0) })
+                let media = try await ingest(source) { continuation.yield($0) }
+                let builder = EditedPreviewBuilder(asset: AVURLAsset(url: media.previewURL))
+                if retainedState != nil {
+                    _ = try await builder.sourceTracks()
+                    try await Self.prepareReplacement(builder.asset)
+                } else {
+                    _ = try? await builder.sourceTracks()
+                }
+                outcome = .success((media, builder))
             } catch {
                 outcome = .failure(error)
             }
@@ -201,16 +266,20 @@ final class EditorModel {
             await observing
             guard openID == id else { return }
             guard !Task.isCancelled else {
-                if case .opening = state { state = .empty }
+                if case .opening = state { finishOpening() }
                 return
             }
             switch outcome {
-            case let .success(media):
-                show(media)
+            case let .success((media, builder)):
+                retainedState = nil
+                let recovery = playbackRecovery.flatMap { $0.source == source ? $0.frame : nil }
+                playbackRecovery = nil
+                clearPreview(preservingEdit: recovery != nil)
+                show(media, builder: builder, recoveringAt: recovery)
             case .failure(is CancellationError):
-                state = .empty
+                finishOpening()
             case let .failure(error):
-                state = .failed(Failure(url: source, message: error.localizedDescription))
+                finishOpening(failure: Failure(url: source, message: error.localizedDescription))
             }
         }
     }
@@ -225,20 +294,28 @@ final class EditorModel {
 
     /// Opens the failed file again.
     func retry() {
-        guard case let .failed(failure) = state else { return }
-        state = .empty
-        open(failure.url)
+        if let replacementFailure {
+            open(replacementFailure.url)
+        } else if case let .failed(failure) = state {
+            open(failure.url)
+        }
     }
+
+    func dismissReplacementFailure() { replacementFailure = nil }
 
     func close() {
         task?.cancel()
+        retainedState = nil
+        replacementFailure = nil
+        playbackRecovery = nil
         clearPreview()
         state = .empty
     }
 
-    private func clearPreview() {
+    private func clearPreview(preservingEdit: Bool = false) {
         auxiliaryTask?.cancel()
         player.unload()
+        if preservingEdit { clearPreviewPlayback() } else { resetEditing() }
         waveform = nil
         waveformLoaded = false
         thumbnails?.stop()
@@ -297,6 +374,11 @@ final class EditorModel {
         case .goToEnd: player.goToEnd()
         case .zoomIn: zoom(.zoomIn)
         case .zoomOut: zoom(.zoomOut)
+        case .markIn: markInAtPlayhead()
+        case .markOut: markOutAtPlayhead()
+        case .clearMarks: clearMarks()
+        case .splitAtPlayhead: splitAtPlayhead()
+        case .deleteRange: deleteSelectedRange()
         }
         return true
     }
@@ -323,12 +405,86 @@ final class EditorModel {
         )
     }
 
-    private func show(_ media: IngestedMedia) {
+    /// Let the candidate reach ready-to-play without replacing the current player's item.
+    private static func prepareReplacement(_ asset: AVAsset) async throws {
+        let item = AVPlayerItem(asset: asset)
+        let stagingPlayer = AVPlayer()
+        let (statuses, continuation) = AsyncStream.makeStream(
+            of: AVPlayerItem.Status.self, bufferingPolicy: .bufferingNewest(1)
+        )
+        let observation = item.observe(\.status, options: [.initial, .new]) { item, _ in
+            continuation.yield(item.status)
+        }
+        stagingPlayer.replaceCurrentItem(with: item)
+        defer {
+            observation.invalidate()
+            stagingPlayer.replaceCurrentItem(with: nil)
+            continuation.finish()
+        }
+        for await status in statuses {
+            try Task.checkCancellation()
+            if status == .readyToPlay { return }
+            if status == .failed {
+                throw IngestError.previewUnavailable(item.error?.localizedDescription ?? "The preview could not be played.")
+            }
+        }
+        throw CancellationError()
+    }
+
+    private func finishOpening(failure: Failure? = nil) {
+        if let retainedState {
+            self.retainedState = nil
+            if case let .failed(previous) = retainedState, previous.url == failure?.url, let failure {
+                state = .failed(failure)
+            } else {
+                replacementFailure = failure
+                state = retainedState
+            }
+            if let media, !isTerminating {
+                if !waveformLoaded { startWaveform(for: media) }
+                editDidChange()
+            }
+            requestFocus()
+        } else {
+            state = failure.map(State.failed) ?? .empty
+        }
+    }
+
+    private func playbackFailed(_ message: String, at frame: Int64) {
+        guard let media = playbackMedia else { return }
+        if let activeTimeline {
+            editedPreviewFailed(message, at: activeTimeline.sourceFrame(forCompositionFrame: frame))
+            return
+        }
+        playbackRecovery = (media.source, frame)
+        clearPreview(preservingEdit: true)
+        if media.plan.kind != .direct, media.previewURL == media.cache.previewURL {
+            try? FileManager.default.removeItem(at: media.previewURL)
+        }
+        let failed = State.failed(Failure(url: media.source, message: message))
+        if case .opening = state {
+            retainedState = failed
+        } else {
+            state = failed
+        }
+    }
+
+    var playbackMedia: IngestedMedia? {
+        if case let .ready(previous) = retainedState { return previous }
+        return media
+    }
+
+    private func show(_ media: IngestedMedia, builder: EditedPreviewBuilder, recoveringAt frame: Int64?) {
         state = .ready(media)
-        player.load(media) { [weak self] in self?.recents.note(media.source) }
+        prepareEditing(for: media, builder: builder, preservingEdit: frame != nil)
+        loadSourcePreview(startFrame: frame, rate: 0) { [weak self] in self?.recents.note(media.source) }
         timelineContent = TimelineContent(media: media, lastFrame: player.lastFrame)
         thumbnails = ThumbnailProvider(media: media)
         requestFocus()
+        startWaveform(for: media)
+    }
+
+    private func startWaveform(for media: IngestedMedia) {
         let loadWaveform = loadWaveform
         let id = UUID()
         auxiliaryID = id
@@ -340,7 +496,7 @@ final class EditorModel {
                 }
             }
             let peaks = try? await loadWaveform(media)
-            guard !Task.isCancelled, self.media == media else { return }
+            guard !Task.isCancelled, playbackMedia == media else { return }
             waveform = peaks
             waveformLoaded = true
         }
@@ -380,7 +536,7 @@ final class ThumbnailProvider {
     private let memoryLimit: Int
     private let concurrency: Int
     /// Called when an image arrives, so the timeline can redraw.
-    var onUpdate: (() -> Void)?
+    var onUpdate: (@MainActor () -> Void)?
 
     init(
         media: IngestedMedia, memoryLimit: Int = 600, concurrency: Int = 3,
@@ -411,7 +567,13 @@ final class ThumbnailProvider {
 
     /// The image if loaded; otherwise queues it and returns nil.
     func image(forFrame frame: Int64) -> CGImage? {
-        if let image = images[frame] { return image }
+        if let image = images[frame] {
+            if let index = order.firstIndex(of: frame), index != order.indices.last {
+                order.remove(at: index)
+                order.append(frame)
+            }
+            return image
+        }
         if !stopped, !failed.contains(frame), running[frame] == nil, !queue.contains(frame) {
             queue.append(frame)
             pump()
@@ -427,7 +589,7 @@ final class ThumbnailProvider {
     private func pump() {
         while running.count < concurrency, let frame = queue.popLast() {
             let load = load
-            running[frame] = Task { [weak self] in
+            running[frame] = Task { @MainActor [weak self] in
                 let image = try? await load(frame)
                 guard let self, !Task.isCancelled else { return }
                 running[frame] = nil

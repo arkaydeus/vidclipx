@@ -20,6 +20,33 @@ struct MediaIngestTests {
         )
     }
 
+    @Test func rejectsManifestFormatsDuringProbe() async throws {
+        let file = directory.url.appending(path: "unsupported.m3u8")
+        // Format recognition only. The fixture has no external inputs.
+        try Data("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n".utf8).write(to: file)
+        do {
+            _ = try await ingestor.ingest(file)
+            Issue.record("Expected probe to reject the manifest format")
+        } catch let IngestError.probeFailed(details) {
+            #expect(details.contains("not on whitelist"))
+        }
+    }
+
+    @Test func malformedFrameRateCacheIsRebuilt() async throws {
+        let file = try await SyntheticMedia.shared.copy(of: SyntheticMedia.h264MP4, into: directory.url)
+        let media = try await ingestor.ingest(file)
+        let url = media.cache.recordURL
+        let valid = try String(contentsOf: url, encoding: .utf8)
+        let corrupt = valid.replacingOccurrences(of: #""denominator":1,"numerator":24"#,
+                                                 with: #""denominator":0,"numerator":24"#)
+        try #require(corrupt != valid)
+        try Data(corrupt.utf8).write(to: url)
+        let recovered = try await ingestor.ingest(file)
+        #expect(!recovered.reusedRecord)
+        #expect(recovered.frameGrid.rate == FrameRate("24"))
+        #expect(try await ingestor.ingest(file).reusedRecord)
+    }
+
     // MARK: Direct
 
     @Test(arguments: [SyntheticMedia.h264MP4, SyntheticMedia.hevcMOV])

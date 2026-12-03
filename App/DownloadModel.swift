@@ -78,8 +78,9 @@ final class DownloadModel {
     private var isTerminating = false
 
     var hasPendingTask: Bool { task != nil }
-    /// Called with the published file when a download finishes, to open it in the editor.
+    /// Called with the published file when a download finishes.
     var onFinished: ((URL) -> Void)?
+    private weak var finishedDownloadEditor: EditorModel?
 
     init(
         settings: DownloadSettingsModel, library: LibraryModel,
@@ -267,7 +268,7 @@ final class DownloadModel {
     }
 
     func openFinishedDownloads(in editor: EditorModel) {
-        onFinished = { [weak editor] file in editor?.open(file) }
+        finishedDownloadEditor = editor
     }
 
     private func run(_ downloader: Downloader, _ downloadRequest: DownloadRequest) async {
@@ -291,8 +292,11 @@ final class DownloadModel {
             if let download = activeDownload { phase = .finalizing(download) }
             if !isTerminating { await library.refresh() }
             if !isTerminating {
-                if library.folder == downloadRequest.libraryFolder {
-                    library.select(fileNamed: file.lastPathComponent)
+                if finishedDownloadEditor?.blocksDownloadAutoOpen != true {
+                    if library.folder == downloadRequest.libraryFolder {
+                        library.select(fileNamed: file.lastPathComponent)
+                    }
+                    finishedDownloadEditor?.open(file)
                 }
                 onFinished?(file)
             }

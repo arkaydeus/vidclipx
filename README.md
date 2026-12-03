@@ -15,7 +15,7 @@ mise install        # XcodeGen 2.46.0
 make project        # generate VidClipX.xcodeproj using mise's pinned XcodeGen
 make run            # build and launch
 make test           # VidClipXCore unit tests
-make test-app       # app tool setup and readiness tests
+make test-app       # app tests: tools, downloads, editor and editing
 make test-network   # download the real pinned tools into a temp dir and run them
 ```
 
@@ -33,6 +33,10 @@ remuxes them or builds an H.264 preview proxy. Previews, keyframe indexes, wavef
 thumbnails are cached in `~/Library/Caches/VidClipX/media`, keyed by the file's path, size and
 modification time. The media integration tests (`make test`, `make test-app`) need the managed
 ffmpeg/ffprobe installed (launch the app once), and are skipped otherwise.
+
+In the editor, I and O mark keep-ranges. Ranges can be split (⌘B), deleted and trimmed on the
+timeline, with master and per-range gain and edge fades. Every edit can be undone. The toolbar's
+Source/Edited toggle previews the whole file or only the kept ranges joined.
 
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.

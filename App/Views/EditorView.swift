@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import VidClipXCore
 
-/// Editor keyboard commands (spec §4.4), available while the editor has focus.
+/// Editor keyboard commands (spec §4.4–4.5), available while the editor has focus.
 enum TransportCommand: Equatable {
     case togglePlayback
     case shuttleReverse
@@ -14,6 +14,14 @@ enum TransportCommand: Equatable {
     case goToEnd
     case zoomIn
     case zoomOut
+    /// I and O: together they add a keep-range.
+    case markIn
+    case markOut
+    /// Escape: forget a pending in or out point.
+    case clearMarks
+    case splitAtPlayhead
+    /// Delete or forward delete: the selected range (or the one under the playhead).
+    case deleteRange
 
     static func command(key: KeyEquivalent, characters: String, modifiers: EventModifiers) -> TransportCommand? {
         if modifiers.contains(.command) {
@@ -32,12 +40,16 @@ enum TransportCommand: Equatable {
         case .rightArrow: return shift ? .stepSeconds(1) : .stepFrames(1)
         case .home: return .goToStart
         case .end: return .goToEnd
+        case .escape: return shift ? nil : .clearMarks
+        case .delete, .deleteForward: return shift ? nil : .deleteRange
         default: break
         }
         switch characters.lowercased() {
         case "j": return .shuttleReverse
         case "k": return .stop
         case "l": return .shuttleForward
+        case "i": return .markIn
+        case "o": return .markOut
         default: return nil
         }
     }
@@ -50,6 +62,8 @@ enum TransportCommand: Equatable {
         case .rightArrow?: .rightArrow
         case .home?: .home
         case .end?: .end
+        case .delete?, .backspace?: .delete
+        case .deleteForward?: .deleteForward
         default: KeyEquivalent(event.charactersIgnoringModifiers?.first ?? "\0")
         }
         var modifiers: EventModifiers = []
@@ -91,6 +105,19 @@ struct EditorView: View {
             return editor.perform(command) ? .handled : .ignored
         }
         .onChange(of: editor.focusRequest) { isFocused = true }
+        .alert(
+            editor.replacementFailure.map { "Couldn’t Open “\($0.url.lastPathComponent)”" } ?? "",
+            isPresented: Binding(
+                get: { editor.replacementFailure != nil },
+                set: { if !$0 { editor.dismissReplacementFailure() } }
+            ),
+            presenting: editor.replacementFailure
+        ) { _ in
+            Button("Try Again") { editor.retry() }
+            Button("Keep Editing", role: .cancel) { editor.dismissReplacementFailure() }
+        } message: { failure in
+            Text(failure.message)
+        }
     }
 }
 
@@ -114,12 +141,13 @@ private struct ReadyEditorView: View {
             .frame(minHeight: 200)
             .contentShape(Rectangle())
             .onTapGesture { editor.requestFocus() }
+            .overlay(alignment: .top) { PreviewModeBanner() }
             Divider()
             TransportBar(media: media)
             Divider()
             if let content = editor.timelineContent {
                 TimelinePane(content: content)
-                    .frame(height: 158)
+                    .frame(height: 174)
             }
         }
     }
@@ -136,16 +164,32 @@ private struct TimelinePane: View {
             thumbnails: editor.thumbnails,
             waveform: editor.waveform,
             waveformLoaded: editor.waveformLoaded,
-            playheadFrame: player.currentFrame,
+            playheadFrame: editor.playheadSourceFrame,
             isPlaying: player.isPlaying,
             zoomRequest: editor.zoomRequest,
-            onCommand: { editor.perform($0) }
+            editState: TimelineEditState(
+                ranges: EditorModel.layout(of: editor.edit), selectedRangeID: editor.selectedRangeID,
+                markIn: editor.markIn, markOut: editor.markOut
+            ),
+            onCommand: { editor.perform($0) },
+            onSelectRange: { editor.selectRange($0) },
+            onRangeDrag: { drag in
+                switch drag {
+                case let .began(id, edge):
+                    editor.selectRange(id)
+                    editor.beginRangeDrag(edge, ofRange: id)
+                case let .moved(time):
+                    editor.dragRangeEdge(to: time)
+                case .ended:
+                    editor.endRangeDrag()
+                }
+            }
         ) { scrub in
             switch scrub {
             case .began:
                 player.beginScrubbing()
             case let .moved(frame):
-                player.scrub(toFrame: frame)
+                editor.scrub(toSourceFrame: frame)
             case .ended:
                 player.endScrubbing()
             }
@@ -159,17 +203,28 @@ private struct TransportBar: View {
 
     var body: some View {
         let player = editor.player
+        let rate = player.grid.rate
+        let sourceFrame = editor.playheadSourceFrame
         HStack(spacing: 14) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(MediaFormatting.timecode(frame: player.currentFrame, rate: player.grid.rate))
-                    .font(.system(.body, design: .monospaced))
-                    .accessibilityLabel("Playhead")
-                    .accessibilityValue(MediaFormatting.timecode(frame: player.currentFrame, rate: player.grid.rate))
-                    .help("Playhead (hours:minutes:seconds:frames)")
-                Text("/ " + MediaFormatting.timecode(frame: player.lastFrame, rate: player.grid.rate))
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .help("Last frame")
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(MediaFormatting.timecode(frame: sourceFrame, rate: rate))
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityLabel("Playhead")
+                        .accessibilityValue(MediaFormatting.timecode(frame: sourceFrame, rate: rate))
+                        .help("Playhead in the source (hours:minutes:seconds:frames)")
+                    Text("/ " + MediaFormatting.timecode(frame: editor.editBounds?.lastFrame ?? player.lastFrame, rate: rate))
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .help("Last frame")
+                }
+                if editor.activeTimeline != nil {
+                    Text("Edited " + MediaFormatting.timecode(frame: player.currentFrame, rate: rate)
+                        + " / " + MediaFormatting.timecode(frame: player.lastFrame, rate: rate))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .help("Position in the edited clip (kept ranges joined)")
+                }
             }
             .lineLimit(1)
             .fixedSize()
@@ -202,6 +257,11 @@ private struct TransportBar: View {
                 .accessibilityLabel("Playback speed \(rateLabel(player.rate))")
 
             Spacer(minLength: 8)
+
+            if media.info.audio != nil {
+                LevelMeterView(meter: editor.gainTap.meter, isActive: player.isPlaying)
+                    .frame(width: 90, height: 12)
+            }
 
             HStack(spacing: 4) {
                 Button("Zoom Out", systemImage: "minus.magnifyingglass") { editor.zoom(.zoomOut) }

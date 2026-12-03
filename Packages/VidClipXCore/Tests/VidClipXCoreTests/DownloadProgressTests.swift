@@ -74,6 +74,13 @@ import Testing
 }
 
 @Suite struct MediaFormattingTests {
+    @Test func formatsElapsedDurationWithMilliseconds() {
+        #expect(MediaFormatting.clock(2, includesMilliseconds: true) == "0:02.000")
+        #expect(MediaFormatting.clock(0.915, includesMilliseconds: true) == "0:00.915")
+        #expect(MediaFormatting.clock(3_723.125, includesMilliseconds: true) == "1:02:03.125")
+        #expect(MediaFormatting.clock(59.9996, includesMilliseconds: true) == "1:00.000")
+    }
+
     @Test func formatsClockDurations() {
         #expect(MediaFormatting.clock(0) == "0:00")
         #expect(MediaFormatting.clock(187.4) == "3:07")

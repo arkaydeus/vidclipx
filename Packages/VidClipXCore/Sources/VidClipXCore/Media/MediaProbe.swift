@@ -119,9 +119,17 @@ public struct MediaProbe: Sendable, Hashable, Codable {
         }
     }
 
+    /// Input options shared by probing, indexing and conversion. Only standalone media
+    /// demuxers are allowed. The MOV demuxer defaults to disabling external data references.
+    static let localInputOptions = [
+        "-protocol_whitelist", "file",
+        "-format_whitelist", "mov,matroska,webm,mp3,wav,aiff,caf,flac,ogg,aac,ac3,eac3,avi,asf,flv,mpegts,mpeg,mpegvideo,mxf,amr,au,ape,wv,tta,dsf",
+    ]
+
     /// `ffprobe` arguments that produce the JSON this type decodes.
     public static func arguments(for source: URL) -> [String] {
-        ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "--", source.path]
+        ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
+            + localInputOptions + ["--", source.path]
     }
 }
 
@@ -203,7 +211,7 @@ public struct MediaInfo: Sendable, Hashable, Codable {
         var duration = probe.format?.duration.flatMap { RationalTime(decimalSeconds: $0) }
         if duration == nil || duration == .zero, let videoStream,
            let ticks = videoStream.durationTS, let base = videoStream.timeBase.flatMap(Self.timeBase) {
-            duration = RationalTime(value: ticks * base.value, timescale: base.timescale)
+            duration = RationalTime(reducing: Int128(ticks) * Int128(base.value), over: Int128(base.timescale))
         }
         self.duration = duration.flatMap { $0 > .zero ? $0 : nil }
     }

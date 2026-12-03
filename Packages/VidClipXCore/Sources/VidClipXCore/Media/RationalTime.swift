@@ -31,6 +31,27 @@ public struct RationalTime: Sendable, Hashable, Codable, Comparable, CustomStrin
 
     public static let zero = RationalTime(value: 0, timescale: 1)
 
+    private enum CodingKeys: String, CodingKey {
+        case value, timescale
+    }
+
+    /// Decodes the positive timescale written by encode(to:) and reduces to lowest terms.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let value = try container.decode(Int64.self, forKey: .value)
+        let timescale = try container.decode(Int32.self, forKey: .timescale)
+        guard timescale > 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .timescale, in: container, debugDescription: "Timescale must be positive")
+        }
+        self.init(value: value, timescale: timescale)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(value, forKey: .value)
+        try container.encode(timescale, forKey: .timescale)
+    }
+
     public var cmTime: CMTime { CMTime(value: value, timescale: timescale) }
     public var seconds: Double { Double(value) / Double(timescale) }
     public var description: String { "\(value)/\(timescale)" }
@@ -74,18 +95,68 @@ public struct RationalTime: Sendable, Hashable, Codable, Comparable, CustomStrin
         while b != 0 { (a, b) = (b, a % b) }
         return a
     }
+
+    static func gcd(_ a: Int128, _ b: Int128) -> Int128 {
+        var (a, b) = (a < 0 ? -a : a, b < 0 ? -b : b)
+        while b != 0 { (a, b) = (b, a % b) }
+        return a
+    }
+
+    /// Exact when the reduced result fits `Int64 / Int32`; otherwise CoreMedia's rounding.
+    public static func + (lhs: RationalTime, rhs: RationalTime) -> RationalTime {
+        combine(lhs, rhs, sign: 1)
+    }
+
+    public static func - (lhs: RationalTime, rhs: RationalTime) -> RationalTime {
+        combine(lhs, rhs, sign: -1)
+    }
+
+    private static func combine(_ lhs: RationalTime, _ rhs: RationalTime, sign: Int128) -> RationalTime {
+        let numerator = Int128(lhs.value) * Int128(rhs.timescale) + sign * Int128(rhs.value) * Int128(lhs.timescale)
+        let denominator = Int128(lhs.timescale) * Int128(rhs.timescale)
+        if let exact = RationalTime(reducing: numerator, over: denominator) { return exact }
+        let approximate = sign > 0 ? CMTimeAdd(lhs.cmTime, rhs.cmTime) : CMTimeSubtract(lhs.cmTime, rhs.cmTime)
+        return RationalTime(approximate) ?? lhs
+    }
+
+    init?(reducing numerator: Int128, over denominator: Int128) {
+        let divisor = Self.gcd(numerator, denominator)
+        guard let value = Int64(exactly: numerator / divisor),
+              let timescale = Int32(exactly: denominator / divisor) else { return nil }
+        self.init(value: value, timescale: timescale)
+    }
+
+    /// `seconds` rounded to the nearest `1/timescale`. For durations typed by people (fades).
+    public init(seconds: Double, timescale: Int32) {
+        let value = (seconds * Double(timescale)).rounded()
+        self.init(value: value.isFinite ? Int64(clamping: Int(exactly: value) ?? (value > 0 ? .max : .min)) : 0, timescale: timescale)
+    }
 }
 
 /// A rational frame rate such as `30000/1001`, as ffprobe reports it.
 public struct FrameRate: Sendable, Hashable, Codable, CustomStringConvertible {
-    public var numerator: Int32
-    public var denominator: Int32
+    public private(set) var numerator: Int32
+    public private(set) var denominator: Int32
 
     public init?(numerator: Int32, denominator: Int32) {
         guard numerator > 0, denominator > 0 else { return nil }
         let divisor = Int32(RationalTime.gcd(Int64(numerator), Int64(denominator)))
         self.numerator = numerator / divisor
         self.denominator = denominator / divisor
+    }
+
+    private enum CodingKeys: String, CodingKey { case numerator, denominator }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let numerator = try container.decode(Int32.self, forKey: .numerator)
+        let denominator = try container.decode(Int32.self, forKey: .denominator)
+        guard let rate = FrameRate(numerator: numerator, denominator: denominator) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: container.codingPath, debugDescription: "Frame rate components must be positive"
+            ))
+        }
+        self = rate
     }
 
     /// Parses `"30000/1001"` or `"25"`. `nil` for `0/0` and other invalid rates.

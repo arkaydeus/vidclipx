@@ -181,9 +181,9 @@ import VidClipXCore
         #expect(fixture.model.media?.record.fingerprint != fingerprint)
         try FileManager.default.removeItem(at: file)
         fixture.model.open(file)
-        try await #require(fixture.eventually {
-            if case .failed = fixture.model.state { true } else { false }
-        })
+        try await #require(fixture.eventually { fixture.model.replacementFailure != nil })
+        #expect(fixture.model.isReady)
+        #expect(fixture.model.sourceURL?.lastPathComponent == file.lastPathComponent)
     }
 
     @Test func switchingAndClosingCancelWaveformBeforeContinuing() async throws {
@@ -253,6 +253,80 @@ import VidClipXCore
         #expect(failure.message.contains("Settings → Tools"))
     }
 
+    @Test func corruptOrCancelledReplacementPreservesTheEditAndHistory() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("original.mov"))
+        try await #require(fixture.eventually { editor.isReady })
+        editor.addRange(frames: 6, through: 33)
+        editor.setMasterGain(Decibels(6))
+        editor.undoManager.undo()
+        let edit = editor.edit
+        let item = editor.player.player.currentItem
+        let replacement = try fixture.file("replacement.mov")
+
+        fixture.ingest.failure = IngestError.noPlayableStreams
+        editor.open(replacement)
+        try await #require(fixture.eventually { editor.replacementFailure != nil })
+        #expect(editor.sourceURL?.lastPathComponent == "original.mov")
+        #expect(editor.player.player.currentItem === item)
+        #expect(editor.edit == edit)
+        #expect(editor.undoManager.canUndo && editor.undoManager.canRedo)
+
+        fixture.ingest.failure = nil
+        fixture.ingest.previewOverride = fixture.root.appending(path: "missing-preview.wav")
+        editor.retry()
+        try await #require(fixture.eventually { editor.replacementFailure != nil })
+        #expect(editor.player.player.currentItem === item)
+        #expect(editor.edit == edit)
+
+        fixture.ingest.previewOverride = nil
+        fixture.ingest.hold = true
+        editor.retry()
+        try await #require(fixture.eventually { fixture.ingest.calls == 4 })
+        editor.cancelOpening()
+        try await #require(fixture.eventually { editor.isReady && !editor.hasPendingTask })
+        #expect(editor.sourceURL?.lastPathComponent == "original.mov")
+        #expect(editor.player.player.currentItem === item)
+        #expect(editor.edit == edit)
+        editor.undoManager.redo()
+        #expect(editor.edit.masterGain == Decibels(6))
+    }
+
+    @Test func sourcePlaybackFailureRetainsTheEditAndUndoAcrossRetry() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("original.mov"))
+        try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
+        editor.addRange(frames: 4, through: 30)
+        let id = try #require(editor.selectedRangeID)
+        editor.setGain(Decibels(6), ofRange: id)
+        editor.setFade(.end, ofRange: id, to: RationalTime(value: 1, timescale: 10))
+        editor.setMasterGain(Decibels(3))
+        editor.undoManager.undo()
+        let edit = editor.edit
+        editor.seek(toSourceFrame: 20)
+        let item = try #require(editor.player.player.currentItem)
+        NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
+
+        guard case .failed = editor.state else {
+            Issue.record("Expected the playback failure to be visible")
+            return
+        }
+        #expect(!editor.player.isLoaded)
+        #expect(editor.edit == edit)
+        editor.retry()
+        try await #require(fixture.eventually { editor.isReady })
+        #expect(editor.edit == edit)
+        #expect(editor.playheadSourceFrame == 20)
+        editor.undoManager.redo()
+        #expect(editor.edit.masterGain == Decibels(3))
+        editor.undoManager.undo()
+        editor.undoManager.undo()
+        #expect(editor.edit.range(id: id)?.fadeOut == nil)
+        #expect(editor.edit.range(id: id)?.gain == Decibels(6))
+    }
+
     @Test func zoomRequestsOnlyApplyWithASource() async throws {
         let fixture = try EditorFixture()
         fixture.model.zoom(.zoomIn)
@@ -263,8 +337,8 @@ import VidClipXCore
         fixture.model.zoom(.zoomOut)
         #expect(fixture.model.zoomRequest == EditorModel.ZoomRequest(id: 2, action: .zoomOut))
         fixture.model.open(try fixture.file("another.mp4"))
-        #expect(fixture.model.zoomRequest == nil)
         try await #require(fixture.eventually { fixture.model.isReady })
+        #expect(fixture.model.zoomRequest == nil)
         fixture.model.close()
         #expect(fixture.model.state == .empty)
     }
@@ -338,6 +412,56 @@ import VidClipXCore
 }
 
 /// The real player on a synthetic file ingested with the managed tools.
+@MainActor
+@Suite struct PlayerStartTests {
+    @Test(arguments: [false, true])
+    func openingHomeAndReplaySeekToOrigin(edited: Bool) async throws {
+        var seekTimes: [CMTime] = []
+        let player = PlayerController { player, time, completion in
+            seekTimes.append(time)
+            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: completion)
+        }
+        let origin: Int64 = edited ? 0 : 2
+        let grid = FrameGrid(
+            rate: FrameRate("24")!, presentationTimes: [
+                RationalTime(value: origin, timescale: 2), RationalTime(value: origin + 1, timescale: 2),
+            ], videoEnd: RationalTime(value: origin + 2, timescale: 2)
+        )
+        let fixture = try EditorFixture()
+        let source = AVURLAsset(url: fixture.root.appending(path: "preview.wav"))
+        let asset: AVAsset
+        if edited {
+            let composition = AVMutableComposition()
+            let audio = try #require(try await source.loadTracks(withMediaType: .audio).first)
+            let track = try #require(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+            try track.insertTimeRange(try await audio.load(.timeRange), of: audio, at: .zero)
+            asset = composition
+        } else {
+            asset = source
+        }
+        player.load(AVPlayerItem(asset: asset), grid: grid, duration: grid.videoEnd)
+        #expect(seekTimes == [.zero])
+        player.goToEnd()
+        let interior = grid.seekTime(forFrame: 1).cmTime
+        try await #require(fixture.eventually { player.player.currentTime() == interior })
+        player.goToStart()
+        try await #require(fixture.eventually { player.player.currentTime() == .zero })
+        #expect(seekTimes.last == .zero)
+        player.seek(toFrame: 0)
+        let firstFrameInterior = grid.seekTime(forFrame: 0).cmTime
+        try await #require(fixture.eventually { player.player.currentTime() == firstFrameInterior })
+        #expect(seekTimes.last == firstFrameInterior)
+
+        player.goToEnd()
+        try await #require(fixture.eventually { player.player.currentTime() == interior })
+        let attempts = seekTimes.count
+        player.togglePlayPause() // Replay at the endpoint.
+        try await #require(fixture.eventually { seekTimes.count > attempts })
+        #expect(seekTimes[attempts] == .zero)
+        player.stop()
+    }
+}
+
 @MainActor
 @Suite(.enabled(if: AppMediaTools.paths != nil, "Managed ffmpeg/ffprobe are not installed"))
 struct PlayerControllerTests {
@@ -532,6 +656,40 @@ struct PlayerControllerTests {
         #expect(abs(thumbnails.aspectRatio - 9.0 / 16) < 0.001)
     }
 
+    @Test func thumbnailUpdatesRunOnMainAndUseLeastRecentlyUsedEviction() async throws {
+        let fixture = try EditorFixture()
+        let media = try FakeIngest.media(for: fixture.file("tiles.mov"), root: fixture.root)
+        let gate = ThumbnailGate()
+        let provider = ThumbnailProvider(media: media, memoryLimit: 2, concurrency: 1) { try await gate.image($0) }
+        var updates = 0
+        provider.onUpdate = {
+            #expect(Thread.isMainThread)
+            updates += 1
+        }
+        for frame: Int64 in 0...1 {
+            #expect(provider.image(forFrame: frame) == nil)
+            try await #require(fixture.eventually { gate.started.withLock { $0.contains(frame) } })
+            await gate.release(frame)
+            try await #require(fixture.eventually { updates == Int(frame + 1) })
+        }
+        #expect(provider.image(forFrame: 0) != nil) // Touch frame 0 to keep it.
+        #expect(provider.image(forFrame: 2) == nil)
+        try await #require(fixture.eventually { gate.started.withLock { $0.contains(2) } })
+        await gate.release(2)
+        try await #require(fixture.eventually { updates == 3 })
+        #expect(provider.placeholder(forFrame: 1) === provider.image(forFrame: 0))
+        #expect(provider.image(forFrame: 1) == nil) // Frame 1 was evicted.
+
+        try await #require(fixture.eventually { gate.started.withLock { $0.last == 1 && $0.count == 4 } })
+        #expect(provider.image(forFrame: 3) == nil)
+        provider.stop()
+        await gate.release(1)
+        try await #require(fixture.eventually { gate.cancelled.withLock { $0 == [1] } })
+        #expect(updates == 3)
+        #expect(gate.started.withLock { !$0.contains(3) })
+        #expect(provider.image(forFrame: 1) == nil)
+    }
+
     @Test func filmstripLimitsConcurrentCallsPrioritizesNewTilesAndEvictsOldImages() async throws {
         let fixture = try EditorFixture()
         let media = try FakeIngest.media(for: fixture.file("tiles.mov"), root: fixture.root)
@@ -565,12 +723,17 @@ struct PlayerControllerTests {
 
 private actor ThumbnailGate {
     nonisolated let started = Mutex<[Int64]>([])
+    nonisolated let cancelled = Mutex<[Int64]>([])
     private var pending: [Int64: CheckedContinuation<Void, Never>] = [:]
 
     func image(_ frame: Int64) async throws -> CGImage {
         await withCheckedContinuation {
             pending[frame] = $0
             started.withLock { $0.append(frame) }
+        }
+        if Task.isCancelled {
+            cancelled.withLock { $0.append(frame) }
+            throw CancellationError()
         }
         let context = try #require(CGContext(
             data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
@@ -589,6 +752,7 @@ final class EditorFixture {
     let root: URL
     let suite = "VidClipXTests.editor.\(UUID().uuidString)"
     let recents: RecentFilesModel
+    let editingSettings: EditingSettingsModel
     fileprivate let ingest = FakeIngest()
     let model: EditorModel
 
@@ -601,10 +765,12 @@ final class EditorFixture {
         root = FileManager.default.temporaryDirectory.appending(path: "vidclipx-editor-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         recents = RecentFilesModel(defaults: UserDefaults(suiteName: suite)!)
+        editingSettings = EditingSettingsModel(defaults: UserDefaults(suiteName: suite)!)
         let ingest = ingest
         let root = root
         model = EditorModel(
             recents: recents,
+            editingSettings: editingSettings,
             loadWaveform: loadWaveform,
             makeIngest: {
                 guard toolsReady else { return nil }
@@ -655,6 +821,7 @@ private final class FakeIngest: Sendable {
         var holdCleanup = false
         var succeedAfterCancellation = false
         var failure: IngestError?
+        var previewOverride: URL?
         var progress: [IngestProgress] = []
     }
 
@@ -677,6 +844,10 @@ private final class FakeIngest: Sendable {
     var failure: IngestError? {
         get { state.withLock { $0.failure } }
         set { state.withLock { $0.failure = newValue } }
+    }
+    var previewOverride: URL? {
+        get { state.withLock { $0.previewOverride } }
+        set { state.withLock { $0.previewOverride = newValue } }
     }
     var progress: [IngestProgress] {
         get { state.withLock { $0.progress } }
@@ -710,7 +881,9 @@ private final class FakeIngest: Sendable {
             }
         }
         if let failure { throw failure }
-        return try Self.media(for: url, root: root)
+        var media = try Self.media(for: url, root: root)
+        if let previewOverride { media.previewURL = previewOverride }
+        return media
     }
 
     static func media(for url: URL, root: URL) throws -> IngestedMedia {
@@ -740,7 +913,7 @@ private final class FakeIngest: Sendable {
     }
 }
 
-private enum AppMediaTools {
+enum AppMediaTools {
     static let paths: ToolPaths? = {
         guard let manifest = try? ToolManifest.bundled() else { return nil }
         func path(_ id: ToolID) -> URL {

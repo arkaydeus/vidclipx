@@ -12,6 +12,27 @@ import Testing
         #expect(RationalTime(value: 3, timescale: -4) == RationalTime(value: -3, timescale: 4))
     }
 
+    @Test(arguments: [
+        #"{"value":-9223372036854775808,"timescale":-1}"#,
+        #"{"value":1,"timescale":-2147483648}"#,
+        #"{"value":3,"timescale":0}"#,
+    ])
+    func rejectsMalformedEncodedTimes(json: String) {
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(RationalTime.self, from: Data(json.utf8))
+        }
+    }
+
+    @Test func decodingFrameRatesValidatesAndReduces() throws {
+        let decoder = JSONDecoder()
+        for components in [(24, 0), (0, 1), (-1, 1), (24, -2)] {
+            let json = #"{"numerator":\#(components.0),"denominator":\#(components.1)}"#
+            #expect(throws: DecodingError.self) { try decoder.decode(FrameRate.self, from: Data(json.utf8)) }
+        }
+        let json = Data(#"{"numerator":48,"denominator":2}"#.utf8)
+        #expect(try decoder.decode(FrameRate.self, from: json) == FrameRate("24"))
+    }
+
     @Test func comparesExactlyWithoutFloatingPoint() {
         let a = RationalTime(value: 1001, timescale: 30000)
         let b = RationalTime(value: 1, timescale: 30)
@@ -114,7 +135,17 @@ import Testing
     }
 }
 
+
 @Suite struct MediaProbeTests {
+    @Test func streamDurationReducesBeforeCheckingForOverflow() {
+        var stream = MediaProbe.Stream(index: 0, codecType: "video", codecName: "h264", timeBase: "2/3")
+        stream.durationTS = .max
+        #expect(MediaInfo(probe: MediaProbe(streams: [stream], format: nil)).duration == nil)
+        stream.durationTS = Int64.max - 1 // Divisible by three.
+        let reduced = RationalTime(value: ((Int64.max - 1) / 3) * 2, timescale: 1)
+        #expect(MediaInfo(probe: MediaProbe(streams: [stream], format: nil)).duration == reduced)
+    }
+
     static let vp9WebM = """
     {"streams":[
       {"index":0,"codec_name":"vp9","codec_type":"video","codec_tag_string":"[0][0][0][0]","profile":"Profile 0",
@@ -407,6 +438,16 @@ import Testing
 }
 
 @Suite struct WaveformPeaksTests {
+    @Test func sparseTimestampsAndOverflowDeclineWithoutAllocatingTheGap() {
+        for timestamp in [1_000_000_000, Int.max] {
+            var accumulator = PeakAccumulator(samplesPerPeak: 4, channels: 1)
+            accumulator.add([0.5])
+            accumulator.add([1], startingAt: timestamp)
+            #expect(accumulator.exceededCapacity)
+            #expect(accumulator.peaks == [128])
+        }
+    }
+
     @Test func preservesGapsAndMergesBuffersSharingABucket() {
         var peaks = PeakAccumulator(samplesPerPeak: 2, channels: 1)
         peaks.add([0.5, 0.5, 1], startingAt: 4)

@@ -6,11 +6,14 @@ import VidClipXCore
 struct LibrarySidebarView: View {
     @Environment(LibraryModel.self) private var library
     @Environment(DownloadModel.self) private var downloads
+    @Environment(EditorModel.self) private var editor
 
     var body: some View {
-        @Bindable var library = library
-
-        List(selection: $library.selection) {
+        List(selection: Binding(get: { library.selection }, set: { selection in
+            guard selection != library.selection else { return }
+            library.selection = selection
+            library.openSelection(selection, in: editor)
+        })) {
             if let active = downloads.activeDownload {
                 Section("Downloading") {
                     ActiveDownloadRow(
