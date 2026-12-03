@@ -7,6 +7,17 @@ area they cover. Record anything that fails in an issue, or in
 
 Start the app with `mise run run`. Tools must be ready (first-run Tools sheet).
 
+## Toolbar insets
+
+- [ ] On macOS 15, confirm the empty URL field has a visible rounded border.
+- [ ] On macOS 26 or later, capture the empty URL row. Compare the gap from the capsule's
+      leading edge to the placeholder with the gap from Download to its trailing edge. The
+      gaps should look even, with a single outline around the capsule.
+- [ ] On macOS 26 or later, open a synthetic clip and start an H.264 re-encode. Capture the
+      toolbar during and after the export at the same window size. Compare the leading gaps
+      from the capsule edge to the spinner and to Reveal in Finder. Check that Cancel and
+      Dismiss have the same gap before Export in their respective states.
+
 ## Automated live check (optional)
 
 `cd Packages/VidClipXCore && VIDCLIPX_NETWORK_TESTS=1 swift test --filter LiveDownloadNetworkTests`

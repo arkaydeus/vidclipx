@@ -280,9 +280,6 @@ struct ExportToolbarView: View {
     /// Space between custom toolbar content (the export progress, the URL field) and the ends
     /// of its Liquid Glass capsule, so nothing touches the rounded edges.
     static let capsuleInset: CGFloat = 10
-    /// The inset a standard toolbar button (Reveal in Finder, Download) already draws around
-    /// its content, so padding beside one is reduced by this much to keep insets even.
-    static let toolbarButtonInset: CGFloat = 5
 
     @Environment(ExportModel.self) private var export
 
@@ -320,8 +317,8 @@ struct ExportToolbarView: View {
                         .buttonStyle(.borderless)
                         .help("Hide the export status")
                 }
-                // Reveal in Finder is a standard toolbar button that already sits at the running
-                // status's inset from the capsule's end; only Dismiss needs the gap before Export.
+                // On macOS 27, the rendered leading gaps for Reveal in Finder and the running
+                // spinner were within 1 px. Keep the trailing gap before Export for Dismiss.
                 .padding(.trailing, Self.capsuleInset)
             }
             Button("Export", systemImage: "square.and.arrow.up") { export.showSheet() }

@@ -153,15 +153,15 @@ struct MainWindowView: View {
 }
 
 private struct URLField: View {
+    /// Allowance for the Download button's own trailing inset in the URL capsule.
+    private static let downloadButtonInset: CGFloat = 5
+
     @Binding var text: String
     let onSubmit: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            // Plain: the toolbar's Liquid Glass capsule is the field's background, so a rounded
-            // bezel would only add a second, misaligned edge.
-            TextField("Paste a video URL", text: $text)
-                .textFieldStyle(.plain)
+            styledTextField
                 .frame(minWidth: 260, idealWidth: 420, maxWidth: 520)
                 .onSubmit(onSubmit)
             Button("Download", systemImage: "arrow.down.circle", action: onSubmit)
@@ -169,10 +169,19 @@ private struct URLField: View {
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .help("Fetch the video’s details and choose a quality")
         }
-        // Even insets from the capsule's rounded ends, matching the export status. Download is a
-        // standard toolbar button with some inset of its own, so it gets less padding.
+        // Account for the Download button's inset when balancing the gaps at the capsule ends.
         .padding(.leading, ExportToolbarView.capsuleInset)
-        .padding(.trailing, ExportToolbarView.capsuleInset - ExportToolbarView.toolbarButtonInset)
+        .padding(.trailing, ExportToolbarView.capsuleInset - Self.downloadButtonInset)
+    }
+
+    @ViewBuilder private var styledTextField: some View {
+        let field = TextField("Paste a video URL", text: $text)
+        if #available(macOS 26, *) {
+            // The Liquid Glass capsule supplies the field's visible boundary.
+            field.textFieldStyle(.plain)
+        } else {
+            field.textFieldStyle(.roundedBorder)
+        }
     }
 }
 
