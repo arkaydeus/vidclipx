@@ -65,6 +65,11 @@ struct VidClipXApp: App {
                     delegate.export = export
                     delegate.projects = projects
                 }
+                // Finder opens normally arrive through the delegate; SwiftUI may deliver them
+                // here instead. Opening the same file twice changes nothing.
+                .onOpenURL { url in
+                    if url.isFileURL { projects.open([url]) }
+                }
                 .task {
                     let folder = settings.libraryFolder
                     await Task.detached(priority: .utility) { Downloader.removeStaleDownloads(in: folder) }.value

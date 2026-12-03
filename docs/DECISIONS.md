@@ -465,7 +465,9 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
   `App/Resources/Info.plist`, with a document type that makes VidClipX its owner, so Finder shows
   and opens `.vidclipx` files with it. `project.yml` is unchanged. Because VidClipX isn't a
   document app (SPEC §12), the app delegate's `application(_:open:)` receives the files and
-  holds them until the window's models are ready (a launch by double-click).
+  holds them until the window's models are ready (a launch by double-click). The window also
+  handles `onOpenURL`, in case SwiftUI delivers the files there; opening the same file twice
+  changes nothing.
 - The default export preset is saved as its own Settings value; a saved project's `export`
   restores the choices made for that source exactly, including a mode the source can't use
   (the sheet still shows H.264 for it).
