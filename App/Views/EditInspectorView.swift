@@ -153,7 +153,6 @@ private struct RangeDetailSection: View {
 
 private struct AudioSection: View {
     @Environment(EditorModel.self) private var editor
-    @Environment(EditingSettingsModel.self) private var settings
     @Environment(\.openSettings) private var openSettings
     @AppStorage(SettingsView.tabKey) private var settingsTab = SettingsView.Tab.downloads
 
@@ -166,7 +165,8 @@ private struct AudioSection: View {
             }
             LabeledContent("Edge fades") {
                 HStack {
-                    Text("\(settings.defaultFadeMilliseconds) ms")
+                    // The edit's own default: Settings, or the value a restored project was saved with.
+                    Text("\(Int((editor.edit.defaultFade.seconds * 1000).rounded())) ms")
                         .monospacedDigit()
                     Button("Change…") {
                         settingsTab = .editing

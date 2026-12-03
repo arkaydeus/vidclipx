@@ -4,19 +4,23 @@ import Observation
 import UniformTypeIdentifiers
 import VidClipXCore
 
-/// File → Open Recent. Paths persist in user defaults, newest first.
+/// File → Open Recent (media files) and the Library's recent projects. Paths persist in user
+/// defaults, newest first.
 @MainActor
 @Observable
 final class RecentFilesModel {
     static let defaultsKey = "RecentFiles"
+    static let projectsKey = "RecentProjects"
     static let limit = 10
 
     private(set) var urls: [URL]
     private let defaults: UserDefaults
+    private let key: String
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, key: String = RecentFilesModel.defaultsKey) {
         self.defaults = defaults
-        urls = (defaults.stringArray(forKey: Self.defaultsKey) ?? []).map { URL(filePath: $0) }
+        self.key = key
+        urls = (defaults.stringArray(forKey: key) ?? []).map { URL(filePath: $0) }
     }
 
     func note(_ url: URL) {
@@ -39,8 +43,21 @@ final class RecentFilesModel {
     }
 
     private func save() {
-        defaults.set(urls.map(\.path), forKey: Self.defaultsKey)
+        defaults.set(urls.map(\.path), forKey: key)
     }
+}
+
+/// Restores and autosaves the edit of each source (spec §4.8, §12): the project model.
+@MainActor
+protocol EditorSessionDelegate: AnyObject {
+    /// The open source is about to be replaced or closed; save anything pending for it.
+    func editorWillReplaceSource(_ editor: EditorModel)
+    /// The saved edit for a source that just opened, or nil to start a new edit.
+    func editor(_ editor: EditorModel, restoredEditFor media: IngestedMedia) -> EditModel?
+    /// A source finished opening, with its restored (or new) edit in place.
+    func editorDidOpenSource(_ editor: EditorModel)
+    /// The edit changed.
+    func editorEditDidChange(_ editor: EditorModel)
 }
 
 /// The editor's open source (spec §4.2–4.4). One source is open at a time: opening another
@@ -132,6 +149,8 @@ final class EditorModel {
 
     let player: PlayerController
     let recents: RecentFilesModel
+    /// Restores saved edits when a source opens and autosaves changes.
+    @ObservationIgnored weak var session: (any EditorSessionDelegate)?
     private let makeIngest: @MainActor () -> Ingest?
     private let loadWaveform: @Sendable (IngestedMedia) async throws -> WaveformPeaks?
     private var task: Task<Void, Never>?
@@ -215,6 +234,7 @@ final class EditorModel {
         }
 
         replacementFailure = nil
+        session?.editorWillReplaceSource(self)
         if case .ready = state {
             retainedState = state
         } else if case .failed = state, playbackRecovery != nil {
@@ -305,6 +325,7 @@ final class EditorModel {
     func dismissReplacementFailure() { replacementFailure = nil }
 
     func close() {
+        session?.editorWillReplaceSource(self)
         task?.cancel()
         retainedState = nil
         replacementFailure = nil
@@ -478,6 +499,11 @@ final class EditorModel {
     private func show(_ media: IngestedMedia, builder: EditedPreviewBuilder, recoveringAt frame: Int64?) {
         state = .ready(media)
         prepareEditing(for: media, builder: builder, preservingEdit: frame != nil)
+        // A playback recovery keeps the edit in memory; otherwise restore the saved one.
+        if frame == nil, let editBounds, let restored = session?.editor(self, restoredEditFor: media) {
+            edit = restored.normalized(in: editBounds)
+        }
+        if frame == nil { session?.editorDidOpenSource(self) }
         loadSourcePreview(startFrame: frame, rate: 0) { [weak self] in self?.recents.note(media.source) }
         timelineContent = TimelineContent(media: media, lastFrame: player.lastFrame)
         thumbnails = ThumbnailProvider(media: media)

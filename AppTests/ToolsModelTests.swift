@@ -125,6 +125,90 @@ import VidClipXCore
         #expect(fixture.fetcher.downloads(from: url) == 0)
     }
 
+    // MARK: yt-dlp version override (spec §3)
+
+    @Test func aCustomYtDlpIsVerifiedInstalledUsedAndKeptAcrossLaunches() async throws {
+        let fixture = try Fixture()
+        let pinned = try await fixture.installAll()
+        let model = fixture.model()
+        await model.refresh()
+        #expect(model.paths == pinned)
+        #expect(model.customYtDlp == nil)
+        #expect(model.bundledYtDlp?.version == "1.0")
+
+        await model.installCustomYtDlp(version: " \(Fixture.customVersion) ")
+        #expect(model.customVersionState == .idle)
+        let custom = try #require(model.customYtDlp)
+        #expect(custom.version == Fixture.customVersion)
+        #expect(custom.url == YtDlpRelease.releaseURL(version: Fixture.customVersion, file: YtDlpRelease.assetName))
+        #expect(custom.sha256 == Checksum.sha256(of: fixture.customPayload))
+        let customPath = fixture.root.appending(path: "yt-dlp/\(Fixture.customVersion)/yt-dlp")
+        #expect(model.paths?.ytDlp.path == customPath.path)
+        #expect(try Data(contentsOf: customPath) == fixture.customPayload)
+        // The other tools, and the pinned yt-dlp on disk, are untouched.
+        #expect(model.paths?.ffmpeg == pinned.ffmpeg)
+        #expect(FileManager.default.fileExists(atPath: pinned.ytDlp.path))
+
+        // A relaunch keeps using the custom version, without fetching the checksums again.
+        let sums = YtDlpRelease.releaseURL(version: Fixture.customVersion, file: "SHA2-256SUMS")
+        let relaunched = fixture.model()
+        await relaunched.refresh()
+        #expect(relaunched.customYtDlp?.version == Fixture.customVersion)
+        #expect(relaunched.paths?.ytDlp.path == customPath.path)
+        #expect(fixture.fetcher.dataRequests(from: sums) == 1)
+
+        // Restore Default goes back to the bundled pin.
+        await relaunched.restoreDefaultYtDlp()
+        #expect(relaunched.customYtDlp == nil)
+        #expect(relaunched.paths == pinned)
+        let afterRestore = fixture.model()
+        await afterRestore.refresh()
+        #expect(afterRestore.paths == pinned)
+        #expect(afterRestore.customYtDlp == nil)
+    }
+
+    @Test func enteringTheBundledVersionRestoresTheDefault() async throws {
+        let fixture = try Fixture()
+        let pinned = try await fixture.installAll()
+        let model = fixture.model()
+        await model.refresh()
+        await model.installCustomYtDlp(version: Fixture.customVersion)
+        #expect(model.customYtDlp != nil)
+        await model.installCustomYtDlp(version: "1.0")
+        #expect(model.customYtDlp == nil)
+        #expect(model.paths == pinned)
+    }
+
+    @Test func aCustomYtDlpThatFailsVerificationKeepsTheCurrentVersion() async throws {
+        let fixture = try Fixture(customChecksum: String(repeating: "a", count: 64))
+        let pinned = try await fixture.installAll()
+        let model = fixture.model()
+        await model.refresh()
+
+        await model.installCustomYtDlp(version: Fixture.customVersion)
+        guard case let .failed(message) = model.customVersionState else {
+            Issue.record("Expected a verification failure, got \(model.customVersionState)")
+            return
+        }
+        #expect(message.contains("failed verification"))
+        #expect(model.customYtDlp == nil)
+        #expect(model.paths == pinned)
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "yt-dlp/\(Fixture.customVersion)").path))
+
+        // Versions that aren't yt-dlp release names, or releases without the macOS asset, are refused.
+        await model.installCustomYtDlp(version: "latest")
+        #expect(model.customVersionState == .failed(YtDlpRelease.ResolveError.invalidVersion("latest").description))
+        await model.installCustomYtDlp(version: "2026.01.01")
+        guard case let .failed(missing) = model.customVersionState else {
+            Issue.record("Expected a missing release, got \(model.customVersionState)")
+            return
+        }
+        #expect(missing.contains("wasn’t found"))
+        model.dismissCustomVersionError()
+        #expect(model.customVersionState == .idle)
+        #expect(model.paths == pinned)
+    }
+
     private func eventually(_ condition: () -> Bool) async throws -> Bool {
         let deadline = ContinuousClock.now + .seconds(4)
         while ContinuousClock.now < deadline {
@@ -141,13 +225,24 @@ private extension ToolsModel {
 }
 
 private final class Fixture {
+    static let customVersion = "2026.12.01"
+
     let root: URL
     let manifest: ToolManifest
     let fetcher: FixtureFetcher
     let corruption = Data("#!/bin/sh\necho modified\n".utf8)
+    let customPayload = Data("#!/bin/sh\necho custom yt-dlp\n".utf8)
+    let suite = "VidClipXTests.tools.\(UUID().uuidString)"
 
-    init() throws {
+    /// `customChecksum` is what the custom release's SHA2-256SUMS lists for `yt-dlp_macos`.
+    init(customChecksum: String? = nil) throws {
         var payloads: [URL: Data] = [:]
+        let sums = """
+            \(String(repeating: "0", count: 64))  yt-dlp
+            \(customChecksum ?? Checksum.sha256(of: customPayload))  yt-dlp_macos
+            """
+        payloads[YtDlpRelease.releaseURL(version: Self.customVersion, file: "SHA2-256SUMS")] = Data(sums.utf8)
+        payloads[YtDlpRelease.releaseURL(version: Self.customVersion, file: YtDlpRelease.assetName)] = customPayload
         let specs = ToolID.allCases.map { id in
             let url = URL(string: "https://example.invalid/\(id.rawValue)")!
             let payload = Data("#!/bin/sh\necho \(id.rawValue)\n".utf8)
@@ -164,7 +259,11 @@ private final class Fixture {
 
     @MainActor
     func model(loadManifest: (() throws -> ToolManifest)? = nil) -> ToolsModel {
-        ToolsModel(root: root, fetcher: fetcher, loadManifest: loadManifest ?? { self.manifest })
+        // Never the app's own defaults: a yt-dlp override saved there would leak in.
+        ToolsModel(
+            root: root, fetcher: fetcher, defaults: UserDefaults(suiteName: suite)!,
+            loadManifest: loadManifest ?? { self.manifest }
+        )
     }
 
     func installAll() async throws -> ToolPaths {
@@ -173,7 +272,10 @@ private final class Fixture {
 
     func tamper(with executable: URL) throws { try corruption.write(to: executable) }
 
-    deinit { try? FileManager.default.removeItem(at: root) }
+    deinit {
+        try? FileManager.default.removeItem(at: root)
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
 }
 
 private final class FixtureFetcher: FileFetcher {
@@ -181,6 +283,7 @@ private final class FixtureFetcher: FileFetcher {
 
     private struct State {
         var downloads: [URL: Int] = [:]
+        var dataRequests: [URL: Int] = [:]
         var progress: [URL: Progress] = [:]
         var failing: Set<URL> = []
         var paused: Set<URL> = []
@@ -201,6 +304,8 @@ private final class FixtureFetcher: FileFetcher {
 
     func downloads(from url: URL) -> Int { state.withLock { $0.downloads[url, default: 0] } }
 
+    func dataRequests(from url: URL) -> Int { state.withLock { $0.dataRequests[url, default: 0] } }
+
     func emitProgress(for url: URL, bytes: Int64, expected: Int64) {
         let progress = state.withLock { $0.progress[url] }
         progress?(bytes, expected)
@@ -220,6 +325,7 @@ private final class FixtureFetcher: FileFetcher {
     }
 
     func data(from url: URL) async throws -> Data {
+        state.withLock { $0.dataRequests[url, default: 0] += 1 }
         guard let payload = payloads[url] else { throw FileFetcherError.httpStatus(404, url) }
         return payload
     }

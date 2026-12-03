@@ -9,6 +9,7 @@ struct MainWindowView: View {
     @Environment(LibraryModel.self) private var library
     @Environment(EditorModel.self) private var editor
     @Environment(ExportModel.self) private var export
+    @Environment(ProjectModel.self) private var projects
     @State private var urlText = ""
     @State private var isDropTargeted = false
     @AppStorage("ShowsInspector") private var showsInspector = true
@@ -33,7 +34,7 @@ struct MainWindowView: View {
                 } message: { fallback in
                     Text(fallbackMessage(fallback))
                 }
-                .navigationTitle(editor.sourceURL?.lastPathComponent ?? "VidClipX")
+                .navigationTitle(projects.windowTitle)
                 .inspector(isPresented: $showsInspector) {
                     InspectorView()
                         .inspectorColumnWidth(min: 220, ideal: 260, max: 360)
@@ -50,6 +51,26 @@ struct MainWindowView: View {
                     Button("OK") { export.failure = nil }
                 } message: { failure in
                     Text([failure.message, failure.details].compactMap { $0 }.joined(separator: "\n\n"))
+                }
+                .alert(
+                    "Locate the source file?",
+                    isPresented: Binding(get: { projects.relinkRequest != nil }, set: { if !$0 { projects.cancelRelink() } }),
+                    presenting: projects.relinkRequest
+                ) { _ in
+                    Button("Locate…") { projects.locateSource() }
+                        .keyboardShortcut(.defaultAction)
+                    Button("Cancel", role: .cancel) { projects.cancelRelink() }
+                } message: { request in
+                    Text(request.message)
+                }
+                .alert(
+                    projects.failure?.title ?? "",
+                    isPresented: Binding(get: { projects.failure != nil }, set: { if !$0 { projects.failure = nil } }),
+                    presenting: projects.failure
+                ) { _ in
+                    Button("OK") { projects.failure = nil }
+                } message: { failure in
+                    Text(failure.message)
                 }
         }
         .toolbar {
@@ -76,8 +97,8 @@ struct MainWindowView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            // A file opens in the editor; a web link starts a download.
-            if editor.openDroppedFile(in: urls) { return true }
+            // A project or media file opens; a web link starts a download.
+            if projects.open(urls) { return true }
             guard let url = urls.lazy.compactMap({ DownloadURL.parse($0.absoluteString) }).first else { return false }
             downloads.request(url)
             return true

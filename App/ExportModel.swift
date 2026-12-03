@@ -63,13 +63,18 @@ final class ExportModel {
     ) -> ExportEngine.Destination?
 
     private(set) var phase: Phase = .idle
-    /// The sheet's choices. They persist while the app runs and start at the default preset
-    /// (Passthrough, or H.264 for sources that can't use it).
-    var options = ExportOptions.default {
-        didSet { if options.mode != oldValue.mode { preferredMode = options.mode } }
+    /// The sheet's choices for the open source. A source starts at the default preset from
+    /// Settings (Passthrough, or H.264 for sources that can't use it) or at its saved choices.
+    var options: ExportOptions {
+        didSet {
+            if options.mode != oldValue.mode { preferredMode = options.mode }
+            if options != oldValue { onOptionsChange?() }
+        }
     }
     /// The last mode chosen, kept while a source that can't use it shows another.
-    private var preferredMode = ExportOptions.default.mode
+    private var preferredMode: ExportMode
+    /// Called when the choices change, so they are autosaved with the source's edit.
+    @ObservationIgnored var onOptionsChange: (() -> Void)?
     private(set) var request: Request?
     var failure: Failure?
     /// Shown when a passthrough export can't be made accurately.
@@ -80,14 +85,21 @@ final class ExportModel {
     private let makeRun: @MainActor () -> Run?
     private let chooseDestination: ChooseDestination
     private let reveal: @MainActor (URL) -> Void
+    /// The default preset from Settings → Export.
+    private let defaultOptions: @MainActor () -> ExportOptions
     private var task: Task<Void, Never>?
     private var isTerminating = false
 
     init(
         editor: EditorModel, library: LibraryModel, makeRun: @escaping @MainActor () -> Run?,
+        defaultOptions: @escaping @MainActor () -> ExportOptions = { .default },
         chooseDestination: @escaping ChooseDestination = ExportModel.runSavePanel,
         reveal: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     ) {
+        let initial = defaultOptions()
+        options = initial
+        preferredMode = initial.mode
+        self.defaultOptions = defaultOptions
         self.editor = editor
         self.library = library
         self.makeRun = makeRun
@@ -160,6 +172,20 @@ final class ExportModel {
     }
 
     func dismissSheet() { request = nil }
+
+    /// A source opened: its saved choices, or the default preset from Settings.
+    func restoreOptions(_ saved: ExportOptions?) {
+        options = saved ?? defaultOptions()
+        preferredMode = options.mode
+    }
+
+    /// The choices to save with the source: the preferred mode, even while a source that can't
+    /// use it shows another.
+    var optionsToSave: ExportOptions {
+        var saved = options
+        saved.mode = preferredMode
+        return saved
+    }
 
     func setTargetBitrate(megabits: Double) {
         guard !megabits.isNaN else { return }

@@ -162,6 +162,15 @@ extension EditorModel {
         editDidChange()
     }
 
+    /// Replaces the whole edit (opening a project for the source that is already open), as one
+    /// undoable step.
+    func replaceEdit(with replacement: EditModel, actionName: String) {
+        guard let editBounds else { return }
+        apply(actionName) { $0 = replacement.normalized(in: editBounds) }
+        if let id = selectedRangeID, edit.range(id: id) == nil { selectedRangeID = nil }
+        clearMarks()
+    }
+
     // MARK: Undo
 
     /// Gives the editor the window's undo manager, so Edit → Undo and ⌘Z reach its edits.
@@ -215,8 +224,8 @@ extension EditorModel {
         continuousEditSnapshot = nil
         let previous = edit
         var restored = snapshot.normalized(in: editBounds)
-        // The default fade follows Settings, not the undo history.
-        restored.setDefaultFade(editingSettings.defaultFade)
+        // The default fade follows Settings (or the restored project), not the undo history.
+        restored.setDefaultFade(edit.defaultFade)
         edit = restored
         registerUndo(restoring: previous, actionName: actionName)
         if let id = selectedRangeID, edit.range(id: id) == nil { selectedRangeID = nil }
@@ -242,6 +251,7 @@ extension EditorModel {
     /// once; new range timing rebuilds the composition (after a drag ends).
     func editDidChange() {
         guard isReady else { return }
+        session?.editorEditDidChange(self)
         if previewMode == .edited, edit.isEmpty {
             previewMode = .source
             reloadPreview()
