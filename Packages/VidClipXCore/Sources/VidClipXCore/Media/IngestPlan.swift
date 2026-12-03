@@ -136,6 +136,8 @@ public enum IngestPlanner {
 public struct FFmpegProgress: Sendable, Hashable {
     /// How far ffmpeg has written, in microseconds of output.
     public private(set) var outTimeMicroseconds: Int64?
+    /// Encoding speed as a multiple of real time (`speed=2.5x`), when ffmpeg knows it.
+    public private(set) var speed: Double?
     public private(set) var isFinished = false
 
     public init() {}
@@ -151,6 +153,10 @@ public struct FFmpegProgress: Sendable, Hashable {
             // Despite its name, ffmpeg's out_time_ms is also in microseconds.
             guard let microseconds = Int64(value), microseconds >= 0 else { return false }
             outTimeMicroseconds = microseconds
+            return true
+        case "speed":
+            guard value.hasSuffix("x"), let speed = Double(value.dropLast()), speed.isFinite, speed > 0 else { return false }
+            self.speed = speed
             return true
         case "progress":
             if value == "end" {
