@@ -41,10 +41,10 @@ Source/Edited toggle previews the whole file or only the kept ranges joined.
 Export (toolbar, or File → Export…, ⌘E) joins the kept ranges into one file and always reads the
 original (never the preview proxy), saving to `<library>/Exports` by default. For H.264 and HEVC
 sources the default is Passthrough (smart render): the video between keyframes is copied and only
-the frames near each cut are re-encoded, and every result is checked with ffprobe before it is
-saved; if it can't be made accurately, the app offers Snap to keyframes or a full re-encode. The
-H.264 and HEVC modes re-encode everything with the Mac's hardware encoder, with the gains and
-fades applied.
+the frames near each cut are re-encoded. Passthrough results are checked with ffprobe before
+saving. If Passthrough is blocked or fails validation, the app offers Full re-encode and offers
+Snap to keyframes when it can preserve all kept frames by copying the video. The H.264 and HEVC
+modes re-encode everything with the Mac's hardware encoder, with the gains and fades applied.
 
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.

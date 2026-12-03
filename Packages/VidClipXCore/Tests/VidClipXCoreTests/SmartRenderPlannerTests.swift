@@ -109,7 +109,9 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
     @Test func hevcThatMixesCopiedAndReencodedVideoNeedsAFallback() throws {
         let hevc = source(codec: "hevc", profile: "Main")
         let mixed = try SmartRenderPlanner.segments(source: hevc, edit: EditModel(ranges: [range(5, through: 30)]))
-        #expect(SmartRenderPlanner.blocker(for: mixed, info: hevc.info)?.contains("HEVC") == true)
+        let blocker = try #require(SmartRenderPlanner.blocker(for: mixed, info: hevc.info))
+        #expect(blocker.kind == .hevcCutsOffKeyframes)
+        #expect(blocker.message.hasPrefix("HEVC cuts must be on keyframes to export without re-encoding"))
         let copied = try SmartRenderPlanner.segments(source: hevc, edit: EditModel(ranges: [range(12, through: 35)]))
         #expect(SmartRenderPlanner.blocker(for: copied, info: hevc.info) == nil)
         let h264 = source()
@@ -119,11 +121,116 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
     @Test func profilesVideoToolboxCantEncodeNeedAFallbackOnlyWhenCutsAreReencoded() throws {
         let high10 = source(profile: "High 10", pixelFormat: "yuv420p10le")
         let reencoded = try SmartRenderPlanner.segments(source: high10, edit: EditModel(ranges: [range(5, through: 30)]))
-        #expect(SmartRenderPlanner.blocker(for: reencoded, info: high10.info)?.contains("High 10") == true)
+        #expect(SmartRenderPlanner.blocker(for: reencoded, info: high10.info)?.message.contains("High 10") == true)
+        #expect(SmartRenderPlanner.blocker(for: reencoded, info: high10.info)?.kind == .unsupportedEncoder)
         let copied = try SmartRenderPlanner.segments(source: high10, edit: EditModel(ranges: [range(12, through: 23)]))
         #expect(SmartRenderPlanner.blocker(for: copied, info: high10.info) == nil)
         let yuv422 = source(profile: "High", pixelFormat: "yuv422p")
-        #expect(SmartRenderPlanner.blocker(for: reencoded, info: yuv422.info)?.contains("yuv422p") == true)
+        #expect(SmartRenderPlanner.blocker(for: reencoded, info: yuv422.info)?.message.contains("yuv422p") == true)
+        for profile in ["High 4:2:2", "High 4:4:4 Predictive"] {
+            let unsupported = source(profile: profile)
+            #expect(SmartRenderPlanner.blocker(for: reencoded, info: unsupported.info)?.message.contains(profile) == true)
+        }
+    }
+
+    @Test func thePlanCarriesTheSameBlockerAsTheSegments() throws {
+        let hevc = source(codec: "hevc", profile: "Main")
+        let edit = EditModel(ranges: [range(5, through: 30)])
+        let plan = try SmartRenderPlanner.plan(source: hevc, edit: edit)
+        #expect(plan.segments == (try SmartRenderPlanner.segments(source: hevc, edit: edit)))
+        #expect(plan.blocker == SmartRenderPlanner.blocker(for: plan.segments, info: hevc.info))
+        #expect(try SmartRenderPlanner.plan(source: source(), edit: edit).blocker == nil)
+    }
+
+    // MARK: Export sheet check
+
+    @Test func theSheetCheckOffersSnappingAndSaysHowFarCutsMove() throws {
+        let hevc = source(codec: "hevc", profile: "Main")
+        // Frames 5…30: the start snaps back 5 frames to 0, the end forward 5 frames to 36.
+        let edit = EditModel(ranges: [range(5, through: 30), range(50, through: 59)])
+        let check = try #require(SmartRenderPlanner.check(source: hevc, edit: edit))
+        #expect(check.blocker?.kind == .hevcCutsOffKeyframes)
+        #expect(check.snappedEdit == SmartRenderPlanner.snappedToKeyframes(edit, source: hevc))
+        // 50 → 48 and 60 stays: at most 5 frames.
+        #expect(check.largestSnapShift == t(5, 24))
+        #expect(SmartRenderPlanner.largestSnapShift(edit, source: hevc) == t(5, 24))
+        let snapped = try #require(check.snappedEdit)
+        #expect(try SmartRenderPlanner.plan(source: hevc, edit: snapped).blocker == nil)
+    }
+
+    @Test func aSingleHEVCGOPStillRequiresTheExportChoice() throws {
+        let hevc = source(codec: "hevc", profile: "Main")
+        let edit = EditModel(ranges: [range(13, through: 22)])
+        let original = try SmartRenderPlanner.plan(source: hevc, edit: edit)
+        #expect(original.segments.map(\.kind) == [.encode])
+        #expect(original.blocker?.kind == .hevcCutsOffKeyframes)
+
+        let check = try #require(SmartRenderPlanner.check(source: hevc, edit: edit))
+        #expect(check.blocker == original.blocker)
+        let snapped = try #require(check.snappedEdit)
+        let plan = try SmartRenderPlanner.plan(source: hevc, edit: snapped)
+        #expect(plan.blocker == nil)
+        #expect(plan.segments.map(\.kind) == [.copy])
+        #expect(plan.segments.first?.firstPTS == 12 * Self.tick)
+        #expect(plan.segments.first?.limitPTS == 24 * Self.tick)
+        #expect(plan.segments.first?.frameCount == 12)
+    }
+
+    @Test(arguments: [Int64(10), 16])
+    func snappingCannotDropAllOrPartOfARangeBeforeTheFirstKeyframe(leadingLastFrame: Int64) throws {
+        let high10 = source(profile: "High 10", pixelFormat: "yuv420p10le", keyframes: [12, 24, 36, 48])
+        let edit = EditModel(ranges: [range(5, through: leadingLastFrame), range(24, through: 35)])
+        let check = try #require(SmartRenderPlanner.check(source: high10, edit: edit))
+        #expect(check.blocker?.kind == .unsupportedEncoder)
+        #expect(check.snappedEdit == nil)
+        #expect(check.largestSnapShift == .zero)
+        #expect(SmartRenderPlanner.snappedToKeyframes(edit, source: high10) == edit)
+    }
+
+    @Test func theSheetCheckIsClearWhenNothingBlocks() throws {
+        let h264 = source()
+        let check = try #require(SmartRenderPlanner.check(source: h264, edit: EditModel(ranges: [range(5, through: 30)])))
+        #expect(check.blocker == nil)
+        #expect(check.snappedEdit == nil)
+        let hevc = source(codec: "hevc", profile: "Main")
+        let aligned = EditModel(ranges: [range(12, through: 35)])
+        #expect(SmartRenderPlanner.check(source: hevc, edit: aligned)?.blocker == nil)
+        #expect(SmartRenderPlanner.largestSnapShift(aligned, source: hevc) == .zero)
+        #expect(SmartRenderPlanner.check(source: ExportSource(url: url, info: exportInfo(video: false)), edit: aligned) == nil)
+    }
+
+    @Test func theSheetCheckOffersOnlyAFullReencodeWhenSnappingCantHelp() throws {
+        // No frame index: a range ending at the end of the video keeps a re-encoded tail even
+        // though both cuts are on boundaries, and snapping leaves it unchanged.
+        var hevc = source(codec: "hevc", profile: "Main")
+        hevc.framePTS = nil
+        let edit = EditModel(ranges: [KeepRange(start: t(48, 24), end: t(96, 24))])
+        #expect(SmartRenderPlanner.snappedToKeyframes(edit, source: hevc) == edit)
+        let check = try #require(SmartRenderPlanner.check(source: hevc, edit: edit))
+        #expect(check.blocker != nil)
+        #expect(check.snappedEdit == nil)
+        #expect(check.largestSnapShift == .zero)
+
+        // A profile VideoToolbox can't encode, with cuts off keyframes: snapping copies everything.
+        let high10 = source(profile: "High 10", pixelFormat: "yuv420p10le")
+        let profileCheck = try #require(SmartRenderPlanner.check(source: high10, edit: EditModel(ranges: [range(5, through: 30)])))
+        #expect(profileCheck.blocker?.kind == .unsupportedEncoder)
+        #expect(profileCheck.snappedEdit != nil)
+    }
+
+    @Test func movingCutsWithoutAFrameIndexCanStillLeaveAnEncodedTail() throws {
+        var hevc = source(codec: "hevc", profile: "Main")
+        hevc.framePTS = nil
+        let edit = EditModel(ranges: [range(49, through: 90)])
+        let candidate = SmartRenderPlanner.snappedToKeyframes(edit, source: hevc)
+        #expect(candidate.ranges.first?.start == t(48, 24))
+        #expect(candidate.ranges.first?.end == t(96, 24))
+        #expect(try SmartRenderPlanner.plan(source: hevc, edit: candidate).segments.map(\.kind) == [.copy, .encode])
+
+        let check = try #require(SmartRenderPlanner.check(source: hevc, edit: edit))
+        #expect(check.blocker?.kind == .hevcCutsOffKeyframes)
+        #expect(check.snappedEdit == nil)
+        #expect(check.largestSnapShift == .zero)
     }
 
     @Test func theEncoderMatchesProfileLevelPixelFormatAndColour() throws {
@@ -163,6 +270,7 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(SmartRenderPlanner.canCopyAudio(info, edit: plain))
         plain.setMasterGain(Decibels(-3))
         #expect(SmartRenderPlanner.hasAudioAdjustments(plain))
+        #expect(!SmartRenderPlanner.canCopyAudio(info, edit: plain))
         #expect(SmartRenderPlanner.hasAudioAdjustments(EditModel(ranges: [range(0, through: 23)])))
         #expect(SmartRenderPlanner.hasAudioAdjustments(EditModel(ranges: [KeepRange(start: .zero, end: t(1, 1), gain: Decibels(2))], defaultFade: .zero)))
         #expect(SmartRenderPlanner.hasAudioAdjustments(EditModel(ranges: [KeepRange(start: .zero, end: t(1, 1), fadeOut: t(1, 10))], defaultFade: .zero)))
@@ -175,6 +283,44 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
             copyable.audio?.codec = codec
             #expect(SmartRenderPlanner.canCopyAudio(copyable, edit: EditModel(ranges: [range(0, through: 23)], defaultFade: .zero)))
         }
+    }
+
+    @Test func passthroughIgnoresTheDefaultFadeButKeepsAddedAdjustments() {
+        let info = exportInfo()
+        // Default settings: the 20 ms default fade, 0 dB everywhere, no overrides. Copied.
+        let defaults = EditModel(ranges: [range(0, through: 23), range(48, through: 71)])
+        #expect(defaults.defaultFade == EditModel.standardFade)
+        #expect(SmartRenderPlanner.hasAudioAdjustments(defaults))
+        #expect(SmartRenderPlanner.passthroughAudio(info, edit: defaults) == .copy)
+        #expect(SmartRenderPlanner.canCopyAudio(info, edit: defaults))
+        let passthrough = SmartRenderPlanner.passthroughEdit(defaults)
+        #expect(passthrough.defaultFade == .zero)
+        #expect(passthrough.ranges == defaults.ranges)
+        #expect(passthrough.ranges.allSatisfy { passthrough.effectiveFadeIn(of: $0) == .zero && passthrough.effectiveFadeOut(of: $0) == .zero })
+
+        // A per-range fade override, a range gain or the master gain: encoded once to AAC.
+        var fade = defaults
+        fade.setFade(.end, ofRange: fade.ranges[1].id, to: t(1, 10))
+        #expect(SmartRenderPlanner.passthroughAudio(info, edit: fade) == .encodeAdjustments)
+        #expect(SmartRenderPlanner.passthroughEdit(fade).effectiveFadeOut(of: fade.ranges[1]) == t(1, 10))
+        #expect(SmartRenderPlanner.passthroughEdit(fade).effectiveFadeIn(of: fade.ranges[1]) == .zero)
+        var gain = defaults
+        gain.setGain(Decibels(-6), ofRange: gain.ranges[0].id)
+        #expect(SmartRenderPlanner.passthroughAudio(info, edit: gain) == .encodeAdjustments)
+        var master = defaults
+        master.setMasterGain(Decibels(2))
+        #expect(SmartRenderPlanner.passthroughAudio(info, edit: master) == .encodeAdjustments)
+        // An explicit 0 ms override is no adjustment.
+        var zero = defaults
+        zero.setFade(.start, ofRange: zero.ranges[0].id, to: .zero)
+        #expect(SmartRenderPlanner.passthroughAudio(info, edit: zero) == .copy)
+
+        // A codec Apple players can't take from MP4 is encoded whatever the adjustments.
+        var opus = info
+        opus.audio?.codec = "opus"
+        #expect(SmartRenderPlanner.passthroughAudio(opus, edit: defaults) == .encodeCodec("opus"))
+        #expect(SmartRenderPlanner.passthroughAudio(opus, edit: gain) == .encodeCodec("opus"))
+        #expect(SmartRenderPlanner.passthroughAudio(exportInfo(audio: false), edit: defaults) == PassthroughAudio.none)
     }
 
     /// AAC packets of 1024 samples at 48 kHz from 0 to `count`.

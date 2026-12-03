@@ -23,6 +23,49 @@ public struct SmartRenderSegment: Sendable, Hashable {
     public var duration: RationalTime
 }
 
+/// Why a passthrough can't be exported as planned (spec §6).
+public struct SmartRenderBlocker: Sendable, Hashable {
+    public enum Kind: Sendable, Hashable {
+        /// An HEVC cut requires re-encoding and needs an explicit export choice.
+        case hevcCutsOffKeyframes
+        /// A cut needs re-encoding in a profile or pixel format VideoToolbox can't encode.
+        case unsupportedEncoder
+    }
+
+    public var kind: Kind
+    /// For people: names the codec, profile or pixel format.
+    public var message: String
+}
+
+/// A passthrough's video segments and, when it can't go ahead as planned, why.
+public struct SmartRenderPlan: Sendable, Hashable {
+    public var segments: [SmartRenderSegment]
+    public var blocker: SmartRenderBlocker?
+}
+
+/// The Export sheet's view of a passthrough before Export is pressed (spec §6, §12).
+public struct SmartRenderCheck: Sendable, Hashable {
+    /// Nil when the passthrough can go ahead as planned.
+    public var blocker: SmartRenderBlocker?
+    /// The edit with its cuts on keyframes, when snapping preserves all kept video and yields
+    /// a copy-only plan.
+    public var snappedEdit: EditModel?
+    /// How far snapping moves the furthest cut.
+    public var largestSnapShift: RationalTime
+}
+
+/// What a passthrough export does with the audio (spec §12).
+public enum PassthroughAudio: Sendable, Hashable {
+    /// The source has no audio.
+    case none
+    /// Eligible for stream copy, subject to packet coverage.
+    case copy
+    /// Encoded once to AAC because of a gain or per-range fade the user added.
+    case encodeAdjustments
+    /// Encoded to AAC because the codec (ffprobe's name) can't be copied for Apple players.
+    case encodeCodec(String)
+}
+
 /// Plans a passthrough (smart render) export (spec §4.7, §6). Everything here is pure; the
 /// engine runs the steps and feeds back what it measures with ffprobe.
 public enum SmartRenderPlanner {
@@ -87,44 +130,68 @@ public enum SmartRenderPlanner {
         return segments
     }
 
+    /// The segments for `edit` and, when they can't be exported as planned, why (spec §6). The
+    /// engine refuses a blocked plan, and the Export sheet runs this same check before Export is
+    /// pressed, so the two always agree.
+    public static func plan(source: ExportSource, edit: EditModel) throws -> SmartRenderPlan {
+        let planned = try segments(source: source, edit: edit)
+        return SmartRenderPlan(segments: planned, blocker: blocker(for: planned, info: source.info))
+    }
+
     /// Why this source's passthrough can't be exported as planned, so the user has to pick a
     /// fallback (Snap to keyframes or Full re-encode); nil when it can go ahead.
-    public static func blocker(for segments: [SmartRenderSegment], info: MediaInfo) -> String? {
-        let encodes = segments.contains { $0.kind == .encode }
-        let copies = segments.contains { $0.kind == .copy }
-        guard encodes else { return nil }
-        if case let .failure(reason) = SmartRenderEncoder.matching(info) { return reason.message }
-        if info.video?.codec == "hevc", copies {
+    public static func blocker(for segments: [SmartRenderSegment], info: MediaInfo) -> SmartRenderBlocker? {
+        guard segments.contains(where: { $0.kind == .encode }) else { return nil }
+        if case let .failure(reason) = SmartRenderEncoder.matching(info) {
+            return SmartRenderBlocker(kind: .unsupportedEncoder, message: reason.message)
+        }
+        if info.video?.codec == "hevc" {
             // `hvc1` keeps parameter sets only in the sample description. Apple's decoder ignores
             // the copied video's own parameter sets, so the re-encoded cuts and the copied middle
-            // can't share one track (docs/DECISIONS.md, M5).
-            return "Apple players can’t play HEVC that mixes copied video with video re-encoded at the cuts."
+            // can't share one track (docs/DECISIONS.md, M5). Encode-only plans also need the user
+            // to choose between widening the cuts for stream copy and re-encoding the original edit.
+            return SmartRenderBlocker(
+                kind: .hevcCutsOffKeyframes,
+                message: "HEVC cuts must be on keyframes to export without re-encoding."
+            )
         }
         return nil
+    }
+
+    /// What the Export sheet shows for a passthrough of `edit` before Export is pressed: the
+    /// blocker, if any, and whether Snap to keyframes would let the export go ahead losslessly.
+    /// Nil when the source can't be planned at all (no video).
+    public static func check(source: ExportSource, edit: EditModel) -> SmartRenderCheck? {
+        guard let planned = try? plan(source: source, edit: edit) else { return nil }
+        guard let blocker = planned.blocker else { return SmartRenderCheck(blocker: nil, snappedEdit: nil, largestSnapShift: .zero) }
+        let snapped = losslessSnap(edit, source: source)
+        return SmartRenderCheck(
+            blocker: blocker, snappedEdit: snapped,
+            largestSnapShift: snapped == nil ? .zero : largestSnapShift(edit, source: source)
+        )
+    }
+
+    /// A changed edit that preserves every kept span and has a nonempty, copy-only video plan.
+    public static func losslessSnap(_ edit: EditModel, source: ExportSource) -> EditModel? {
+        let snapped = snappedToKeyframes(edit, source: source)
+        guard snapped != edit, let segments = try? segments(source: source, edit: snapped),
+              !segments.isEmpty, segments.allSatisfy({ $0.kind == .copy }) else { return nil }
+        return snapped
     }
 
     /// The Snap to keyframes fallback (spec §6): each range starts at the keyframe at or before
     /// its first frame and ends at the keyframe at or after its end (or the end of the video), so
     /// the whole export is stream-copied, losslessly. Ranges that come to overlap are merged,
     /// keeping the earlier range's identity, gain and fade-in and the later one's fade-out.
+    /// Returns the original edit if a range cannot be widened without dropping kept video.
     public static func snappedToKeyframes(_ edit: EditModel, source: ExportSource) -> EditModel {
-        guard let timeBase = source.info.video?.timeBase, let firstKeyframe = source.keyframePTS.first else { return edit }
-        let keyframes = source.keyframePTS
-        let endOfStream = source.framePTS?.last.map { $0 + 1 }
+        guard source.info.video?.timeBase != nil, !source.keyframePTS.isEmpty else { return edit }
         var snapped: [KeepRange] = []
         for range in edit.ranges {
-            var moved = range
-            let first = source.videoBoundary(at: range.start, in: timeBase)
-            let limit = source.videoBoundary(at: range.end, in: timeBase)
-            let before = lowerBound(of: first + 1, in: keyframes) - 1
-            let start = before >= 0 ? keyframes[before] : firstKeyframe
-            if start != first { moved.start = source.editTime(ofPTS: start, in: timeBase) }
-            let after = lowerBound(of: limit, in: keyframes)
-            if after < keyframes.count {
-                if keyframes[after] != limit { moved.end = source.editTime(ofPTS: keyframes[after], in: timeBase) }
-            } else if endOfStream.map({ limit < $0 }) ?? true, let videoEnd = source.videoEnd, videoEnd > moved.end {
-                moved.end = videoEnd
-            }
+            let moved = snapRange(range, source: source)
+            // A range can start before the first indexed keyframe. Moving it forward would
+            // discard kept video, even if the other ranges can all be copied.
+            guard moved.start <= range.start, moved.end >= range.end else { return edit }
             guard moved.end > moved.start else { continue }
             if let last = snapped.last, moved.start < last.end {
                 snapped[snapped.count - 1].end = max(last.end, moved.end)
@@ -136,6 +203,37 @@ public enum SmartRenderPlanner {
         return EditModel(ranges: snapped, masterGain: edit.masterGain, defaultFade: edit.defaultFade)
     }
 
+    /// How far Snap to keyframes moves the furthest cut of `edit`: the largest distance between a
+    /// range's edge and the keyframe it snaps to.
+    public static func largestSnapShift(_ edit: EditModel, source: ExportSource) -> RationalTime {
+        guard source.info.video?.timeBase != nil, !source.keyframePTS.isEmpty else { return .zero }
+        return edit.ranges.reduce(RationalTime.zero) { largest, range in
+            let moved = snapRange(range, source: source)
+            return max(largest, range.start - moved.start, moved.end - range.end)
+        }
+    }
+
+    /// One range widened to the keyframe at or before its first frame and the keyframe at or
+    /// after its end (or the end of the video). The source must have a video timebase and keyframes.
+    private static func snapRange(_ range: KeepRange, source: ExportSource) -> KeepRange {
+        guard let timeBase = source.info.video?.timeBase, let firstKeyframe = source.keyframePTS.first else { return range }
+        let keyframes = source.keyframePTS
+        let endOfStream = source.framePTS?.last.map { $0 + 1 }
+        var moved = range
+        let first = source.videoBoundary(at: range.start, in: timeBase)
+        let limit = source.videoBoundary(at: range.end, in: timeBase)
+        let before = lowerBound(of: first + 1, in: keyframes) - 1
+        let start = before >= 0 ? keyframes[before] : firstKeyframe
+        if start != first { moved.start = source.editTime(ofPTS: start, in: timeBase) }
+        let after = lowerBound(of: limit, in: keyframes)
+        if after < keyframes.count {
+            if keyframes[after] != limit { moved.end = source.editTime(ofPTS: keyframes[after], in: timeBase) }
+        } else if endOfStream.map({ limit < $0 }) ?? true, let videoEnd = source.videoEnd, videoEnd > moved.end {
+            moved.end = videoEnd
+        }
+        return moved
+    }
+
     // MARK: Audio
 
     /// Whether the edit changes the audio: any gain or fade.
@@ -145,11 +243,28 @@ public enum SmartRenderPlanner {
         }
     }
 
-    /// Whether the source's audio may be copied (spec §12): no adjustments, and a codec Apple
-    /// players decode from MP4 and MOV (AAC, ALAC, MP3, AC-3, E-AC-3).
+    /// The edit as a passthrough exports it (spec §12): the default fade length counts as 0, so
+    /// only adjustments the user added (non-zero gains, per-range fade overrides) change the
+    /// audio. Re-encode exports and the Edited preview keep the default fades.
+    public static func passthroughEdit(_ edit: EditModel) -> EditModel {
+        var edit = edit
+        edit.setDefaultFade(.zero)
+        return edit
+    }
+
+    /// What a passthrough export does with the audio of `edit` (spec §12). The engine may still
+    /// encode copyable audio when its packets don't cover a range (see `audioRuns`).
+    public static func passthroughAudio(_ info: MediaInfo, edit: EditModel) -> PassthroughAudio {
+        guard let audio = info.audio else { return .none }
+        guard IngestPlanner.appleAudioCodecs.contains(audio.codec) else { return .encodeCodec(audio.codec) }
+        return hasAudioAdjustments(passthroughEdit(edit)) ? .encodeAdjustments : .copy
+    }
+
+    /// Whether a passthrough may copy the source's audio (spec §12): no gain and no per-range fade
+    /// override (the default fade doesn't apply), and a codec Apple players decode from MP4 and MOV
+    /// (AAC, ALAC, MP3, AC-3, E-AC-3).
     public static func canCopyAudio(_ info: MediaInfo, edit: EditModel) -> Bool {
-        guard let audio = info.audio else { return false }
-        return IngestPlanner.appleAudioCodecs.contains(audio.codec) && !hasAudioAdjustments(edit)
+        passthroughAudio(info, edit: edit) == .copy
     }
 
     /// An audio packet: its timestamp and duration in the stream's timebase.

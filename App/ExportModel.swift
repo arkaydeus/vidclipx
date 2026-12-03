@@ -7,8 +7,10 @@ import VidClipXCore
 ///
 /// One export runs at a time. It works on a snapshot of the open source and its edit, so the
 /// editor stays usable (and can even open another file) while ffmpeg runs. Progress shows in
-/// the toolbar; cancelling stops ffmpeg and removes the partial file. When a passthrough export
-/// can't be made accurately, the user is offered Snap to keyframes or a full re-encode (§6).
+/// the toolbar; cancelling stops ffmpeg and removes the partial file. When a passthrough can't be
+/// smart-rendered as planned (HEVC cuts off keyframes, or a profile VideoToolbox can't encode),
+/// the sheet says so and asks for Snap to keyframes or a full re-encode before Export is pressed.
+/// When a passthrough export fails its checks afterwards, the same two choices are offered (§6).
 @MainActor
 @Observable
 final class ExportModel {
@@ -40,13 +42,35 @@ final class ExportModel {
         let job: ExportEngine.Job
         var triedSnap = false
 
-        /// Snapping moves at least one cut; when every cut is already on a keyframe it can't help.
-        var canSnap: Bool { !triedSnap && snappedEdit != job.edit }
+        var canSnap: Bool { snappedEdit != nil }
 
-        var snappedEdit: EditModel { SmartRenderPlanner.snappedToKeyframes(job.edit, source: job.source) }
+        var snappedEdit: EditModel? {
+            guard !triedSnap else { return nil }
+            return SmartRenderPlanner.losslessSnap(job.edit, source: job.source)
+        }
 
         /// The full re-encode keeps the source's codec: HEVC for HEVC, H.264 otherwise.
-        var reencodeMode: ExportMode { job.source.info.video?.codec == "hevc" ? .hevc : .h264 }
+        var reencodeMode: ExportMode { ExportModel.reencodeMode(for: job.source) }
+    }
+
+    /// How a blocked passthrough exports, chosen in the sheet before Export is pressed.
+    enum BlockedStrategy: Hashable, CaseIterable {
+        /// Lossless: every cut moves to a keyframe, for the export only.
+        case snapToKeyframes
+        /// The source's codec (H.264 or HEVC) re-encoded with the original cut points.
+        case fullReencode
+    }
+
+    /// A passthrough the planner can't smart-render as planned, as the sheet shows it.
+    struct BlockedPassthrough: Equatable {
+        var blocker: SmartRenderBlocker
+        /// The export's edit with its cuts on keyframes, when all kept video can be copied.
+        var snappedEdit: EditModel?
+        /// How far the furthest cut moves when snapping.
+        var largestSnapShift: RationalTime
+        var reencodeMode: ExportMode
+
+        var canSnap: Bool { snappedEdit != nil }
     }
 
     /// What the sheet describes: the open source, its edit and a title for the file name.
@@ -84,8 +108,13 @@ final class ExportModel {
     @ObservationIgnored var onOptionsChange: (() -> Void)?
     private(set) var request: Request?
     var failure: Failure?
-    /// Shown when a passthrough export can't be made accurately.
+    /// Shown when a passthrough export fails its checks after encoding.
     private(set) var fallback: Fallback?
+    /// The smart-render planner's verdict on the open request's passthrough, run when the sheet
+    /// opens. The engine runs the same check, so they agree.
+    private(set) var passthroughCheck: SmartRenderCheck?
+    /// The sheet's choice for a blocked passthrough. Snap to keyframes unless snapping can't help.
+    var blockedStrategy: BlockedStrategy = .snapToKeyframes
 
     private let editor: EditorModel
     private let library: LibraryModel
@@ -171,7 +200,41 @@ final class ExportModel {
     func present(_ request: Request) {
         displayOptions(optionsToSave.adjusted(for: request.source.info))
         fallback = nil
+        // The request is a snapshot: its edit doesn't change while the sheet is open.
+        passthroughCheck = ExportMode.passthrough.availability(for: request.source.info).isAvailable
+            ? SmartRenderPlanner.check(source: request.source, edit: request.edit)
+            : nil
+        blockedStrategy = passthroughCheck?.snappedEdit == nil && passthroughCheck?.blocker != nil
+            ? .fullReencode
+            : .snapToKeyframes
         self.request = request
+    }
+
+    /// With Passthrough selected, why the plan can't be smart-rendered and what can be done
+    /// instead; nil when Passthrough isn't selected or can go ahead (the sheet looks as usual).
+    var blockedPassthrough: BlockedPassthrough? {
+        guard options.mode == .passthrough, let request, let check = passthroughCheck, let blocker = check.blocker else { return nil }
+        return BlockedPassthrough(
+            blocker: blocker, snappedEdit: check.snappedEdit, largestSnapShift: check.largestSnapShift,
+            reencodeMode: Self.reencodeMode(for: request.source)
+        )
+    }
+
+    /// The strategy Export will run for a blocked passthrough: the choice, or Full re-encode when
+    /// snapping can't help. Nil when nothing is blocked.
+    var effectiveBlockedStrategy: BlockedStrategy? {
+        guard let blocked = blockedPassthrough else { return nil }
+        return blocked.canSnap ? blockedStrategy : .fullReencode
+    }
+
+    /// A full re-encode keeps the source's codec: HEVC for HEVC, H.264 otherwise.
+    nonisolated static func reencodeMode(for source: ExportSource) -> ExportMode {
+        source.info.video?.codec == "hevc" ? .hevc : .h264
+    }
+
+    /// The re-encode preset in the source's codec, at the source's size and frame rate.
+    private static func fullReencodeOptions(for source: ExportSource, container: ExportContainer) -> ExportOptions {
+        ExportOptions(mode: reencodeMode(for: source), container: container)
     }
 
     func dismissSheet() { request = nil }
@@ -206,13 +269,24 @@ final class ExportModel {
     func chooseDestinationAndExport() {
         guard let request, !isExporting, !isTerminating else { return }
         let options = options
+        let blocked = blockedPassthrough
+        let strategy = effectiveBlockedStrategy
         let folder = ExportNaming.exportsFolder(in: library.folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = ExportNaming.suggestedFileName(title: request.title, container: options.container)
         guard let approval = chooseDestination(folder, name, options.container),
               self.request?.id == request.id else { return }
         self.request = nil
-        start(ExportEngine.Job(source: request.source, edit: request.edit, options: options, approval: approval))
+        var job = ExportEngine.Job(source: request.source, edit: request.edit, options: options, approval: approval)
+        // A blocked passthrough runs the strategy chosen in the sheet, so no dialog follows.
+        if let blocked {
+            if strategy == .snapToKeyframes, let snapped = blocked.snappedEdit {
+                start(job, snappedEdit: snapped)
+                return
+            }
+            job.options = Self.fullReencodeOptions(for: request.source, container: options.container)
+        }
+        start(job)
     }
 
     // MARK: Running
@@ -246,14 +320,14 @@ final class ExportModel {
 
     /// Exports again with every cut moved to a keyframe, so the whole clip is copied losslessly.
     func snapToKeyframes(_ fallback: Fallback) {
-        guard fallback.canSnap else { return }
-        start(fallback.job, snappedEdit: fallback.snappedEdit)
+        guard let snapped = fallback.snappedEdit else { return }
+        start(fallback.job, snappedEdit: snapped)
     }
 
     /// Exports again as a full re-encode (the H.264 or HEVC preset) to the same destination.
     func fullReencode(_ fallback: Fallback) {
         var job = fallback.job
-        job.options = ExportOptions(mode: fallback.reencodeMode, container: job.options.container)
+        job.options = Self.fullReencodeOptions(for: job.source, container: job.options.container)
         start(job)
     }
 

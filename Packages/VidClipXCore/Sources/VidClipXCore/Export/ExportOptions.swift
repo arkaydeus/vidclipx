@@ -37,7 +37,7 @@ public enum ExportMode: String, Sendable, Hashable, Codable, CaseIterable, Ident
         }
     }
 
-    /// A codec name for people: `vp9` → `VP9`, `h264` → `H.264`.
+    /// A codec name for people: `vp9` → `VP9`, `h264` → `H.264`, `opus` → `Opus`.
     public static func displayName(ofCodec codec: String) -> String {
         switch codec {
         case "h264": "H.264"
@@ -47,6 +47,9 @@ public enum ExportMode: String, Sendable, Hashable, Codable, CaseIterable, Ident
         case "av1": "AV1"
         case "mpeg4": "MPEG-4"
         case "prores": "ProRes"
+        case "opus": "Opus"
+        case "vorbis": "Vorbis"
+        case "flac": "FLAC"
         default: codec.uppercased()
         }
     }

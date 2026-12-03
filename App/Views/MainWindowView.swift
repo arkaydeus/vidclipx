@@ -143,7 +143,7 @@ struct MainWindowView: View {
         if fallback.canSnap {
             options.append("Snap to Keyframes moves each cut to the nearest keyframe outside it and copies the video losslessly.")
         } else if !fallback.triedSnap {
-            options.append("Every cut is already on a keyframe, so snapping can’t help.")
+            options.append("Snapping to keyframes can’t copy all kept video losslessly.")
         }
         options.append("Full Re-encode uses your original cut points and the Mac’s hardware encoder.")
         return ([fallback.reason] + options).joined(separator: "\n\n")

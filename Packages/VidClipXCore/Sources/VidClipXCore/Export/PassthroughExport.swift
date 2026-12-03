@@ -16,7 +16,9 @@ extension ExportEngine {
         _ job: Job, output: URL, work: URL, progress: @escaping @Sendable (ExportProgress) -> Void
     ) async throws {
         let source = job.source
-        let edit = job.edit
+        // No default fades in passthrough (spec §12): only gains and per-range fade overrides
+        // the user added change the audio, so it is usually copied.
+        let edit = SmartRenderPlanner.passthroughEdit(job.edit)
         guard let ffprobe else {
             throw ExportError.modeUnavailable("Passthrough needs the managed ffprobe. Install it in Settings → Tools.")
         }
@@ -24,10 +26,12 @@ extension ExportEngine {
             throw ExportError.modeUnavailable(ExportMode.passthrough.availability(for: source.info).reason ?? "Passthrough isn’t available.")
         }
         let codec: ExportCodec = video.codec == "hevc" ? .hevc : .h264
-        let segments = try SmartRenderPlanner.segments(source: source, edit: edit)
-        if let reason = SmartRenderPlanner.blocker(for: segments, info: source.info) {
-            throw ExportError.passthroughNeedsFallback(reason)
+        // The Export sheet runs the same check and offers the fallbacks before Export is pressed.
+        let plan = try SmartRenderPlanner.plan(source: source, edit: edit)
+        if let blocker = plan.blocker {
+            throw ExportError.passthroughNeedsFallback(blocker.message)
         }
+        let segments = plan.segments
         let sourceProbe = try await probe(ffprobe, PassthroughCommands.sourceGeometryProbe(source, videoIndex: video.streamIndex))
         guard let geometry = PassthroughCommands.sourceGeometry(sourceProbe.stdout) else {
             throw ExportError.passthroughNeedsFallback("The dimensions or display transform of the original video couldn’t be read.")
@@ -74,7 +78,7 @@ extension ExportEngine {
         let videoList = work.appending(path: "video.ffconcat")
         try PassthroughCommands.concatList(videoEntries).write(to: videoList, atomically: false, encoding: .utf8)
 
-        // Audio: copied whole packets per range, or one AAC encode with the gains and fades.
+        // Audio: copied whole packets per range, or one AAC encode with the gains and fade overrides.
         var audioInput = PassthroughCommands.AudioInput.none
         var audioTolerance = video.frameRate?.frameDuration.seconds ?? 1.0 / 30
         if let audio = source.info.audio {
