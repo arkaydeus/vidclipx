@@ -27,11 +27,12 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         var autosaveRecovery: ProjectModel.AutosaveRecovery = .cancel
         var autosaveFailures: [String] = []
 
+        /// `startsEmpty`: a source with no saved edit opens with no sections (most tests add their own).
         init(
-            autosaveRoot: URL? = nil, autosaveDelay: Duration = .milliseconds(20),
+            autosaveRoot: URL? = nil, autosaveDelay: Duration = .milliseconds(20), startsEmpty: Bool = true,
             canIngest: @escaping @MainActor () -> Bool = { true }
         ) throws {
-            editor = try EditorFixture(canIngest: canIngest)
+            editor = try EditorFixture(startsEmpty: startsEmpty, canIngest: canIngest)
             let defaults = UserDefaults(suiteName: editor.suite)!
             settings = DownloadSettingsModel(defaults: defaults)
             settings.libraryFolder = editor.root.appending(path: "Library", directoryHint: .isDirectory)
@@ -253,6 +254,87 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(second.projects.documentURL == nil)
         // Restoring is not an edit: there's nothing to undo.
         #expect(!second.editor.model.undoManager.canUndo)
+    }
+
+    @Test func aSourceWithoutASavedEditStartsWholeAndSavedEditsComeBackExactly() async throws {
+        let first = try Harness(startsEmpty: false)
+        let source = try first.editor.file("clip.mp4")
+        try await first.open(source)
+        // One section covering the source; opening writes nothing and isn't an undo step.
+        #expect(first.editor.model.edit.ranges.map(\.end) == [t(2, 1)])
+        #expect(first.export.canExport)
+        #expect(!first.editor.model.undoManager.canUndo)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!FileManager.default.fileExists(atPath: first.autosaveRoot.path))
+
+        // Cut it into sections and delete one: the autosave holds exactly that.
+        let model = first.editor.model
+        try await #require(first.editor.eventually { model.activeTimeline != nil })
+        model.seek(toEditedFrame: 10)
+        model.markInAtPlayhead()
+        model.seek(toEditedFrame: 19)
+        model.markOutAtPlayhead()
+        model.deleteSelectedRange()
+        let edit = model.edit
+        #expect(edit.ranges.count == 2)
+        let fingerprint = try #require(model.media?.record.fingerprint)
+        let store = AutosaveStore(root: first.autosaveRoot)
+        try await #require(first.editor.eventually { store.load(for: fingerprint)?.edit == edit })
+
+        let second = try Harness(autosaveRoot: first.autosaveRoot, startsEmpty: false)
+        try await second.open(source)
+        #expect(second.editor.model.edit == edit)
+
+        // An edit with every section deleted stays empty.
+        let empty = EditModel(defaultFade: t(1, 10))
+        let file = try second.writeProject("Empty", source: source, edit: empty)
+        second.projects.openProject(at: file)
+        try await #require(second.editor.eventually { second.projects.documentURL == file })
+        #expect(second.editor.model.edit == empty)
+        #expect(!second.export.canExport)
+    }
+
+    @Test(arguments: [false, true])
+    func freshlyOpenedEmptyEditsCanRestoreTheWholeVideoAndUndo(fromProject: Bool) async throws {
+        let first = try Harness(startsEmpty: false)
+        let source = try first.editor.file("empty.mp4")
+        try await first.open(source)
+        let model = first.editor.model
+        model.setMasterGain(Decibels(3))
+        let fingerprint = try #require(model.media?.record.fingerprint)
+        model.deleteSelectedRange()
+        let empty = model.edit
+        try #require(empty.isEmpty)
+        let store = AutosaveStore(root: first.autosaveRoot)
+        try await #require(first.editor.eventually { store.load(for: fingerprint)?.edit == empty })
+
+        let second = try Harness(autosaveRoot: first.autosaveRoot, startsEmpty: false)
+        let reopened = second.editor.model
+        if fromProject {
+            let file = try first.writeProject("Empty", source: source, edit: empty)
+            second.projects.openProject(at: file)
+            try await #require(second.editor.eventually { second.projects.documentURL == file })
+        } else {
+            try await second.open(source)
+        }
+        #expect(reopened.edit == empty)
+        #expect(!reopened.undoManager.canUndo)
+        #expect(reopened.player.player.currentItem == nil)
+        #expect(!second.export.canExport)
+
+        reopened.restoreWholeVideo()
+        #expect(reopened.edit.ranges.map(\.start) == [.zero])
+        #expect(reopened.edit.ranges.map(\.end) == [t(2, 1)])
+        #expect(reopened.edit.masterGain == empty.masterGain)
+        #expect(reopened.edit.defaultFade == empty.defaultFade)
+        #expect(second.export.canExport)
+        #expect(reopened.undoManager.undoActionName == "Restore Whole Video")
+        try await #require(second.editor.eventually { reopened.canUseTransport })
+
+        reopened.undoManager.undo()
+        #expect(reopened.edit == empty)
+        #expect(reopened.player.player.currentItem == nil)
+        #expect(!second.export.canExport)
     }
 
     @Test(arguments: [false, true])

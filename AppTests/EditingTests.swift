@@ -8,92 +8,240 @@ import VidClipXCore
 
 private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTime(value: value, timescale: timescale) }
 
-/// Cutting, undo and the Edited preview in `EditorModel` (spec §4.4–4.6). The fake source is
-/// 2 s at 24 fps (frames 0…47) with a silent WAV preview.
+/// Cutting, undo and the edited-clip player in `EditorModel` (spec §4.4–4.6). The fake source
+/// is 2 s at 24 fps (frames 0…47) with a silent WAV preview.
 @MainActor
 @Suite struct EditingTests {
-    private func openFixture() async throws -> EditorFixture {
-        let fixture = try EditorFixture()
+    /// Opens the fixture and waits for the edited clip (one section covering the source) to load.
+    private func openFixture(startsEmpty: Bool = false) async throws -> EditorFixture {
+        let fixture = try EditorFixture(startsEmpty: startsEmpty)
         fixture.model.open(try fixture.file("clip.mp4"))
         try await #require(fixture.eventually { fixture.model.isReady })
+        if !startsEmpty { try await #require(fixture.eventually { fixture.model.activeTimeline != nil }) }
         return fixture
     }
 
-    @Test func pressingIThenOAddsAFrameSnappedRangeAndSelectsIt() async throws {
+    @Test func aNewSourceOpensAsOneSectionAndPlaysTheEditedClip() async throws {
         let fixture = try await openFixture()
         let model = fixture.model
-        model.player.seek(toFrame: 12)
+        #expect(model.edit.ranges.map(\.start) == [.zero])
+        #expect(model.edit.ranges.map(\.end) == [t(2, 1)])
+        #expect(model.edit.defaultFade == t(1, 50))
+        #expect(!model.undoManager.canUndo)
+        #expect(!model.blocksDownloadAutoOpen)
+        #expect(model.player.player.currentItem?.asset is AVComposition)
+        #expect(model.player.player.currentItem?.audioMix != nil)
+        #expect(model.player.lastFrame == 47)
+        #expect(model.layout?.frameCount == 48)
+        #expect(model.selectedRangeIDs.isEmpty)
+        try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
+    }
+
+    @Test func scissorsSplitsAtThePlayheadAndSelectsTheRightPart() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        let item = model.player.player.currentItem
+        model.seek(toEditedFrame: 12)
+        #expect(model.playheadFrame == 12)
+        #expect(model.canSplitAtPlayhead)
+        #expect(model.perform(.splitAtPlayhead))
+        #expect(model.edit.ranges.map(\.end) == [t(1, 2), t(2, 1)])
+        #expect(model.selectedRangeID == model.edit.ranges[1].id)
+        #expect(model.undoManager.undoActionName == "Split Section")
+        // The same frames play: the composition stays, with a fade at the new cut.
+        #expect(model.player.player.currentItem === item)
+        #expect(model.activeTimeline?.segments.count == 2)
+        #expect(model.gainTap.currentEnvelope.segments.count == 2)
+        // On a cut, or at the start, there is nothing to split.
+        #expect(!model.canSplitAtPlayhead)
+        model.seek(toEditedFrame: 0)
+        #expect(!model.canSplitAtPlayhead)
+
+        model.undoManager.undo()
+        #expect(model.edit.ranges.count == 1)
+        #expect(model.selectedRangeID == nil)
+        #expect(model.player.player.currentItem === item)
+        #expect(model.activeTimeline?.segments.count == 1)
+    }
+
+    @Test func deleteClosesUpTheTimelineAndPlaysOnlyWhatIsLeft() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        model.seek(toEditedFrame: 12)
+        model.splitAtPlayhead()
+        model.seek(toEditedFrame: 36)
+        model.splitAtPlayhead()
+        let middle = model.edit.ranges[1].id
+        model.selectRange(middle)
+        model.seek(toEditedFrame: 20)
+        #expect(model.canDeleteRange)
+        model.perform(.deleteRange)
+        #expect(model.edit.ranges.map(\.start) == [.zero, t(3, 2)])
+        #expect(model.selectedRangeIDs.isEmpty)
+        #expect(model.undoManager.undoActionName == "Delete Section")
+        #expect(model.layout?.frameCount == 24)
+        // The playhead was in the deleted section: it moves to the start of the next one.
+        #expect(model.playheadFrame == 12)
+        try await #require(fixture.eventually { model.player.lastFrame == 23 })
+        #expect(model.player.duration == t(1, 1))
+        #expect(model.playheadFrame == 12)
+        #expect(model.playheadSourceFrame == 36)
+
+        // Steps and Home/End move through the edited clip only.
+        model.perform(.stepFrames(-1))
+        #expect(model.playheadSourceFrame == 11)
+        model.perform(.goToEnd)
+        #expect(model.playheadFrame == 23)
+        #expect(model.playheadSourceFrame == 47)
+        model.perform(.goToStart)
+        #expect(model.playheadSourceFrame == 0)
+
+        // Without a selection, Delete removes the section under the playhead.
+        model.perform(.deleteRange)
+        #expect(model.edit.ranges.map(\.start) == [t(3, 2)])
+        try await #require(fixture.eventually { model.player.lastFrame == 11 })
+        #expect(model.playheadSourceFrame == 36)
+
+        model.undoManager.undo()
+        model.undoManager.undo()
+        #expect(model.edit.ranges.count == 3)
+        try await #require(fixture.eventually { model.player.lastFrame == 47 })
+    }
+
+    @Test func iAndOCutAtBothPointsAndSelectTheSectionBetweenAsOneStep() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        model.seek(toEditedFrame: 12)
         #expect(model.perform(.markIn))
         #expect(model.markIn == 12)
-        #expect(model.edit.isEmpty)
-        model.player.seek(toFrame: 30)
-        #expect(model.perform(.markOut))
-        let range = try #require(model.edit.ranges.first)
         #expect(model.edit.ranges.count == 1)
-        #expect(range.start == t(1, 2))
-        #expect(range.end == t(31, 24))
-        #expect(model.selectedRangeID == range.id)
+        model.seek(toEditedFrame: 23)
+        #expect(model.perform(.markOut))
+        #expect(model.edit.ranges.map(\.start) == [.zero, t(1, 2), t(1, 1)])
+        let marked = model.edit.ranges[1].id
+        #expect(model.selectedRangeIDs == [marked])
         #expect(model.markIn == nil && model.markOut == nil)
+        #expect(model.undoManager.undoActionName == "Mark Section")
+        model.perform(.deleteRange)
+        #expect(model.edit.ranges.count == 2)
+        model.undoManager.undo()
+        model.undoManager.undo()
+        #expect(model.edit.ranges.count == 1)
 
-        // O first, then I, also adds a range; an out before the in starts over.
-        model.player.seek(toFrame: 44)
+        // O first, then I, also marks; an out before the in starts over.
+        model.seek(toEditedFrame: 40)
         model.perform(.markOut)
-        model.player.seek(toFrame: 40)
+        model.seek(toEditedFrame: 30)
         model.perform(.markIn)
-        #expect(model.edit.ranges.map(\.start) == [t(1, 2), t(5, 3)])
-        #expect(model.edit.ranges.last?.end == t(15, 8))
-        model.player.seek(toFrame: 5)
+        #expect(model.edit.ranges.map(\.start) == [.zero, t(5, 4), t(41, 24)])
+        model.seek(toEditedFrame: 5)
         model.perform(.markIn)
-        model.player.seek(toFrame: 2)
+        model.seek(toEditedFrame: 2)
         model.perform(.markOut)
         #expect(model.markIn == nil && model.markOut == 2)
         model.perform(.clearMarks)
         #expect(model.markOut == nil)
-        #expect(model.edit.ranges.count == 2)
+
+        // Marks across a cut select every section between them.
+        model.perform(.deleteRange)
+        #expect(model.edit.ranges.map(\.start) == [.zero, t(41, 24)])
+        model.seek(toEditedFrame: 25)
+        model.perform(.markIn)
+        model.seek(toEditedFrame: 32)
+        #expect(model.playheadSourceFrame == 43)
+        model.perform(.markOut)
+        #expect(model.edit.ranges.map(\.start) == [.zero, t(25, 24), t(41, 24), t(11, 6)])
+        #expect(model.selectedRangeIDs == [model.edit.ranges[1].id, model.edit.ranges[2].id])
+        #expect(model.selectedRangeID == model.edit.ranges[1].id)
+        #expect(model.selectedRange == nil)
+        model.perform(.deleteRange)
+        #expect(model.undoManager.undoActionName == "Delete Sections")
+        #expect(model.edit.ranges.map(\.start) == [.zero, t(11, 6)])
     }
 
-    @Test func splitDeleteAndEdgeDragsApplySnapAndNeverOverlap() async throws {
+    @Test func edgeDragsTrimInwardAndRecoverDeletedFramesOutward() async throws {
         let fixture = try await openFixture()
         let model = fixture.model
-        model.addRange(frames: 0, through: 23)
-        model.addRange(frames: 30, through: 40)
-        model.player.seek(toFrame: 10)
-        #expect(model.canSplitAtPlayhead)
-        model.perform(.splitAtPlayhead)
-        #expect(model.edit.ranges.map(\.end) == [t(10, 24), t(1, 1), t(41, 24)])
-        let right = try #require(model.selectedRangeID)
-        #expect(model.edit.ranges[1].id == right)
-
+        let bounds = try #require(model.editBounds)
+        model.seek(toEditedFrame: 12)
+        model.perform(.markIn)
+        model.seek(toEditedFrame: 23)
+        model.perform(.markOut)
         model.perform(.deleteRange)
-        #expect(model.edit.ranges.count == 2)
-        #expect(model.selectedRangeID == nil)
+        let first = model.edit.ranges[0].id
+        let second = model.edit.ranges[1].id
+        try await #require(fixture.eventually { model.player.lastFrame == 35 })
 
-        // Without a selection, Delete removes the range under the playhead.
-        model.player.seek(toFrame: 3)
-        model.perform(.deleteRange)
-        #expect(model.edit.ranges.map(\.start) == [t(30, 24)])
-
-        let id = try #require(model.edit.ranges.first?.id)
-        model.beginRangeDrag(.start, ofRange: id)
-        model.dragRangeEdge(to: t(1, 1) + t(1, 100))
-        #expect(model.edit.ranges[0].start == t(1, 1))
-        #expect(model.player.currentFrame == 24)
-        model.dragRangeEdge(to: t(41, 24) + t(1, 1))
-        #expect(model.edit.ranges[0].start == t(40, 24))
+        // While trimming, the player shows the source frame at the edge.
+        model.beginRangeDrag(.end, ofRange: first)
+        #expect(model.activeTimeline == nil)
+        #expect(model.player.currentFrame == 11)
+        model.dragRangeEdge(by: t(1, 1))
+        #expect(model.edit.range(id: first)?.end == t(1, 1), "Outward stops at the next section")
+        #expect(model.player.currentFrame == 23)
+        #expect(model.layout?.frameCount == 48)
+        model.dragRangeEdge(by: t(-2, 24))
+        #expect(model.edit.range(id: first)?.end == t(10, 24))
+        #expect(model.player.currentFrame == 9)
         model.endRangeDrag()
-        #expect(model.edit.normalized(in: try #require(model.editBounds)) == model.edit)
+        #expect(model.undoManager.undoActionName == "Adjust Section")
+        try await #require(fixture.eventually { model.activeTimeline?.frameCount == 34 })
+        #expect(model.playheadSourceFrame == 9)
+        #expect(model.playheadFrame == 9)
         // The whole drag is one undo step.
         model.undoManager.undo()
-        #expect(model.edit.ranges[0].start == t(30, 24))
+        #expect(model.edit.range(id: first)?.end == t(1, 2))
+
+        model.beginRangeDrag(.start, ofRange: second)
+        model.dragRangeEdge(by: t(-5, 1))
+        #expect(model.edit.range(id: second)?.start == t(1, 2))
+        model.dragRangeEdge(by: t(1, 24))
+        #expect(model.edit.range(id: second)?.start == t(25, 24))
+        model.endRangeDrag()
+        #expect(model.edit.normalized(in: bounds) == model.edit)
+        try await #require(fixture.eventually { model.activeTimeline?.frameCount == 35 })
     }
 
-    @Test func undoAndRedoCoverRangesGainsAndFades() async throws {
+    @Test func gainReachesThePlayerWithoutRebuildingTheClip() async throws {
         let fixture = try await openFixture()
+        let model = fixture.model
+        let item = model.player.player.currentItem
+        #expect(!model.gainTap.currentEnvelope.isPassThrough)
+        model.setMasterGain(Decibels(12))
+        #expect(model.player.player.currentItem === item)
+        #expect(abs(model.gainTap.currentEnvelope.segments[0].gain - Decibels(12).linear) < 1e-9)
+    }
+
+    @Test func deletingEverySectionEmptiesThePlayerUntilUndo() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        model.seek(toEditedFrame: 30)
+        model.perform(.deleteRange)
+        #expect(model.edit.isEmpty)
+        #expect(!model.player.isLoaded)
+        #expect(model.activeTimeline == nil)
+        #expect(model.layout?.isEmpty == true)
+        #expect(!model.canDeleteRange)
+        #expect(!model.canSplitAtPlayhead)
+        model.perform(.markIn)
+        #expect(model.markIn == nil)
+        model.perform(.togglePlayback)
+        #expect(!model.player.isPlaying)
+
+        model.undoManager.undo()
+        #expect(model.edit.ranges.count == 1)
+        try await #require(fixture.eventually { model.activeTimeline != nil })
+        #expect(model.player.lastFrame == 47)
+        #expect(model.playheadSourceFrame == 30)
+    }
+
+    @Test func undoAndRedoCoverSectionsGainsAndFades() async throws {
+        let fixture = try await openFixture(startsEmpty: true)
         let model = fixture.model
         let undo = model.undoManager
         model.addRange(frames: 0, through: 23)
         let id = try #require(model.selectedRangeID)
-        #expect(undo.undoActionName == "Add Range")
+        #expect(undo.undoActionName == "Add Section")
 
         // A slider drag is one step.
         model.beginContinuousEdit()
@@ -128,7 +276,7 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
     }
 
     @Test func theDefaultFadeFollowsSettingsWithoutAnUndoStep() async throws {
-        let fixture = try await openFixture()
+        let fixture = try await openFixture(startsEmpty: true)
         let model = fixture.model
         #expect(model.edit.defaultFade == t(1, 50))
         model.addRange(frames: 0, through: 23)
@@ -142,122 +290,205 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(EditingSettingsModel(defaults: UserDefaults(suiteName: fixture.suite)!).defaultFadeMilliseconds == 1000)
     }
 
-    @Test func editedPreviewPlaysOnlyKeptRangesAndSourcePlaysTheWholeFile() async throws {
-        let fixture = try await openFixture()
-        let model = fixture.model
-        model.setPreviewMode(.edited)
-        #expect(model.previewMode == .source, "Edited needs a range")
-
-        model.addRange(frames: 24, through: 35)
-        model.addRange(frames: 6, through: 11)
-        model.player.seek(toFrame: 30)
-        model.setPreviewMode(.edited)
-        try await #require(fixture.eventually { model.activeTimeline != nil })
-        #expect(model.player.player.currentItem?.asset is AVComposition)
-        #expect(model.player.lastFrame == 17)
-        #expect(model.player.duration == t(3, 4))
-        #expect(model.player.currentFrame == 12)
-        #expect(model.playheadSourceFrame == 30)
-        let composition = try #require(model.player.player.currentItem?.asset as? AVComposition)
-        #expect(composition.duration == CMTime(value: 3, timescale: 4))
-        #expect(model.player.player.currentItem?.audioMix != nil)
-        #expect(!model.gainTap.currentEnvelope.isPassThrough)
-
-        // Gain reaches the tap at once, without rebuilding the composition.
-        let item = model.player.player.currentItem
-        model.setMasterGain(Decibels(12))
-        #expect(model.player.player.currentItem === item)
-        #expect(abs(model.gainTap.currentEnvelope.segments[0].gain - Decibels(12).linear) < 1e-9)
-
-        // Scrubbing into a gap lands on the next kept frame.
-        model.scrub(toSourceFrame: 15)
-        #expect(model.playheadSourceFrame == 24)
-
-        // New range timing rebuilds it.
-        model.addRange(frames: 40, through: 47)
-        try await #require(fixture.eventually { model.player.lastFrame == 25 })
-        #expect(model.playheadSourceFrame == 24)
-
-        model.setPreviewMode(.source)
-        #expect(model.activeTimeline == nil)
-        #expect(model.player.player.currentItem?.asset is AVURLAsset)
-        #expect(model.player.lastFrame == 47)
-        #expect(model.player.currentFrame == 24)
-        #expect(model.gainTap.currentEnvelope.isPassThrough)
-    }
-
-    @Test func pendingBuildUsesTheLatestTransportAndRejectsAnObsoleteLayoutDuringDrag() async throws {
-        let fixture = try await openFixture()
+    @Test func firstBuildUsesTheLatestSectionsGainAndPlayhead() async throws {
+        let fixture = try EditorFixture()
         let model = fixture.model
         let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
         model.buildEditedPreview = gate.build
-        model.addRange(frames: 2, through: 40)
-        let original = model.player.player.currentItem
-        model.player.togglePlayPause()
-        model.setPreviewMode(.edited)
-        try await #require(fixture.eventually { gate.count == 1 })
+        model.open(try fixture.file("clip.mp4"))
+        try await #require(fixture.eventually { model.canUseTransport && gate.count == 1 })
+        let original = try #require(model.player.player.currentItem)
+        #expect(original.asset is AVURLAsset)
 
-        model.player.stop()
         model.seek(toSourceFrame: 26)
-        model.beginContinuousEdit()
-        model.addRange(frames: 43, through: 45)
-        gate.release(1)
-        try await #require(fixture.eventually { model.previewTask == nil })
-        #expect(model.player.player.currentItem === original)
-        #expect(model.activeTimeline == nil)
-        #expect(model.gainTap.currentEnvelope.isPassThrough)
-        #expect(gate.count == 1)
-
-        model.player.shuttleForward()
-        #expect(model.player.rate == 1)
-        model.endContinuousEdit("Adjust Ranges")
-        try await #require(fixture.eventually { gate.count == 2 })
-        model.player.stop()
+        model.splitAtPlayhead()
+        model.setMasterGain(Decibels(3))
         model.seek(toSourceFrame: 44)
-        gate.release(2)
+        #expect(model.player.player.currentItem === original)
+        gate.release(1)
         try await #require(fixture.eventually { model.activeTimeline != nil })
-        #expect(model.activeTimeline?.segments.map(\.sourceStart) == [t(2, 24), t(43, 24)])
-        #expect(model.gainTap.currentEnvelope.segments.count == 2)
+        #expect(gate.count == 1)
+        #expect(model.activeTimeline?.segments.map(\.sourceStart) == [.zero, t(26, 24)])
+        let envelope = model.gainTap.currentEnvelope
+        #expect(envelope.segments.count == 2)
+        #expect(envelope.segments.first?.gain == Decibels(3).linear)
         #expect(model.playheadSourceFrame == 44)
-        #expect(model.player.rate == 0)
     }
 
-    @Test func buildFailureAndPlaybackFailureFallBackAtTheCurrentSourceFrame() async throws {
+    @Test(arguments: [false, true])
+    func deletingTheLastSectionCancelsAPendingBuild(afterFirstBuild: Bool) async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        let file = try fixture.file("clip.mp4")
+        if afterFirstBuild {
+            model.open(file)
+            try await #require(fixture.eventually { model.activeTimeline != nil })
+        }
+        model.buildEditedPreview = gate.build
+        if afterFirstBuild {
+            model.seek(toEditedFrame: 24)
+            model.splitAtPlayhead()
+            model.deleteSelectedRange()
+        } else {
+            model.open(file)
+        }
+        try await #require(fixture.eventually { gate.count == 1 })
+        let build = try #require(model.previewTask)
+        model.seek(toEditedFrame: 10)
+        model.perform(.togglePlayback)
+        #expect(model.player.isPlaying == !afterFirstBuild)
+
+        model.perform(.deleteRange)
+        #expect(model.edit.isEmpty)
+        #expect(model.previewTask == nil)
+        #expect(model.player.player.currentItem == nil)
+        #expect(!model.player.isPlaying)
+        gate.release(1)
+        await build.value
+        #expect(model.activeTimeline == nil)
+        #expect(model.player.player.currentItem == nil)
+        #expect(gate.count == 1)
+    }
+
+    @Test func startingAnEdgeTrimCancelsTheInFlightBuild() async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        model.buildEditedPreview = gate.build
+        model.open(try fixture.file("trim.mov"))
+        try await #require(fixture.eventually { gate.count == 1 })
+        let obsolete = try #require(model.previewTask)
+        let id = try #require(model.edit.ranges.first?.id)
+        model.beginRangeDrag(.end, ofRange: id)
+        model.dragRangeEdge(by: t(-3, 24))
+        let trimItem = try #require(model.player.player.currentItem)
+
+        gate.release(1)
+        await obsolete.value
+        #expect(model.activeTimeline == nil)
+        #expect(model.player.player.currentItem === trimItem)
+        #expect(model.playheadSourceFrame == 44)
+        #expect(!model.canUseTransport)
+
+        model.endRangeDrag()
+        try await #require(fixture.eventually { gate.count == 2 })
+        gate.release(2)
+        try await #require(fixture.eventually { model.canUseTransport })
+        #expect(model.player.lastFrame == 44)
+        #expect(model.playheadSourceFrame == 44)
+    }
+
+    @Test(arguments: [false, true])
+    func rebuildBlocksStaleTransportAndResumesOnTheCurrentCut(duringFirstBuild: Bool) async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        let file = try fixture.file("clip.mp4")
+        if !duringFirstBuild {
+            model.open(file)
+            try await #require(fixture.eventually { model.activeTimeline != nil })
+        }
+        model.buildEditedPreview = gate.build
+        if duringFirstBuild {
+            model.open(file)
+            try await #require(fixture.eventually { gate.count == 1 })
+        }
+        model.seek(toEditedFrame: 24)
+        model.splitAtPlayhead()
+        model.seek(toEditedFrame: 12)
+        model.perform(.shuttleForward)
+        #expect(model.player.rate == 1)
+        model.deleteSelectedRange()
+
+        #expect(model.player.player.currentItem == nil)
+        #expect(!model.canUseTransport)
+        try await #require(fixture.eventually { gate.count == 1 })
+        let frame = model.playheadSourceFrame
+        exerciseUnavailableTransport(model)
+        #expect(model.playheadSourceFrame == frame)
+        #expect(model.player.player.currentItem == nil)
+
+        model.scrub(toEditedFrame: 6)
+        #expect(model.playheadSourceFrame == 6)
+        gate.release(1)
+        if duringFirstBuild {
+            try await #require(fixture.eventually { gate.count == 2 })
+            #expect(model.player.player.currentItem == nil)
+            #expect(model.playheadSourceFrame == 6)
+            gate.release(2)
+        }
+        try await #require(fixture.eventually { model.canUseTransport })
+        #expect(model.player.lastFrame == 23)
+        #expect(model.player.rate == 1)
+        model.perform(.goToEnd)
+        #expect(model.playheadSourceFrame == 23)
+    }
+
+    @Test func gappedPreviewFailureParksOnAKeptFrameAndCanRetryWithoutEditing() async throws {
         let fixture = try await openFixture()
         let model = fixture.model
         let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
         model.buildEditedPreview = gate.build
-        model.addRange(frames: 6, through: 11)
-        model.addRange(frames: 24, through: 40)
-        model.seek(toSourceFrame: 8)
-        model.setPreviewMode(.edited)
+        model.seek(toEditedFrame: 12)
+        model.markInAtPlayhead()
+        model.seek(toEditedFrame: 23)
+        model.markOutAtPlayhead()
+        model.seek(toSourceFrame: 20)
+        model.deleteSelectedRange()
+        let edit = model.edit
         try await #require(fixture.eventually { gate.count == 1 })
-        model.seek(toSourceFrame: 28)
         gate.release(1, failing: true)
         try await #require(fixture.eventually { model.editedPreviewError != nil })
-        #expect(model.previewMode == .source)
-        #expect(model.playheadSourceFrame == 28)
-        #expect(model.player.rate == 0)
 
-        model.setPreviewMode(.edited)
+        #expect(model.activeTimeline == nil)
+        let still = try #require(model.player.player.currentItem)
+        #expect(still.asset is AVURLAsset)
+        #expect(model.playheadSourceFrame == 24)
+        #expect(!model.canUseTransport)
+        exerciseUnavailableTransport(model)
+        #expect(model.player.player.currentItem === still)
+        #expect(model.player.currentFrame == 24)
+        #expect(model.playheadSourceFrame == 24)
+
+        model.retryEditedPreview()
         try await #require(fixture.eventually { gate.count == 2 })
         gate.release(2)
-        try await #require(fixture.eventually { model.activeTimeline != nil })
+        try await #require(fixture.eventually { model.canUseTransport })
+        #expect(model.editedPreviewError == nil)
+        #expect(model.edit == edit)
+        #expect(model.playheadSourceFrame == 24)
+        model.perform(.goToStart)
+        #expect(model.playheadSourceFrame == 0)
+
         model.seek(toSourceFrame: 35)
-        model.addRange(frames: 43, through: 45)
-        try await #require(fixture.eventually { gate.count == 3 })
-        let task = try #require(model.previewTask)
         let item = try #require(model.player.player.currentItem)
         NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
-        #expect(model.previewMode == .source)
         #expect(model.activeTimeline == nil)
         #expect(model.playheadSourceFrame == 35)
         #expect(model.player.rate == 0)
         #expect(model.editedPreviewError != nil)
-        gate.release(3)
-        await task.value
-        #expect(model.activeTimeline == nil)
-        #expect(model.playheadSourceFrame == 35)
+
+        model.selectedRangeIDs = Set(edit.ranges.map(\.id))
+        model.perform(.deleteRange)
+        #expect(model.edit.isEmpty)
+        #expect(model.editedPreviewError == nil)
+        #expect(model.player.player.currentItem == nil)
+    }
+
+    private func exerciseUnavailableTransport(_ model: EditorModel) {
+        for command: TransportCommand in [
+            .goToStart, .goToEnd, .stepFrames(-1), .stepFrames(1), .stepSeconds(1),
+            .togglePlayback, .shuttleForward, .shuttleReverse,
+        ] {
+            #expect(model.perform(command))
+            #expect(model.player.rate == 0)
+        }
     }
 
     @Test func gainControlsClampAndFadeToggleUsesTheSettingsDefault() async throws {
@@ -273,7 +504,7 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
             #expect(GainControl.steppedGain(from: .maximum, by: 0.5, floor: floor) == .maximum)
         }
 
-        let fixture = try await openFixture()
+        let fixture = try await openFixture(startsEmpty: true)
         let model = fixture.model
         model.addRange(frames: 0, through: 30)
         let id = try #require(model.selectedRangeID)
@@ -288,50 +519,36 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(model.edit.effectiveFadeIn(of: range) == t(1, 10))
     }
 
-    @Test func deletingTheLastRangeReturnsToSource() async throws {
+    @Test func openingAnotherSourceStartsAFreshWholeSection() async throws {
         let fixture = try await openFixture()
         let model = fixture.model
-        model.addRange(frames: 0, through: 11)
-        model.setPreviewMode(.edited)
-        try await #require(fixture.eventually { model.activeTimeline != nil })
-        model.deleteRange(id: try #require(model.edit.ranges.first?.id))
-        #expect(model.previewMode == .source)
-        #expect(model.activeTimeline == nil)
-        #expect(model.player.lastFrame == 47)
-        // Undo brings the range back; the preview stays on Source until chosen again.
-        model.undoManager.undo()
-        #expect(model.edit.ranges.count == 1)
-        #expect(model.previewMode == .source)
-    }
-
-    @Test func openingAnotherSourceStartsAFreshEdit() async throws {
-        let fixture = try await openFixture()
-        let model = fixture.model
-        model.addRange(frames: 0, through: 11)
-        model.player.seek(toFrame: 20)
+        model.seek(toEditedFrame: 12)
+        model.splitAtPlayhead()
+        model.seek(toEditedFrame: 20)
         model.perform(.markIn)
-        model.setPreviewMode(.edited)
-        try await #require(fixture.eventually { model.activeTimeline != nil })
         model.open(try fixture.file("other.mp4"))
         try await #require(fixture.eventually { model.isReady && model.media?.source.lastPathComponent == "other.mp4" })
-        #expect(model.edit.isEmpty)
+        #expect(model.edit.ranges.count == 1)
+        #expect(model.edit.ranges.first?.end == t(2, 1))
         #expect(model.markIn == nil)
-        #expect(model.previewMode == .source)
-        #expect(model.activeTimeline == nil)
+        #expect(model.selectedRangeIDs.isEmpty)
         #expect(!model.undoManager.canUndo)
+        try await #require(fixture.eventually { model.activeTimeline?.segments.count == 1 })
     }
 
     @Test func usesTheWindowUndoManagerOnceAttached() async throws {
         let fixture = try await openFixture()
         let model = fixture.model
         let window = UndoManager()
-        model.addRange(frames: 0, through: 11)
+        model.seek(toEditedFrame: 12)
+        model.splitAtPlayhead()
         model.attach(undoManager: window)
         #expect(!window.canUndo)
-        model.addRange(frames: 20, through: 30)
+        model.seek(toEditedFrame: 30)
+        model.splitAtPlayhead()
         #expect(window.canUndo)
         window.undo()
-        #expect(model.edit.ranges.count == 1)
+        #expect(model.edit.ranges.count == 2)
     }
 }
 
@@ -344,6 +561,10 @@ private final class PreviewBuildGate {
         count += 1
         try await withCheckedThrowingContinuation { waiting[count] = $0 }
         return try await builder.makePreview(for: timeline)
+    }
+
+    func releaseAll() {
+        for index in Array(waiting.keys) { release(index) }
     }
 
     func release(_ index: Int, failing: Bool = false) {
@@ -382,71 +603,90 @@ private final class PreviewBuildGate {
 
 @MainActor
 @Suite struct TimelineRangeLaneTests {
+    private static let first = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    private static let second = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+
+    /// Source 0.5…1 s and 1.5…2 s kept: on the timeline they sit end to end, 0…0.5 and 0.5…1 s.
     private func canvas() -> TimelineCanvas {
         let canvas = TimelineCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 174))
         canvas.pointsPerSecond = 100
-        canvas.editState = TimelineEditState(ranges: [
-            EditorModel.Span(KeepRange(id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, start: t(1, 2), end: t(1, 1))),
-            EditorModel.Span(KeepRange(id: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!, start: t(1, 1), end: t(3, 2))),
+        let bounds = EditBounds(grid: FrameGrid(rate: FrameRate(numerator: 24, denominator: 1)!, frameCount: 48), duration: t(2, 1))
+        let edit = EditModel(ranges: [
+            KeepRange(id: Self.first, start: t(1, 2), end: t(1, 1)), KeepRange(id: Self.second, start: t(3, 2), end: t(2, 1)),
         ])
+        canvas.editState = TimelineEditState(layout: EditedLayout(edit: edit, bounds: bounds))
         return canvas
     }
 
-    @Test func grabsTheNearestEdgeOrSelectsARange() {
+    @Test func grabsTheNearestEdgeOrSelectsASection() {
         let canvas = canvas()
-        let first = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
-        let second = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
         let laneY = TimelineCanvas.Layout.rangeTop + 4
-        #expect(canvas.rangeHit(at: NSPoint(x: 52, y: laneY)) == .edge(first, .start))
-        #expect(canvas.rangeHit(at: NSPoint(x: 75, y: laneY)) == .range(first))
-        // On the shared boundary at 100 points, the side the pointer is on wins.
-        #expect(canvas.rangeHit(at: NSPoint(x: 98, y: laneY)) == .edge(first, .end))
-        #expect(canvas.rangeHit(at: NSPoint(x: 102, y: laneY)) == .edge(second, .start))
+        #expect(canvas.rangeHit(at: NSPoint(x: 2, y: laneY)) == .edge(Self.first, .start))
+        #expect(canvas.rangeHit(at: NSPoint(x: 25, y: laneY)) == .section(Self.first))
+        // On the cut at 50 points, the side the pointer is on wins.
+        #expect(canvas.rangeHit(at: NSPoint(x: 48, y: laneY)) == .edge(Self.first, .end))
+        #expect(canvas.rangeHit(at: NSPoint(x: 52, y: laneY)) == .edge(Self.second, .start))
+        #expect(canvas.rangeHit(at: NSPoint(x: 75, y: laneY)) == .section(Self.second))
         #expect(canvas.rangeHit(at: NSPoint(x: 300, y: laneY)) == nil)
-        // Outside the lane the timeline scrubs.
-        #expect(canvas.rangeHit(at: NSPoint(x: 75, y: 5)) == nil)
+        // Outside the lane there are no edges to grab.
+        #expect(canvas.rangeHit(at: NSPoint(x: 2, y: 5)) == nil)
     }
 
-    @Test func clickKeepsTheEdgeAndAnOffCentreDragUsesThePointerDelta() async throws {
+    @Test func clickingSelectsASectionAndDraggingAnEdgeTrimsByThePointerDelta() async throws {
         let fixture = try EditorFixture()
         let editor = fixture.model
         editor.open(try fixture.file("trim.mov"))
-        try await #require(fixture.eventually { editor.isReady })
-        editor.addRange(frames: 12, through: 23)
+        try await #require(fixture.eventually { editor.activeTimeline != nil })
+        editor.seek(toEditedFrame: 24)
+        editor.splitAtPlayhead()
+        let (first, second) = (editor.edit.ranges[0].id, editor.edit.ranges[1].id)
+        editor.selectRange(nil)
         let canvas = canvas()
         canvas.pointsPerSecond = 96
         canvas.content = editor.timelineContent
-        canvas.editState.ranges = EditorModel.layout(of: editor.edit)
+        canvas.editState = TimelineEditState(layout: editor.layout)
         canvas.onSelectRange = { editor.selectRange($0) }
+        canvas.onScrub = { scrub in
+            if case let .moved(frame) = scrub { editor.scrub(toEditedFrame: frame) }
+        }
         canvas.onRangeDrag = { event in
             switch event {
             case let .began(id, edge): editor.beginRangeDrag(edge, ofRange: id)
-            case let .moved(time): editor.dragRangeEdge(to: time)
+            case let .moved(delta): editor.dragRangeEdge(by: delta)
             case .ended: editor.endRangeDrag()
             }
         }
         let window = NSWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: true)
         window.contentView = canvas
-        func event(_ type: NSEvent.EventType, at x: CGFloat) throws -> NSEvent {
-            let point = canvas.convert(NSPoint(x: x, y: TimelineCanvas.Layout.rangeTop + 3), to: nil)
+        func event(_ type: NSEvent.EventType, at x: CGFloat, y: CGFloat = TimelineCanvas.Layout.rangeTop + 3) throws -> NSEvent {
+            let point = canvas.convert(NSPoint(x: x, y: y), to: nil)
             return try #require(NSEvent.mouseEvent(
                 with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 0
             ))
         }
 
-        canvas.mouseDown(with: try event(.leftMouseDown, at: 51))
-        canvas.mouseUp(with: try event(.leftMouseUp, at: 51))
-        #expect(editor.edit.ranges.first?.start == t(12, 24))
-        #expect(editor.undoManager.undoActionName == "Add Range")
+        // A click in the filmstrip selects the section under it and moves the playhead there.
+        let filmstripY = TimelineCanvas.Layout.filmstripTop + 10
+        canvas.mouseDown(with: try event(.leftMouseDown, at: 150, y: filmstripY))
+        canvas.mouseUp(with: try event(.leftMouseUp, at: 150, y: filmstripY))
+        #expect(editor.selectedRangeID == second)
+        #expect(editor.playheadFrame == 37)
 
-        canvas.mouseDown(with: try event(.leftMouseDown, at: 51))
-        canvas.mouseDragged(with: try event(.leftMouseDragged, at: 63))
-        canvas.mouseUp(with: try event(.leftMouseUp, at: 63))
-        #expect(editor.edit.ranges.first?.start == t(15, 24))
-        #expect(editor.undoManager.undoActionName == "Adjust Range")
+        // A click on an edge keeps it; dragging it moves it by the pointer's movement.
+        canvas.mouseDown(with: try event(.leftMouseDown, at: 95))
+        canvas.mouseUp(with: try event(.leftMouseUp, at: 95))
+        #expect(editor.selectedRangeID == first)
+        #expect(editor.edit.ranges.first?.end == t(1, 1))
+        #expect(editor.undoManager.undoActionName == "Split Section")
+
+        canvas.mouseDown(with: try event(.leftMouseDown, at: 95))
+        canvas.mouseDragged(with: try event(.leftMouseDragged, at: 83))
+        canvas.mouseUp(with: try event(.leftMouseUp, at: 83))
+        #expect(editor.edit.ranges.first?.end == t(21, 24))
+        #expect(editor.undoManager.undoActionName == "Adjust Section")
         editor.undoManager.undo()
-        #expect(editor.edit.ranges.first?.start == t(12, 24))
+        #expect(editor.edit.ranges.first?.end == t(1, 1))
     }
 
     @Test func outMarkUsesThePartialLastAudioFrameBoundary() throws {
@@ -457,24 +697,165 @@ private final class PreviewBuildGate {
         #expect(content.duration == 1.99)
     }
 
-    @Test func drawsRangesAndMarks() throws {
+    @Test func clickingAFilmstripCutSelectsAndSeeksToTheRightSection() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("cut.mov"))
+        try await #require(fixture.eventually { editor.activeTimeline != nil })
+        editor.replaceEdit(with: EditModel(ranges: [
+            KeepRange(id: Self.first, start: .zero, end: t(2, 24)),
+            KeepRange(id: Self.second, start: t(1, 1), end: t(2, 1)),
+        ]), actionName: "Set Up Cut")
+        try await #require(fixture.eventually { editor.activeTimeline?.frameCount == 26 })
+
+        let canvas = canvas()
+        canvas.pointsPerSecond = 96
+        canvas.editState = TimelineEditState(layout: editor.layout)
+        canvas.onSelectRange = { editor.selectRange($0) }
+        canvas.onScrub = {
+            if case let .moved(frame) = $0 { editor.scrub(toEditedFrame: frame) }
+        }
+        let window = NSWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.contentView = canvas
+        let cut = canvas.convert(NSPoint(x: 8, y: TimelineCanvas.Layout.filmstripTop + 10), to: nil)
+        canvas.mouseDown(with: try mouseEvent(.leftMouseDown, at: cut, in: window))
+        #expect(editor.selectedRangeID == Self.second)
+        #expect(editor.playheadSourceFrame == 24)
+        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: cut, in: window))
+        #expect(editor.playheadSourceFrame == 24)
+    }
+
+    @Test func changingTheViewportBetweenDragAndMouseUpKeepsTheDisplayedTrim() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("zoomed-trim.mov"))
+        try await #require(fixture.eventually { editor.activeTimeline != nil })
+        editor.seek(toEditedFrame: 24)
+        editor.splitAtPlayhead()
+        let id = editor.edit.ranges[0].id
+
+        let rect = NSRect(x: 0, y: 0, width: 200, height: 174)
+        let window = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: true)
+        let scroll = TimelineScrollView(frame: rect)
+        window.contentView = scroll
+        let canvas = scroll.canvas
+        scroll.configure(content: try #require(editor.timelineContent), thumbnails: nil)
+        scroll.update(TimelineEditState(layout: editor.layout))
+        scroll.apply(.init(id: 1, action: .zoomIn))
+        scroll.apply(.init(id: 2, action: .zoomIn))
+        let cutX = canvas.x(of: t(1, 1))
+        scroll.contentView.scroll(to: NSPoint(x: cutX - 100, y: 0))
+        canvas.onRangeDrag = { [weak scroll] event in
+            switch event {
+            case let .began(id, edge): editor.beginRangeDrag(edge, ofRange: id)
+            case let .moved(delta):
+                editor.dragRangeEdge(by: delta)
+                scroll?.update(TimelineEditState(layout: editor.layout))
+            case .ended: editor.endRangeDrag()
+            }
+        }
+
+        let start = canvas.convert(NSPoint(x: cutX - 1, y: TimelineCanvas.Layout.rangeTop + 3), to: nil)
+        let end = NSPoint(x: start.x - canvas.pointsPerSecond / 8, y: start.y)
+        canvas.mouseDown(with: try mouseEvent(.leftMouseDown, at: start, in: window))
+        canvas.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: end, in: window))
+        try #require(editor.edit.range(id: id)?.end == t(21, 24))
+        let origin = scroll.contentView.bounds.minX
+        scroll.movePlayhead(to: 0, isPlaying: false)
+        #expect(scroll.contentView.bounds.minX == origin)
+        scroll.contentView.scroll(to: NSPoint(x: origin + 40, y: 0))
+        try #require(scroll.contentView.bounds.minX != origin)
+
+        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: end, in: window))
+        #expect(editor.edit.range(id: id)?.end == t(21, 24))
+        #expect(editor.undoManager.undoActionName == "Adjust Section")
+    }
+
+    @Test func shortFilmstripTileUsesOnlyItsOwnSectionAndFitsTheCachedImage() async throws {
+        let fixture = try EditorFixture()
+        let media = try FakeIngest.media(for: fixture.file("filmstrip.mov"), root: fixture.root)
+        let canvas = canvas()
+        canvas.pointsPerSecond = 96
+        let content = TimelineContent(media: media, lastFrame: 47)
+        canvas.content = content
+        canvas.editState = TimelineEditState(layout: EditedLayout(edit: EditModel(ranges: [
+            KeepRange(start: .zero, end: t(2, 24)),
+            KeepRange(start: t(1, 1), end: t(25, 24)),
+        ]), bounds: content.editBounds))
+        let gap = try thumbnail(width: 32, height: 16, color: CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+        let kept = try thumbnail(width: 8, height: 32, color: CGColor(red: 1, green: 0, blue: 1, alpha: 1))
+        let provider = ThumbnailProvider(media: media) { frame in
+            switch frame {
+            case 23: gap
+            case 24: kept
+            default: throw CocoaError(.fileReadNoSuchFile)
+            }
+        }
+        _ = provider.image(forFrame: 23)
+        try await #require(fixture.eventually { provider.image(forFrame: 23) != nil })
+        canvas.thumbnails = provider
+
+        // This samples the centre of the one-frame tile (x = 8…12).
+        func tileColor() throws -> NSColor {
+            let bitmap = try #require(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+            canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / canvas.bounds.width
+            let y = TimelineCanvas.Layout.filmstripTop + TimelineCanvas.Layout.filmstrip / 2
+            return try #require(bitmap.colorAt(x: Int(10 * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB))
+        }
+        let pending = try tileColor()
+        #expect(pending.greenComponent - pending.redComponent < 0.3)
+        try await #require(fixture.eventually { provider.image(forFrame: 24) != nil })
+        let loaded = try tileColor()
+        #expect(min(loaded.redComponent, loaded.blueComponent) - loaded.greenComponent > 0.5, "\(loaded)")
+    }
+
+    private func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 0
+        ))
+    }
+
+    private func thumbnail(width: Int, height: Int, color: CGColor) throws -> CGImage {
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.setFillColor(color)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try #require(context.makeImage())
+    }
+
+    @Test func drawsSectionsWithTheSelectionHighlightedAndAnEmptyState() throws {
         let fixtureMedia = try EditorFixtureMedia.make()
         let canvas = canvas()
         canvas.content = TimelineContent(media: fixtureMedia, lastFrame: 47)
-        canvas.editState.selectedRangeID = canvas.editState.ranges.first?.id
+        canvas.editState.selectedRangeIDs = [Self.first]
         canvas.editState.markIn = 3
-        let bitmap = try #require(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
-        canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
-        // The dimmed area before the first range is darker than the kept area.
-        let scale = CGFloat(bitmap.pixelsWide) / canvas.bounds.width
-        func brightness(x: CGFloat, y: CGFloat) throws -> CGFloat {
-            let color = bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB)
-            return try #require(color).brightnessComponent
+        func render() throws -> NSBitmapImageRep {
+            let bitmap = try #require(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+            canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
+            return bitmap
         }
-        let y = TimelineCanvas.Layout.filmstripTop + 70
-        let dimmed = try brightness(x: 20, y: y)
-        let kept = try brightness(x: 75, y: y)
-        #expect(dimmed < kept)
+        func color(_ bitmap: NSBitmapImageRep, x: CGFloat, y: CGFloat) throws -> NSColor {
+            let scale = CGFloat(bitmap.pixelsWide) / canvas.bounds.width
+            return try #require(bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB))
+        }
+        let bitmap = try render()
+        // The selected section's bar is stronger than the other's; past the clip's end there is none.
+        let laneY = TimelineCanvas.Layout.rangeTop + 8
+        let selected = try color(bitmap, x: 30, y: laneY)
+        let other = try color(bitmap, x: 80, y: laneY)
+        let past = try color(bitmap, x: 200, y: laneY)
+        #expect(selected.alphaComponent > 0 && selected != other)
+        #expect(other != past)
+
+        canvas.editState = TimelineEditState(layout: EditedLayout(
+            edit: EditModel(), bounds: EditBounds(grid: FrameGrid(rate: FrameRate(numerator: 24, denominator: 1)!, frameCount: 48), duration: t(2, 1))
+        ))
+        #expect(canvas.accessibilityValue() as? String == "All sections deleted")
+        _ = try render()
     }
 }
 
@@ -498,7 +879,7 @@ private enum EditorFixtureMedia {
     }
 }
 
-/// The Edited preview playing in a real AVPlayer from a synthetic source: the gain tap runs
+/// The edited clip playing in a real AVPlayer from a synthetic source: the gain tap runs
 /// in real time and drives the level meter.
 @MainActor
 @Suite(.enabled(if: AppMediaTools.paths != nil, "Managed ffmpeg/ffprobe are not installed"))
@@ -524,9 +905,12 @@ struct EditedPlaybackTests {
             makeIngest: { { url, progress in try await ingestor.ingest(url, progress: progress) } }
         )
         defer { model.close() }
+        // Hold the edited clip back so the source plays first.
+        let gate = PreviewBuildGate()
+        model.buildEditedPreview = gate.build
         model.player.player.volume = 0.05
         model.open(source)
-        try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
+        try await #require(fixture.eventually { fixture.recents.urls.count == 1 && gate.count == 1 })
         let item = try #require(model.player.player.currentItem)
         let tracks = try await item.asset.loadTracks(withMediaType: .audio)
         try #require(tracks.count == 2)
@@ -534,7 +918,6 @@ struct EditedPlaybackTests {
         #expect(item.tracks.filter { $0.assetTrack?.mediaType == .audio && $0.isEnabled }.map {
             $0.assetTrack?.trackID
         } == [tracks[1].trackID])
-        model.addRange(frames: 1, through: 110)
         model.seek(toSourceFrame: 50)
         model.player.shuttleForward()
         try await #require(fixture.eventually { model.gainTap.meter.reading().left > 0.05 })
@@ -542,19 +925,11 @@ struct EditedPlaybackTests {
         model.player.shuttleForward()
         #expect(model.player.rate == 2)
         model.gainTap.meter.reset()
-        model.setPreviewMode(.edited)
+        gate.release(1)
         try await #require(fixture.eventually { model.activeTimeline != nil && model.player.player.rate == 2 })
+        #expect(model.player.player.currentItem?.asset is AVComposition)
         try await #require(fixture.eventually { model.gainTap.meter.reading().left > 0.05 })
         model.player.stop()
-
-        model.seek(toSourceFrame: 70)
-        try #require(model.player.player.currentItem?.canPlayReverse == true)
-        model.player.shuttleReverse()
-        #expect(model.player.rate == -1)
-        model.setPreviewMode(.source)
-        try await #require(fixture.eventually { model.player.player.currentItem?.status == .readyToPlay })
-        try #require(model.player.player.currentItem?.canPlayReverse == true)
-        try await #require(fixture.eventually { model.player.player.rate == -1 })
     }
 
     @Test func editedPlaybackMetersBoostedOutput() async throws {
@@ -579,15 +954,21 @@ struct EditedPlaybackTests {
         )
         model.open(source)
         let deadline = ContinuousClock.now + .seconds(20)
-        while !model.isReady, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        try #require(model.isReady)
-        model.addRange(frames: 0, through: 23)
-        model.addRange(frames: 48, through: 71)
-        model.setMasterGain(Decibels(12))
-        model.player.player.volume = 0.05
-        model.setPreviewMode(.edited)
         while model.activeTimeline == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         try #require(model.activeTimeline != nil)
+        // Cut out source frames 24…47: the clip joins 0…23 and 48…71.
+        model.seek(toEditedFrame: 24)
+        model.markInAtPlayhead()
+        model.seek(toEditedFrame: 47)
+        model.markOutAtPlayhead()
+        model.deleteSelectedRange()
+        model.setMasterGain(Decibels(12))
+        model.player.player.volume = 0.05
+        while model.activeTimeline?.segments.count != 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(model.activeTimeline?.segments.count == 2)
+        model.player.goToStart()
         model.player.togglePlayPause()
         var loudest: Float = 0
         while ContinuousClock.now < deadline, model.player.currentFrame < 30 {
@@ -595,7 +976,8 @@ struct EditedPlaybackTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         model.player.stop()
-        #expect(model.player.currentFrame >= 30, "Edited playback reached the second range")
+        #expect(model.player.currentFrame >= 30, "Edited playback reached the second section")
+        #expect(model.playheadSourceFrame >= 54)
         // The sine is about −18 dBFS; +12 dB lifts it to about −6 dBFS.
         #expect(loudest > 0.4, "Metered peak \(loudest)")
         model.close()

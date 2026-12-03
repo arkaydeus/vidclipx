@@ -44,11 +44,14 @@ thumbnails are cached in `~/Library/Caches/VidClipX/media`, keyed by the file's 
 modification time. The media integration tests (`mise run test`, `mise run test-app`) need the managed
 ffmpeg/ffprobe installed (launch the app once), and are skipped otherwise.
 
-In the editor, I and O mark keep-ranges. Ranges can be split (⌘B), deleted and trimmed on the
-timeline, with master and per-range gain and edge fades. Every edit can be undone. The toolbar's
-Source/Edited toggle previews the whole file or only the kept ranges joined.
+In the editor, a newly opened video starts as one section covering all of it. The Scissors
+button (⌘B) splits the section at the playhead, and Delete (the button or the Delete key) removes
+the selected section; the timeline closes up and the player plays only what is left. I then O
+cut out a section and select it. Section edges can be dragged to trim, or outward to recover
+deleted frames, with master and per-section gain and edge fades. Every edit can be undone.
+An empty edit offers **Restore Whole Video**, including after reopening a project or autosave.
 
-Export (toolbar, or File → Export…, ⌘E) joins the kept ranges into one file and always reads the
+Export (toolbar, or File → Export…, ⌘E) joins the kept sections into one file and always reads the
 original (never the preview proxy), saving to `<library>/Exports` by default. For H.264 and HEVC
 sources the default is Passthrough (smart render): the video between keyframes is copied and only
 the frames near each cut are re-encoded. Passthrough results are checked with ffprobe before

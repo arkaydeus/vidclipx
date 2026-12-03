@@ -3,7 +3,7 @@ import SwiftUI
 import VidClipXCore
 
 /// The main window once tools are ready: Library sidebar, the editor (player, transport and
-/// timeline), the inspector, and the URL field, Source/Edited toggle and Export in the toolbar.
+/// timeline), the inspector, and the URL field and Export in the toolbar.
 struct MainWindowView: View {
     @Environment(DownloadModel.self) private var downloads
     @Environment(LibraryModel.self) private var library
@@ -78,9 +78,6 @@ struct MainWindowView: View {
                 URLField(text: $urlText) { submit() }
             }
             ToolbarItem(placement: .primaryAction) {
-                PreviewModePicker()
-            }
-            ToolbarItem(placement: .primaryAction) {
                 ExportToolbarView()
             }
             ToolbarItem(placement: .primaryAction) {
@@ -152,25 +149,6 @@ struct MainWindowView: View {
     private func submit() {
         guard !urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if downloads.submit(urlText) { urlText = "" }
-    }
-}
-
-/// Source plays the whole file; Edited plays only the kept ranges with gain and fades.
-private struct PreviewModePicker: View {
-    @Environment(EditorModel.self) private var editor
-
-    var body: some View {
-        Picker("Preview", selection: Binding(get: { editor.previewMode }, set: { editor.setPreviewMode($0) })) {
-            ForEach(EditorModel.PreviewMode.allCases) { mode in
-                Text(mode.title).tag(mode)
-            }
-        }
-        .pickerStyle(.segmented)
-        .fixedSize()
-        .disabled(!editor.isReady || (editor.previewMode == .source && !editor.canPreviewEdited))
-        .help(editor.canPreviewEdited || editor.previewMode == .edited
-            ? "Source plays the whole file. Edited plays only the kept ranges, joined, with gain and fades."
-            : "Add a keep-range (I, then O) to preview the edit.")
     }
 }
 

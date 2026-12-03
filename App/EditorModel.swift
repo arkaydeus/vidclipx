@@ -117,36 +117,39 @@ final class EditorModel {
     /// Bumped to move keyboard focus to the editor (after opening a file, or a click).
     private(set) var focusRequest = 0
 
-    // MARK: Editing state (spec §4.5–4.6). Methods are in EditorEditing.swift.
-
-    enum PreviewMode: String, CaseIterable, Identifiable {
-        case source, edited
-        var id: Self { self }
-        var title: String { self == .source ? "Source" : "Edited" }
-    }
+    // MARK: Editing state (spec §4.4–4.6). Methods are in EditorEditing.swift.
 
     /// The edit of the open source.
     var edit = EditModel()
-    var selectedRangeID: UUID?
+    /// The selected sections: one after a click or split, several after marking across a cut.
+    var selectedRangeIDs: Set<UUID> = []
     /// Pending in and out points (source frames) until both are set.
     var markIn: Int64?
     var markOut: Int64?
-    /// The preview the user chose. The player switches once an Edited composition is built.
-    var previewMode: PreviewMode = .source
-    /// The Edited timeline whose composition the player has loaded; nil while it shows the source.
+    /// The timeline of the composition the player has loaded; nil while it shows the source
+    /// (opening, trimming an edge, or after the composition failed) or nothing while unavailable.
     var activeTimeline: EditedTimeline?
-    /// Why the Edited preview couldn't be built or played, until the next switch.
+    /// Why the edited clip couldn't be built or played, until it next loads.
     var editedPreviewError: String?
     /// Edit points snap to these frames.
     var editBounds: EditBounds?
-    /// Applies gain and fades in the Edited preview and meters the output in both modes.
+    /// Applies gain and fades to the edited clip and meters the output (the source runs at unity).
     let gainTap = AudioGainTap()
     let editingSettings: EditingSettingsModel
     /// The window's undo manager once the editor appears; a private one until then (and in tests).
     @ObservationIgnored var undoManager = UndoManager()
     @ObservationIgnored var continuousEditSnapshot: EditModel?
-    /// The range edge being dragged on the timeline.
-    @ObservationIgnored var rangeDrag: (id: UUID, edge: EditModel.Edge)?
+    /// The section edge being dragged on the timeline, and where it was when the drag began.
+    var rangeDrag: (id: UUID, edge: EditModel.Edge, origin: RationalTime)?
+    /// The edit of a source opened with no saved edit: one section covering all of it.
+    @ObservationIgnored var makeInitialEdit: (EditBounds, RationalTime) -> EditModel = {
+        EditModel.wholeSource(in: $0, defaultFade: $1)
+    }
+    /// The playhead position and playback intent while the edited item is unloaded.
+    var parkedSourceFrame: Int64?
+    @ObservationIgnored var suspendedPreviewRate: Float = 0
+    /// Runs once when the first preview of a newly opened source is ready to play.
+    @ObservationIgnored var onFirstPreviewReady: (() -> Void)?
     @ObservationIgnored var hasEditHistory = false
     @ObservationIgnored var previewBuilder: EditedPreviewBuilder?
     @ObservationIgnored var buildEditedPreview: (EditedPreviewBuilder, EditedTimeline) async throws -> EditedPreviewBuilder.Preview = {
@@ -272,7 +275,10 @@ final class EditorModel {
             finishOpening(failure: Self.missingTools(for: source))
             return
         }
-        if retainedState != nil { player.stop() }
+        if retainedState != nil {
+            player.stop()
+            suspendedPreviewRate = 0
+        }
         let id = UUID()
         openID = id
         state = .opening(Opening(url: source))
@@ -424,6 +430,10 @@ final class EditorModel {
     @discardableResult
     func perform(_ command: TransportCommand) -> Bool {
         guard isReady else { return false }
+        if command.usesPlayback, !canUseTransport {
+            if command == .stop { suspendedPreviewRate = 0 }
+            return true
+        }
         switch command {
         case .togglePlayback: player.togglePlayPause()
         case .shuttleReverse: player.shuttleReverse()
@@ -541,13 +551,29 @@ final class EditorModel {
     ) {
         state = .ready(media)
         prepareEditing(for: media, builder: builder, preservingEdit: frame != nil)
-        // A playback recovery keeps the edit in memory; otherwise restore the saved one.
-        if frame == nil, let editBounds, let restored = session?.editor(self, restoredEditFor: media, project: project) {
-            edit = restored.normalized(in: editBounds)
+        // A playback recovery keeps the edit in memory; otherwise restore the saved one, or
+        // start with one section covering the whole source.
+        if frame == nil, let editBounds {
+            if let restored = session?.editor(self, restoredEditFor: media, project: project) {
+                edit = restored.normalized(in: editBounds)
+            } else {
+                edit = makeInitialEdit(editBounds, editingSettings.defaultFade).normalized(in: editBounds)
+            }
         }
         if frame == nil { session?.editorDidOpenSource(self) }
-        loadSourcePreview(startFrame: frame, rate: 0) { [weak self] in self?.recents.note(media.source) }
-        timelineContent = TimelineContent(media: media, lastFrame: player.lastFrame)
+        let source = media.source
+        if edit.isEmpty {
+            recents.note(source)
+        } else {
+            onFirstPreviewReady = { [weak self] in self?.recents.note(source) }
+            if editKeepsWholeSource {
+                loadSourcePreview(startFrame: frame)
+            } else {
+                parkedSourceFrame = frame ?? 0
+            }
+            reloadPreview()
+        }
+        timelineContent = TimelineContent(media: media, lastFrame: editBounds?.lastFrame ?? player.lastFrame)
         thumbnails = ThumbnailProvider(media: media)
         requestFocus()
         startWaveform(for: media)
@@ -651,9 +677,9 @@ final class ThumbnailProvider {
         return nil
     }
 
-    /// The nearest loaded image at or before `frame`, shown while the exact one loads.
-    func placeholder(forFrame frame: Int64) -> CGImage? {
-        images.keys.filter { $0 <= frame }.max().flatMap { images[$0] }
+    /// The nearest loaded image between the section start and the requested frame.
+    func placeholder(forFrame frame: Int64, startingAt firstFrame: Int64) -> CGImage? {
+        images.keys.filter { $0 >= firstFrame && $0 <= frame }.max().flatMap { images[$0] }
     }
 
     private func pump() {

@@ -1,9 +1,9 @@
 import CoreMedia
 import Foundation
 
-/// The Edited preview's timeline (spec §4.4): the keep-ranges joined in order. Maps between
-/// source (preview file) and composition times and frames, and describes the composition's
-/// frames so the player can step through them exactly.
+/// The player's timeline (spec §4.4): the keep-ranges joined in order, as `EditedLayout` lays
+/// them out. Maps between source (preview file) and composition times and frames, and describes
+/// the composition's frames so the player can step through them exactly.
 public struct EditedTimeline: Sendable, Hashable {
     public struct Segment: Sendable, Hashable {
         public var rangeID: UUID
@@ -19,6 +19,8 @@ public struct EditedTimeline: Sendable, Hashable {
     }
 
     public let segments: [Segment]
+    /// The sections these segments came from (for comparing compositions and mapping).
+    public let layout: EditedLayout
     /// The kept duration.
     public let duration: RationalTime
     /// The composition's frames: each kept source frame, shifted to its place in the join.
@@ -28,27 +30,22 @@ public struct EditedTimeline: Sendable, Hashable {
     public var isEmpty: Bool { segments.isEmpty }
 
     public init(edit: EditModel, bounds: EditBounds) {
-        var segments: [Segment] = []
+        self.init(layout: EditedLayout(edit: edit, bounds: bounds))
+    }
+
+    public init(layout: EditedLayout) {
+        let grid = layout.bounds.grid
         var times: [RationalTime] = []
-        var cursor = RationalTime.zero
-        var compositionFrame: Int64 = 0
-        for range in edit.ranges where range.end > range.start {
-            let first = bounds.frame(atOrAfter: range.start)
-            let endFrame = max(first, bounds.frame(atOrAfter: range.end))
-            let segment = Segment(
-                rangeID: range.id, sourceStart: range.start, sourceEnd: range.end, compositionStart: cursor,
-                firstSourceFrame: first, firstCompositionFrame: compositionFrame, frameCount: endFrame - first
-            )
-            for frame in first..<endFrame {
-                times.append(cursor + (bounds.grid.time(ofFrame: frame) - range.start))
+        times.reserveCapacity(Int(layout.frameCount))
+        for segment in layout.sections {
+            for frame in segment.firstSourceFrame..<(segment.firstSourceFrame + segment.frameCount) {
+                times.append(segment.compositionStart + (grid.time(ofFrame: frame) - segment.sourceStart))
             }
-            segments.append(segment)
-            cursor = segment.compositionEnd
-            compositionFrame += segment.frameCount
         }
-        self.segments = segments
-        duration = cursor
-        grid = FrameGrid(rate: bounds.grid.rate, frameCount: compositionFrame, presentationTimes: times, videoEnd: cursor)
+        segments = layout.sections
+        self.layout = layout
+        duration = layout.duration
+        self.grid = FrameGrid(rate: grid.rate, frameCount: layout.frameCount, presentationTimes: times, videoEnd: layout.duration)
     }
 
     // MARK: Frames
@@ -104,7 +101,7 @@ public struct EditedTimeline: Sendable, Hashable {
 
     // MARK: Audio
 
-    /// The gain envelope the Edited preview applies: master × range gain × edge fades.
+    /// The gain envelope the edited clip plays with: master × range gain × edge fades.
     public func envelope(for edit: EditModel) -> AudioEnvelope {
         let master = edit.masterGain.linear
         let parts = segments.compactMap { segment -> AudioEnvelope.Segment? in

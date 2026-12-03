@@ -126,7 +126,7 @@ H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftov
 - [ ] The filmstrip fills in as thumbnails load. Orange keyframe ticks appear below the ruler, and
       the waveform matches loud and quiet passages.
 - [ ] Pinch on the trackpad zooms around the pointer. View → Zoom In/Out (⌘+/⌘−) zoom around the
-      playhead, and Zoom to Fit shows the whole source. At full zoom, a nominal frame interval
+      playhead, and Zoom to Fit shows the whole edited clip. At full zoom, a nominal frame interval
       is about 48 points wide and the playhead band spans the displayed frame's actual interval.
 - [ ] Two-finger swipe and the mouse wheel scroll the timeline sideways. While playing, the view
       pages to keep the playhead visible.
@@ -139,7 +139,12 @@ H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftov
 (including +12 dB boosts and fades rendered offline and metered in a real AVPlayer). These checks
 are about hearing and seeing the result. Use a file with speech or music, and headphones.
 
-### Ranges
+*Since 2026-12-03 the Ranges and Edited preview checks below are superseded by
+[Editing model: scissors, delete and the ripple timeline](#editing-model-scissors-delete-and-the-ripple-timeline-2026-12-03):
+a video opens as one section, I/O cut out a section instead of adding a range, and there is no
+Source/Edited toggle. The Audio checks still apply, to normal playback.*
+
+### Ranges (superseded 2026-12-03)
 - [ ] Open a video, click the picture, move to a frame and press I, move later and press O. A
       blue bar appears in the timeline's range lane from the in frame to the end of the out frame,
       and the inspector lists it as range 1 with matching timecodes.
@@ -153,7 +158,7 @@ are about hearing and seeing the result. Use a file with speech or music, and he
       gain and fade changes. The menu names each step ("Undo Add Range", "Undo Change Gain"…).
       A whole drag undoes in one step. Typing in the URL field still undoes typing there.
 
-### Edited preview
+### Edited preview (superseded 2026-12-03)
 - [ ] With two or more ranges, choose Edited in the toolbar. "Edited preview · N ranges" appears
       above the picture. Playback plays only the kept ranges, in timeline order, with no gaps, and
       the timeline playhead jumps over the removed parts.
@@ -162,7 +167,7 @@ are about hearing and seeing the result. Use a file with speech or music, and he
 - [ ] Delete every range while in Edited: the preview switches back to Source.
 
 ### Audio
-- [ ] In Edited, raise Master gain to +12 dB on quiet material. It gets clearly louder (not
+- [ ] Raise Master gain to +12 dB on quiet material. It gets clearly louder (not
       capped at the original level), and the meter reaches the red zone if it clips.
 - [ ] Set one range to −∞ (drag its gain fully left): that range is silent, the others play.
 - [ ] Give one range +6 dB: only that range is louder.
@@ -170,8 +175,8 @@ are about hearing and seeing the result. Use a file with speech or music, and he
       Set Settings → Editing → Fade length to 500 ms: the join audibly fades out and in.
       Set it back to 20 ms.
 - [ ] Turn on Custom fade-in for one range and set 1000 ms: only that range fades in slowly.
-- [ ] The meter in the transport bar moves during playback in both Source and Edited, and falls
-      back to empty a few seconds after stopping.
+- [ ] The meter in the transport bar moves during playback, and falls back to empty a few seconds
+      after stopping.
 
 
 ## M4 — Export (re-encode)
@@ -206,8 +211,8 @@ These checks are about playback in real players. Use a downloaded video with spe
 - [ ] The H.264 MP4 plays in QuickTime Player, Safari and Chrome, with only the kept ranges, in order,
       and sound in sync at the start and end of each range.
 - [ ] Joins between ranges don't click. With a 500 ms fade, each join audibly fades out and in, the
-      same as the Edited preview.
-- [ ] A range at −∞ is silent and one at +6 dB is louder, matching the Edited preview.
+      same as playback in the editor.
+- [ ] A range at −∞ is silent and one at +6 dB is louder, matching playback in the editor.
 - [ ] The HEVC export (MP4 and MOV) plays in QuickTime Player and Safari. Finder's Get Info shows HEVC.
 - [ ] In Safari, scrubbing the MP4 before it has fully loaded works (faststart).
 - [ ] Export from a VP9 or AV1 download (one that used a preview proxy) at 1080p: the picture is
@@ -258,7 +263,7 @@ HEVC video from an iPhone.
 
 ### Playback of passthrough outputs
 - [ ] The H.264 passthrough MP4 plays in QuickTime Player, Safari and Chrome without a glitch, freeze
-      or green frame at any cut, and the picture at each cut matches the Edited preview frame for frame
+      or green frame at any cut, and the picture at each cut matches the editor's playback frame for frame
       (step with ←/→ in QuickTime around each join).
 - [ ] The same export as MOV plays in QuickTime Player.
 - [ ] The re-encoded frames next to each cut look the same as the copied ones (no visible quality jump).
@@ -266,7 +271,7 @@ HEVC video from an iPhone.
       Passthrough), the sound stays in sync at the start and end of every range (watch lips at the
       last range), and Get Info shows the source's audio codec (AAC): the audio was copied.
 - [ ] An H.264 or HEVC re-encode of the same ranges still fades in and out over the default fade
-      length at each join, as the Edited preview does.
+      length at each join, as playback in the editor does.
 - [ ] The snapped HEVC export plays in QuickTime Player and Safari, starting and ending on keyframes.
 - [ ] For a portrait source with display rotation, the snapped export stays portrait. An H.264
       export with cuts away from keyframes also stays portrait at every join.
@@ -287,8 +292,9 @@ The manual checks below use the real app, Finder and network.
       Container to MP4. Quit and relaunch: every value is kept.
 - [ ] Paste a YouTube URL. The Download sheet starts on 720p (or the closest lower height). Download
       it: the file appears in the new library folder and opens in the editor.
-- [ ] Mark three ranges (I/O), give one +4 dB and another −∞, set master gain to −2 dB, and give one
-      range a 500 ms custom fade-in. The inspector shows "Edge fades 50 ms".
+- [ ] Cut the video into sections (I/O, or Scissors) and delete some so three sections remain. Give
+      one +4 dB and another −∞, set master gain to −2 dB, and give one section a 500 ms custom
+      fade-in. The inspector shows "Edge fades 50 ms".
 - [ ] Export… opens with Passthrough selected (H.264 source). Switch to HEVC + MOV, export, and play
       the result in QuickTime Player: only the kept ranges, with the gains and fades.
 - [ ] File → Save (⌘S): the save panel suggests `<title>.vidclipx` in `<library>/Projects`. Save it.
@@ -314,9 +320,12 @@ The manual checks below use the real app, Finder and network.
       export choices are back, with nothing to undo. Repeat opening it from File → Open… and from
       File → Open Recent.
 - [ ] `ls ~/Library/Application\ Support/VidClipX/Autosave` shows one `.vidclipx` per edited source.
-- [ ] Open a video you have never edited: it starts with no ranges and the Settings export preset.
+- [ ] Open a video you have never edited: it starts as one section covering the whole video, with
+      the Settings export preset, and nothing is written to the Autosave folder until you edit it.
 - [ ] Replace an edited video with a different file of the same name (or re-encode it in place) and
-      open it: it starts with no ranges, not the old edit.
+      open it: it starts as one whole section, not the old edit.
+- [ ] Open a project or autosave saved before 2026-12-03 (with ranges marked by I/O): its sections
+      come back exactly as saved, gaps included; the timeline shows them end to end.
 
 ### Relink
 - [ ] Rename the project's source in Finder (same disk) and open the project: it opens without
@@ -349,3 +358,61 @@ The manual checks below use the real app, Finder and network.
       Enter `latest`: an error says it isn't a yt-dlp version.
 - [ ] Click Restore Default: the row goes back to 2026.11.23 and downloads use it again.
 
+## Editing model: scissors, delete and the ripple timeline (2026-12-03)
+
+`mise run test` covers the edited ↔ source mapping, hit-testing, split, marks and trims;
+`mise run test-app` covers the editor's whole-section start, scissors, delete, marks, edge drags,
+the empty state and undo. These checks are about the look and feel. Use a video with speech or
+music, and click the picture first so the editor has focus.
+
+### Starting state and transport
+- [ ] Open a video you have never edited. The timeline shows one section (bar "1") across the
+      whole video, the inspector lists Section 1, and File → Export… (⌘E) is available at once.
+- [ ] The transport bar has Scissors and Delete (trash) buttons right of the play controls.
+      Hovering shows "Split at Playhead (⌘B)" and "Delete Section (⌫ Delete)". The toolbar has
+      no Source/Edited toggle and the Clip menu has no Preview items.
+- [ ] Below the timecode, "Source HH:MM:SS:FF" shows the same frame in the original video.
+
+### Scissors, selection and delete
+- [ ] Move the playhead into the section and click Scissors: the section splits at the playhead
+      into two numbered sections with a divider, and the right one is highlighted. ⌘B does the
+      same. With the playhead on a cut, Scissors is disabled. Playback doesn't stutter or reload.
+- [ ] Click a section in the timeline (filmstrip, waveform or bar): it is highlighted through
+      every row, the playhead moves to the click, and the inspector shows that section.
+- [ ] Press Delete (and, separately, Forward Delete ⌦ on an extended keyboard): the selected
+      section disappears and the rest close up with no gap. Play across where it was: the deleted
+      part is skipped, and the source timecode jumps.
+- [ ] With nothing selected, Delete removes the section under the playhead. The trash button does
+      the same.
+- [ ] With the URL field focused, Delete and ⌘⌫ edit the text only; no section is deleted.
+- [ ] Edit → Undo Delete Section (⌘Z) brings the section back in place; Redo removes it again.
+
+### Playing the edited clip
+- [ ] Space, J/K/L, ←/→, ⇧←/⇧→, Home and End move only through the kept sections. End goes to
+      the last kept frame, Home to the first; the timecode counts the edited clip.
+- [ ] Gain and fades are heard in normal playback, and the meter moves.
+
+### I/O marks
+- [ ] Press I at one frame and O at a later one: the timeline is cut at both points and the
+      section between them is selected. Delete removes it. Edit → Undo (once) restores it; a
+      second Undo ("Undo Mark Section") removes both cuts.
+- [ ] Mark across an existing cut: both sections between the marks are selected, the inspector
+      says "2 Sections Selected", and Delete removes both as one step.
+- [ ] Press I, then Escape: the yellow mark disappears.
+
+### Edge drags
+- [ ] Delete a middle section, then drag the end edge of the section before the cut to the
+      right. The picture shows the source frame at the edge while dragging, the deleted frames
+      come back, and the edge stops where the next section starts.
+- [ ] Drag a start edge to the left: deleted frames before it come back, up to the previous
+      section. Drag an edge inward: the section gets shorter, never below one frame.
+- [ ] After each drag, playback continues from the edge frame and one Undo reverts the whole drag.
+- [ ] Zoom in (⌘+) and drag an edge: the edge stays under the pointer. After the drag the zoom
+      level is kept; at Zoom to Fit the clip fits again.
+
+### Everything deleted
+- [ ] Delete every section. The timeline and picture say "All sections deleted." The picture
+      offers Restore Whole Video and shows the Undo shortcut. Transport and Export are disabled.
+- [ ] Undo: the section returns and the playhead is where it was.
+- [ ] Quit and reopen the video: it opens with no sections, as it was autosaved. Restore Whole
+      Video brings back one full-length section and enables Export. Undo returns to the empty edit.

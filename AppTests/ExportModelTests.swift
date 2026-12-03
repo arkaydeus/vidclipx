@@ -72,8 +72,9 @@ import VidClipXCore
         var onChooseDestination: (() -> Void)?
         var revealed: [URL] = []
 
-        init(toolsReady: Bool = true, runExport: ExportModel.Run? = nil) throws {
-            editor = try EditorFixture()
+        /// `startsEmpty`: sources open with no sections, for tests that add their own.
+        init(toolsReady: Bool = true, startsEmpty: Bool = true, runExport: ExportModel.Run? = nil) throws {
+            editor = try EditorFixture(startsEmpty: startsEmpty)
             settings = DownloadSettingsModel(defaults: UserDefaults(suiteName: editor.suite)!)
             settings.libraryFolder = editor.root.appending(path: "Library", directoryHint: .isDirectory)
             library = LibraryModel(settings: settings)
@@ -119,16 +120,20 @@ import VidClipXCore
     }
 
     @Test func theSheetOpensWithPassthroughAsTheDefaultForH264() async throws {
-        let harness = try Harness()
+        let harness = try Harness(startsEmpty: false)
         #expect(!harness.model.canExport)
         harness.model.showSheet()
         #expect(!harness.model.isSheetPresented)
 
         harness.editor.model.open(try harness.editor.file("clip.mp4"))
         try await #require(harness.editor.eventually { harness.editor.model.isReady })
-        // A source without ranges has nothing to export.
+        // A newly opened source is one section covering all of it: Export works straight away.
+        #expect(harness.editor.model.edit.ranges.count == 1)
+        #expect(harness.model.canExport)
+        // With every section deleted there is nothing to export, until Undo.
+        harness.editor.model.deleteRange(id: harness.editor.model.edit.ranges[0].id)
         #expect(!harness.model.canExport)
-        harness.editor.model.addRange(frames: 0, through: 23)
+        harness.editor.model.undoManager.undo()
         #expect(harness.model.canExport)
 
         harness.model.showSheet()

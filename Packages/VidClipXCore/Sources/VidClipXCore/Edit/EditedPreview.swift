@@ -1,8 +1,8 @@
 @preconcurrency import AVFoundation
 import CoreMedia
 
-/// Builds the Edited preview (spec §4.4): an `AVMutableComposition` holding only the kept
-/// ranges of the preview file, joined in timeline order, with the gain tap on its audio.
+/// Builds the edited clip the player plays (spec §4.4): an `AVMutableComposition` holding only
+/// the kept ranges of the preview file, joined in timeline order, with the gain tap on its audio.
 @MainActor
 public final class EditedPreviewBuilder {
     public let asset: AVURLAsset

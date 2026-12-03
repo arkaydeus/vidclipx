@@ -264,7 +264,7 @@ struct ExportSheet: View {
     private func summary(_ request: ExportModel.Request) -> String {
         let count = request.edit.ranges.count
         var parts = [
-            count == 1 ? "1 range" : "\(count) ranges",
+            count == 1 ? "1 section" : "\(count) sections",
             MediaFormatting.clock(request.edit.duration.seconds, includesMilliseconds: true) ?? "",
         ]
         if let video = request.source.info.video {
@@ -315,7 +315,7 @@ struct ExportToolbarView: View {
             }
             Button("Export", systemImage: "square.and.arrow.up") { export.showSheet() }
                 .disabled(!export.canExport)
-                .help(export.isExporting ? "An export is running" : "Export the kept ranges as one clip (⌘E)")
+                .help(export.isExporting ? "An export is running" : "Export the kept sections as one clip (⌘E)")
         }
     }
 }

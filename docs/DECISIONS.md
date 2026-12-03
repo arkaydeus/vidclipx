@@ -198,9 +198,11 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   proxy) with each kept range inserted in order. Each track covers only the part of a range it
   has. The player gets a frame grid built from the kept frames, so stepping, J/K/L and seeks work
   on the joined clip exactly as they do on the source.
-- The timeline keeps showing the whole source in both modes. In Edited mode the playhead shows the
+- ~~The timeline keeps showing the whole source in both modes. In Edited mode the playhead shows the
   source frame being played, and scrubbing into a gap jumps to the start of the next range. The
-  transport shows the source timecode, plus the position in the edited clip.
+  transport shows the source timecode, plus the position in the edited clip.~~ *Superseded
+  2026-12-03 (Editing model): the timeline shows only the kept sections, end to end, and the
+  transport shows the edited position with the source timecode below.*
 - Gain and fades are applied in an `MTAudioProcessingTap` on the composition's audio track. It
   evaluates master × range gain × the fade ramps for each sample from the tap's reported time
   range, and is not limited to `AVAudioMix` volume's 0–1 range. Changing a gain or fade updates
@@ -208,10 +210,12 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   playhead and playback.
 - The Source preview plays the full file without gain or fades. Both modes use the same audio
   track, preferring the first track enabled by the container. The Source tap runs at unity, so
-  the level meter works in both modes.
-- The toolbar toggle (and Clip → Preview, ⇧⌘E) needs at least one range. Deleting the last range
-  returns to Source. If the composition can't be built or played, the editor falls back to Source
-  and shows why above the picture.
+  the level meter works in both modes. *Since 2026-12-03 the source plays only during the first
+  build for a whole-source edit. Trims and edited-preview failures show paused source frames.*
+- ~~The toolbar toggle (and Clip → Preview, ⇧⌘E) needs at least one range. Deleting the last range
+  returns to Source.~~ *Superseded 2026-12-03: the Source/Edited toggle and ⇧⌘E are removed; the
+  player is empty with no sections.* If the composition can't be built or played, the editor
+  shows a paused kept frame and the reason above the picture, with an action to retry.
 
 ### Level meter
 - The tap records each buffer's peak after gain. The meter shows left and right peaks on a
@@ -224,12 +228,15 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   mapping as the transport keys. The Clip menu lists them without key equivalents, so typing in
   the URL field isn't affected. Split at Playhead is ⌘B. Delete Range has no menu key
   equivalent, because ⌘⌫ deletes to the start of the line in the URL field.
-- I and O add a range once both are set. The out point is inclusive: the frame under the playhead
-  is the last kept frame. Setting an out point before the in point (or the reverse) starts over
-  with just the new mark.
+- ~~I and O add a range once both are set.~~ *Superseded 2026-12-03: I and O cut at both points
+  and select the section between.* The out point is inclusive: the frame under the playhead
+  is the last frame of the section. Setting an out point before the in point (or the reverse)
+  starts over with just the new mark.
 - In the timeline's range lane, clicking a range selects it, and dragging within 5 points of an
   edge trims that edge. When two ranges touch, the side the pointer is on wins. In the Source
-  preview the picture follows the dragged edge.
+  preview the picture follows the dragged edge. *Since 2026-12-03 a click anywhere below the
+  ruler selects the section and moves the playhead, and edges are dragged on the ripple timeline
+  (see Editing model).*
 
 ## M4 — Export, re-encode (2026-12-03)
 
@@ -600,3 +607,84 @@ choices below. No blocker-policy fallbacks were needed.
 - `ExportModelTests` cover the HEVC notice with Snap and with Full re-encode (no dialog), the
   unsupported H.264 profiles, unblocked plans, the only-re-encode case, a failed snap still offering
   Full Re-encode, and the audio notes.
+
+## Editing model: scissors, delete and the ripple timeline (2026-12-03)
+
+The user chose an iMovie-style editing model (SPEC §4.4, §4.5, §12 "Editing model"). No
+blocker-policy fallback was needed: multi-selection for marks across a cut shipped as asked.
+
+### Starting state
+- `EditorModel.show` restores the session's saved edit; with none, it uses
+  `EditModel.wholeSource(in:defaultFade:)`: one range from the first frame boundary to the end of
+  the source. It is the initial state, not an undo step, and the project model treats it as the
+  unsaved baseline, so opening a source still writes no autosave until something changes.
+- A source with a nonzero first presentation time starts its section at the first frame, so the
+  edited clip starts there too.
+- The `EditModel` JSON and the project/autosave schema are unchanged; old projects and autosaves
+  restore exactly, including an empty edit.
+
+### Mapping (VidClipXCore)
+- `EditedLayout` lays the sections end to end and maps edited ↔ source frames and times, the
+  drawing positions of sections, keyframes and waveform pieces, and hit-testing (an edge within
+  reach, or the section under the pointer; on a shared cut the side the pointer is on wins).
+  It has no per-frame table, so the timeline and transport can build it on every update.
+  `EditedTimeline` (the player's frame grid) is now built from it.
+- Positions underneath stay source frames: the playhead is the player's source frame mapped into
+  the current layout, and pending in/out marks are stored as source frames. A position in a
+  deleted part maps to the start of the next section, so the playhead lands there after a delete.
+- `EditModel.split(atEditedFrame:)`, `markSection(fromSourceFrame:throughSourceFrame:)` (and its
+  edited-frame form) and `trimEdge(_:ofRange:from:by:)` are the edit operations on the ripple
+  timeline, with unit tests.
+
+### Player
+- During the first build of a whole-source edit, the source preview drives the picture and
+  transport. The edited composition replaces it, keeping the frame and playback. For a saved
+  cut, the player waits for the edited composition.
+- A split or a mark leaves the same frames in the same order (`EditedLayout.keptSpans`), so the
+  loaded composition is kept and only its timeline and gain envelope change; no reload or
+  flicker. Deletes and trims unload the previous item while the composition rebuilds.
+- With no sections the player is emptied (the playhead's source frame is remembered), the
+  timeline and the picture show "All sections deleted.", and Export is disabled. Undo builds
+  the clip again at the remembered frame. **Restore Whole Video** also works after reopening
+  an empty saved edit and can be undone in one step.
+- If the composition can't be built or played, the source shows a paused kept frame with the
+  reason above the picture. **Retry Preview** rebuilds the composition for the existing edit.
+
+### Timeline
+- The canvas draws the layout: ruler in edited time; keyframes, waveform and filmstrip mapped
+  section by section (filmstrip tiles start at each section's start, so a tile never mixes two
+  sections); numbered section bars; a divider at each cut; selected sections tinted and outlined
+  through every row.
+- Edge drags report the pointer's movement since the grab (`TimelineRangeDrag.moved(by:)`); the
+  editor applies it to the edge's source position when the drag began. Inward drags trim as in
+  M3; outward drags recover deleted source up to the neighbouring section (`moveEdge` clamps).
+  A start edge stays in place on the ripple timeline while its content slides, as in other
+  ripple editors.
+- While an edge is dragged the player shows the source at the edge frame (the composition can't
+  follow until it is rebuilt) and the composition is rebuilt when the drag ends, one undo step.
+- While an edge is dragged only the canvas width changes, so the edge stays under the pointer.
+  When the drag ends, or after other edits, a zoomed-in timeline keeps its scale and a fitted one
+  fits again.
+
+### Selection, keys and wording
+- The selection is a set of sections (`selectedRangeIDs`). A click, split or edge drag selects
+  one; marking across a cut selects every section between, and Delete removes them all as one
+  undo step ("Delete Sections"). The inspector shows gain and fades when one section is
+  selected, and a Delete button for several.
+- Scissors and Delete sit in the transport bar next to the play controls, with tooltips "Split
+  at Playhead (⌘B)" and "Delete Section (⌫ Delete)". Delete and Forward Delete still map to
+  `TransportCommand.deleteRange` only while the editor has focus, so the URL field is unaffected.
+- User-facing text says "section" (menus, inspector, undo action names such as "Split Section",
+  "Mark Section", "Adjust Section", the export summary). Code names (`KeepRange`, `ranges`,
+  `TransportCommand.deleteRange`) are unchanged.
+
+### Tests
+- `EditedLayoutTests` (VidClipXCore): whole-source start, edited ↔ source mapping for frames,
+  times and drawing, hit-testing, split at an edited frame, delete closing up, marks (including
+  across a cut) and ripple trims.
+- `EditingTests` (app): whole-section open, scissors without a reload, delete and ripple with
+  steps and Home/End in the edited clip, I/O marking, edge trims both ways, the empty state and
+  undo, build and playback failures, and timeline clicks and drags.
+- `EditorFixture(startsEmpty:)` keeps the old empty start for tests that build their own
+  sections; `EditorFixture.neverBuild` keeps the player on the source for tests about source
+  playback and replacement.
