@@ -10,6 +10,7 @@ struct VidClipXApp: App {
     @State private var library: LibraryModel
     @State private var downloads: DownloadModel
     @State private var editor: EditorModel
+    @State private var updater = AppUpdater()
 
     init() {
         let tools = ToolsModel()
@@ -50,12 +51,16 @@ struct VidClipXApp: App {
                 }
         }
         .defaultSize(width: 1280, height: 800)
-        .commands { VidClipXCommands(editor: editor) }
+        .commands {
+            CommandGroup(after: .appInfo) { CheckForUpdatesButton(updater: updater) }
+            VidClipXCommands(editor: editor)
+        }
 
         Settings {
             SettingsView()
                 .environment(tools)
                 .environment(settings)
+                .environment(updater)
         }
     }
 }

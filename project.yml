@@ -1,17 +1,24 @@
 # Generate the Xcode project with `make project` (XcodeGen is pinned in mise.toml).
 name: VidClipX
 options:
-  bundleIdPrefix: com.example
+  bundleIdPrefix: com.arktech
   deploymentTarget:
     macOS: "15.0"
   createIntermediateGroups: true
 packages:
   VidClipXCore:
     path: Packages/VidClipXCore
+  # Auto-updates. Pinned to an exact version; bump deliberately (see docs/RELEASING.md).
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
 settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
+    # Release versioning: bump with `make bump VERSION=x.y.z` (see docs/RELEASING.md).
+    # CURRENT_PROJECT_VERSION (CFBundleVersion) must increase with every release; Sparkle
+    # compares it to decide whether an update is newer.
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_HARDENED_RUNTIME: YES
@@ -25,17 +32,32 @@ targets:
       - path: App
     dependencies:
       - package: VidClipXCore
+      - package: Sparkle
     settings:
       base:
-        # TBD: final bundle identifier and Developer ID team (spec §11).
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.VidClipX
+        PRODUCT_BUNDLE_IDENTIFIER: com.arktech.vidclipx
         PRODUCT_NAME: VidClipX
+        # Debug builds are ad-hoc signed so contributors can build without the certificate.
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
         ENABLE_APP_SANDBOX: NO
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: App/Resources/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: VidClipX
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.video
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Sparkle: written into Info.plist as SUFeedURL / SUPublicEDKey.
+        SPARKLE_FEED_URL: https://github.com/arkaydeus/vidclipx/releases/latest/download/appcast.xml
+        # EdDSA public key from Sparkle's `generate_keys -p` (private key: login keychain).
+        SPARKLE_PUBLIC_ED_KEY: SFrWmZbsFPcOp0DLhXi0inL1895NkukUehmnXjIez9E=
+      configs:
+        # Release builds (`make release`) are Developer ID signed with hardened runtime and a
+        # secure timestamp. Team: Digital Insight Consulting Ltd.
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Developer ID Application
+          DEVELOPMENT_TEAM: QWD87G9T3P
+          OTHER_CODE_SIGN_FLAGS: --timestamp
     scheme:
       testTargets:
         - VidClipXTests
