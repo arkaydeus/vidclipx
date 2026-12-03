@@ -14,6 +14,7 @@ import VidClipXCore
             var released = false
             var sawCancellation = false
             var failure: ExportError?
+            var shouldValidate = false
         }
 
         private let state = Mutex(State())
@@ -28,6 +29,10 @@ import VidClipXCore
             get { state.withLock { $0.failure } }
             set { state.withLock { $0.failure = newValue } }
         }
+        var shouldValidate: Bool {
+            get { state.withLock { $0.shouldValidate } }
+            set { state.withLock { $0.shouldValidate = newValue } }
+        }
 
         func release() { state.withLock { $0.released = true } }
 
@@ -37,7 +42,12 @@ import VidClipXCore
                 return state.hold
             }
             progress(ExportProgress(fraction: 0.25, speed: 2))
+            var validating = false
             while hold, !state.withLock({ $0.released }) {
+                if shouldValidate, !validating {
+                    progress(ExportProgress(fraction: 0.9, stage: .validating))
+                    validating = true
+                }
                 do {
                     try await Task.sleep(for: .milliseconds(5))
                 } catch {
@@ -283,7 +293,9 @@ import VidClipXCore
 
         // Keyframes every 12 frames: 0–23 stays, 30–40 widens to 24 through the end (frame 47).
         harness.run.failure = nil
-        harness.model.snapToKeyframes()
+        // SwiftUI can dismiss the binding before calling the button with its presented value.
+        harness.model.dismissFallback()
+        harness.model.snapToKeyframes(fallback)
         #expect(harness.model.fallback == nil)
         try await #require(harness.editor.eventually { harness.model.finishedURL == destination })
         let job = try #require(harness.run.jobs.last)
@@ -298,22 +310,42 @@ import VidClipXCore
     @Test func fullReencodeRetriesTheSameDestinationWithTheSourceCodec() async throws {
         let harness = try Harness()
         try await harness.openWithRanges()
-        harness.run.failure = .passthroughNeedsFallback("Apple players can’t play HEVC that mixes copied video with video re-encoded at the cuts.")
         harness.model.showSheet()
+        var request = try #require(harness.model.request)
+        request.source.info.video?.codec = "hevc"
+        request.source.info.video?.width = 1920
+        request.source.info.video?.height = 1080
+        request.source.info.video?.frameRate = FrameRate(numerator: 60, denominator: 1)
+        harness.model.options = ExportOptions(
+            mode: .h264, resolution: .p720, quality: .constantQuality(40),
+            frameRate: .fixed(try #require(FrameRate(numerator: 30, denominator: 1))), container: .mov
+        )
+        harness.model.present(request)
+        harness.model.options.mode = .passthrough
         harness.destination = harness.editor.root.appending(path: "out.mov")
-        harness.model.options.container = .mov
+        harness.run.failure = .passthroughNeedsFallback("Apple players can’t play HEVC that mixes copied video with video re-encoded at the cuts.")
         harness.model.chooseDestinationAndExport()
         try await #require(harness.editor.eventually { harness.model.fallback != nil })
+        let original = try #require(harness.run.jobs.first)
+        #expect(original.options.resolution == .p720)
 
+        let fallback = try #require(harness.model.fallback)
+        harness.run.failure = .passthroughNeedsFallback("Snap failed.")
+        harness.model.snapToKeyframes(fallback)
+        try await #require(harness.editor.eventually { harness.model.fallback?.reason == "Snap failed." })
+        #expect(harness.run.jobs.last?.edit != original.edit)
+        let afterSnap = try #require(harness.model.fallback)
+        #expect(!afterSnap.canSnap)
+
+        harness.model.dismissFallback()
         harness.run.failure = nil
-        harness.model.fullReencode()
+        harness.model.fullReencode(afterSnap)
         try await #require(harness.editor.eventually { harness.model.finishedURL != nil })
         let job = try #require(harness.run.jobs.last)
-        #expect(harness.run.jobs.count == 2)
-        #expect(job.options.mode == .h264)
-        #expect(job.options.container == .mov)
-        #expect(job.destination == harness.editor.root.appending(path: "out.mov"))
-        #expect(job.edit == harness.editor.model.edit)
+        #expect(harness.run.jobs.count == 3)
+        var expected = original
+        expected.options = ExportOptions(mode: .hevc, resolution: .source, quality: .constantQuality(65), frameRate: .source, container: .mov)
+        #expect(job == expected)
 
         // Cancel leaves nothing running.
         harness.run.failure = .passthroughNeedsFallback("Check failed.")
@@ -324,7 +356,7 @@ import VidClipXCore
         harness.model.dismissFallback()
         #expect(harness.model.fallback == nil)
         #expect(harness.model.phase == .idle)
-        #expect(harness.run.jobs.count == 3)
+        #expect(harness.run.jobs.count == 4)
     }
 
     @Test func alreadyAlignedCutsCantSnap() throws {
@@ -342,8 +374,36 @@ import VidClipXCore
         let harness = try Harness()
         try await harness.openWithRanges()
         #expect(!harness.model.isValidating)
-        #expect(ExportProgress(fraction: 0.9, stage: .validating).stage == .validating)
-        #expect(ExportProgress.starting.stage == .exporting)
+        harness.run.hold = true
+        harness.model.showSheet()
+        let destination = harness.editor.root.appending(path: "out.mp4")
+        harness.destination = destination
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.running?.progress.fraction == 0.25 })
+        #expect(!harness.model.isValidating)
+        harness.run.shouldValidate = true
+        try await #require(harness.editor.eventually { harness.model.isValidating })
+        #expect(harness.model.running?.progress.fraction == 0.9)
+        harness.run.release()
+        try await #require(harness.editor.eventually { harness.model.finishedURL == destination })
+        #expect(!harness.model.isValidating)
+    }
+
+    @Test func passthroughExplanationMakesAudioCopyConditionalAndOmitsItForSilentVideo() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        harness.model.showSheet()
+        var request = try #require(harness.model.request)
+        let audio = MediaProbe.Stream(index: 1, codecType: "audio", codecName: "aac")
+        let streams = request.source.info.probe.streams.filter { $0.codecType == "video" } + [audio]
+        request.source.info = MediaInfo(probe: MediaProbe(streams: streams, format: request.source.info.probe.format))
+        request.edit.setDefaultFade(.zero)
+        #expect(ExportSheet.explanation(request, mode: .passthrough).contains("Audio is copied when packet timing allows it, or encoded to AAC."))
+        request.edit.setDefaultFade(RationalTime(value: 1, timescale: 50))
+        #expect(ExportSheet.explanation(request, mode: .passthrough).contains("encoded to AAC with your gains and fades"))
+        request.source.info.audio = nil
+        #expect(!ExportSheet.explanation(request, mode: .passthrough).localizedCaseInsensitiveContains("audio"))
+        #expect(!ExportSheet.explanation(request, mode: .h264).localizedCaseInsensitiveContains("audio"))
     }
 
     @Test func missingToolsAreReported() async throws {

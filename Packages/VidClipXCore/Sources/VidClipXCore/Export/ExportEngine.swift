@@ -79,6 +79,13 @@ public struct ExportEngine: Sendable {
 
     /// Exports `job` and returns the published file (the destination).
     public func run(_ job: Job, progress: @escaping @Sendable (ExportProgress) -> Void = { _ in }) async throws -> URL {
+        try await run(job, stagingCreated: nil, progress: progress)
+    }
+
+    func run(
+        _ job: Job, stagingCreated: (@Sendable (URL) async throws -> Void)?,
+        progress: @escaping @Sendable (ExportProgress) -> Void = { _ in }
+    ) async throws -> URL {
         try Task.checkCancellation()
         let destination = job.destination
         try Self.checkSource(job)
@@ -101,6 +108,12 @@ public struct ExportEngine: Sendable {
             throw ExportError.cannotCreateFolder(path: directory.path, reason: error.localizedDescription)
         }
 
+        do {
+            try await stagingCreated?(directory)
+        } catch {
+            _ = rmdir(directory.path)
+            throw error
+        }
         let lock = Self.lockDirectory(directory)
         guard lock >= 0 else { throw Self.saveError(destination) }
         let work = directory.appending(path: Self.workFolder, directoryHint: .isDirectory)
@@ -156,24 +169,34 @@ public struct ExportEngine: Sendable {
         return descriptor
     }
 
-    private static func removeAbandonedExports(in folder: URL) {
+    static func removeAbandonedExports(in folder: URL, lockDirectory: (URL) -> Int32 = Self.lockDirectory) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
         for name in names where name.hasPrefix(stagingPrefix) && name.hasSuffix(stagingSuffix) {
             let token = name.dropFirst(stagingPrefix.count).dropLast(stagingSuffix.count)
             guard UUID(uuidString: String(token)) != nil else { continue }
             let directory = folder.appending(path: name, directoryHint: .isDirectory)
+            // No files exist until the creator has the lock. Skip fresh empty directories
+            // before flock so cleanup cannot contend with their initial lock attempt.
+            var metadata = stat()
+            guard lstat(directory.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFDIR,
+                  cleanupEligible(directory, metadata: metadata) else { continue }
             let lock = lockDirectory(directory)
             guard lock >= 0 else { continue }
+            defer { close(lock) }
+            guard fstat(lock, &metadata) == 0, cleanupEligible(directory, metadata: metadata) else { continue }
             // Only the encoder output is disposable. A displaced destination, if any,
             // stays in the directory for recovery.
-            let removedOutput = unlink(directory.appending(path: stagingFile).path) == 0
+            _ = unlink(directory.appending(path: stagingFile).path)
             try? FileManager.default.removeItem(at: directory.appending(path: workFolder, directoryHint: .isDirectory))
-            var metadata = stat()
-            let oldEnough = fstat(lock, &metadata) == 0 && time(nil) - metadata.st_mtimespec.tv_sec > 60
-            // Fresh empty directories may be waiting for their initial lock.
-            if removedOutput || oldEnough { _ = rmdir(directory.path) }
-            close(lock)
+            _ = rmdir(directory.path)
         }
+    }
+
+    private static func cleanupEligible(_ directory: URL, metadata: stat) -> Bool {
+        if time(nil) - metadata.st_mtimespec.tv_sec > 60 { return true }
+        var entry = stat()
+        return lstat(directory.appending(path: stagingFile).path, &entry) == 0
+            || lstat(directory.appending(path: workFolder).path, &entry) == 0
     }
 
     private static func checkSource(_ job: Job) throws {
@@ -194,7 +217,7 @@ public struct ExportEngine: Sendable {
     /// Runs ffmpeg with `-progress pipe:1`, reporting the fraction of `duration` done (at most
     /// every half percent) and the speed. Waits for ffmpeg to exit, also when cancelled.
     func runFFmpeg(
-        _ arguments: [String], duration: RationalTime, progress: (Double, Double?) -> Void
+        _ arguments: [String], duration: RationalTime, passthroughFailure: String? = nil, progress: (Double, Double?) -> Void
     ) async throws {
         var parser = FFmpegProgress()
         var reported = -1.0
@@ -209,12 +232,27 @@ public struct ExportEngine: Sendable {
                 progress(fraction, parser.speed)
             }
         } catch let error as ProcessRunnerError {
+            try Task.checkCancellation()
             switch error {
             case let .nonZeroExit(_, tail), let .killedBySignal(_, tail):
-                throw ExportError.ffmpegFailed(tail.joined(separator: "\n"))
+                let diagnostics = tail.joined(separator: "\n")
+                if let passthroughFailure, !Self.hasFileSystemError(tail) {
+                    throw ExportError.passthroughNeedsFallback("\(passthroughFailure)\n\n\(error.description)")
+                }
+                throw ExportError.ffmpegFailed(diagnostics)
             default:
                 throw ExportError.ffmpegFailed(error.description)
             }
+        }
+    }
+
+    private static func hasFileSystemError(_ diagnostics: [String]) -> Bool {
+        // ffmpeg reports POSIX file I/O errors in stderr alongside codec and muxer errors.
+        let fileErrors = [EACCES, EPERM, ENOSPC, EDQUOT, EROFS, EIO, EFBIG, EMFILE, ENFILE, ENOENT, ENOTDIR, EISDIR]
+            .map { String(cString: strerror($0)) }
+        return diagnostics.contains { line in
+            let message = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return fileErrors.contains { message.hasSuffix($0) }
         }
     }
 

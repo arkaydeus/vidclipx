@@ -36,11 +36,12 @@ final class ExportModel {
     /// A passthrough export that needs a fallback: why, and the job to retry.
     struct Fallback: Identifiable, Equatable {
         let id = UUID()
-        var reason: String
-        var job: ExportEngine.Job
+        let reason: String
+        let job: ExportEngine.Job
+        var triedSnap = false
 
         /// Snapping moves at least one cut; when every cut is already on a keyframe it can't help.
-        var canSnap: Bool { snappedEdit != job.edit }
+        var canSnap: Bool { !triedSnap && snappedEdit != job.edit }
 
         var snappedEdit: EditModel { SmartRenderPlanner.snappedToKeyframes(job.edit, source: job.source) }
 
@@ -72,7 +73,7 @@ final class ExportModel {
     private(set) var request: Request?
     var failure: Failure?
     /// Shown when a passthrough export can't be made accurately.
-    var fallback: Fallback?
+    private(set) var fallback: Fallback?
 
     private let editor: EditorModel
     private let library: LibraryModel
@@ -187,15 +188,21 @@ final class ExportModel {
     // MARK: Running
 
     func start(_ job: ExportEngine.Job) {
+        start(job, snappedEdit: nil)
+    }
+
+    private func start(_ originalJob: ExportEngine.Job, snappedEdit: EditModel?) {
         guard !isExporting, !isTerminating else { return }
+        fallback = nil
         guard let run = makeRun() else {
             failure = Failure(message: "VidClipX needs its managed ffmpeg to export. Install it in Settings → Tools.")
             return
         }
         failure = nil
-        fallback = nil
+        var job = originalJob
+        if let snappedEdit { job.edit = snappedEdit }
         phase = .running(Running(destination: job.destination, progress: .starting))
-        task = Task { await perform(run, job) }
+        task = Task { await perform(run, job, originalJob: originalJob, triedSnap: snappedEdit != nil) }
     }
 
     /// SIGTERM, then SIGKILL after the grace period; back to idle once the partial file is gone.
@@ -208,20 +215,15 @@ final class ExportModel {
     // MARK: Passthrough fallbacks
 
     /// Exports again with every cut moved to a keyframe, so the whole clip is copied losslessly.
-    func snapToKeyframes() {
-        guard let fallback, fallback.canSnap else { return }
-        self.fallback = nil
-        var job = fallback.job
-        job.edit = fallback.snappedEdit
-        start(job)
+    func snapToKeyframes(_ fallback: Fallback) {
+        guard fallback.canSnap else { return }
+        start(fallback.job, snappedEdit: fallback.snappedEdit)
     }
 
     /// Exports again as a full re-encode (the H.264 or HEVC preset) to the same destination.
-    func fullReencode() {
-        guard let fallback else { return }
-        self.fallback = nil
+    func fullReencode(_ fallback: Fallback) {
         var job = fallback.job
-        job.options.mode = fallback.reencodeMode
+        job.options = ExportOptions(mode: fallback.reencodeMode, container: job.options.container)
         start(job)
     }
 
@@ -236,7 +238,7 @@ final class ExportModel {
         if case .finished = phase { phase = .idle }
     }
 
-    private func perform(_ run: Run, _ job: ExportEngine.Job) async {
+    private func perform(_ run: Run, _ job: ExportEngine.Job, originalJob: ExportEngine.Job, triedSnap: Bool) async {
         let (updates, continuation) = AsyncStream.makeStream(of: ExportProgress.self, bufferingPolicy: .bufferingNewest(1))
         async let observing: Void = observe(updates)
         let outcome: Result<URL, any Error>
@@ -255,7 +257,7 @@ final class ExportModel {
             phase = .idle
         case let .failure(ExportError.passthroughNeedsFallback(reason)):
             phase = .idle
-            if !isTerminating { fallback = Fallback(reason: reason, job: job) }
+            if !isTerminating { fallback = Fallback(reason: reason, job: originalJob, triedSnap: triedSnap) }
         case let .failure(error):
             phase = .idle
             if !isTerminating { failure = Self.failure(for: error) }

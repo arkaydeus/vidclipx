@@ -227,7 +227,8 @@ HEVC video from an iPhone.
 - [ ] On an H.264 or HEVC source, the sheet opens with Passthrough selected. Resolution, Quality and
       Frame rate are hidden; the note says the video is copied and only frames near cuts re-encoded.
 - [ ] With a range that has gains or fades, the note says the audio is encoded to AAC; set the range
-      and default fades to 0 ms and gains to 0 dB, and it says the audio is copied.
+      and default fades to 0 ms and gains to 0 dB, and it says audio is copied when packet timing
+      allows it. For a video-only source, the note omits audio.
 - [ ] Open a VP9 or AV1 source: Passthrough is disabled with its reason and H.264 is selected. Open the
       H.264 source again: Passthrough is selected again.
 
@@ -251,5 +252,7 @@ HEVC video from an iPhone.
 - [ ] With no gains or fades, the sound stays in sync at the start and end of every range (watch
       lips at the last range), and Get Info shows the source's audio codec (AAC).
 - [ ] The snapped HEVC export plays in QuickTime Player and Safari, starting and ending on keyframes.
+- [ ] For a portrait source with display rotation, the snapped export stays portrait. An H.264
+      export with cuts away from keyframes also stays portrait at every join.
 - [ ] Scrubbing the passthrough MP4 in Safari before it has fully loaded works (faststart).
 

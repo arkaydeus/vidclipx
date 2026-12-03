@@ -262,7 +262,7 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         let encoder = try SmartRenderEncoder.matching(source.info).get()
         let output = URL(filePath: "/tmp/work/video-0000.ts")
         let arguments = PassthroughCommands.encodeSegment(segment, source: source, encoder: encoder, dtsShift: 1024, output: output)
-        #expect(arguments.contains(["-copyts"]))
+        #expect(arguments.contains(["-copyts", "-noautorotate"]))
         #expect(arguments.contains(["-ss", "0.25", "-t", "1.958333"]))
         #expect(value(after: "-filter_complex", in: arguments) == "[0:0]settb=1/12288,trim=start_pts=15360:end_pts=20992,setpts=PTS-STARTPTS,format=yuv420p,setparams=color_primaries=bt709[v]")
         #expect(value(after: "-c:v", in: arguments) == "h264_videotoolbox")
@@ -338,8 +338,10 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         let list = URL(filePath: "/w/video.ffconcat")
         let withAudio = PassthroughCommands.remux(
             videoList: list, audio: .concat(URL(filePath: "/w/audio.ffconcat")), source: source, codec: .hevc, container: .mp4,
-            output: URL(filePath: "/w/output")
+            rotation: 90, output: URL(filePath: "/w/output")
         )
+        #expect(withAudio.firstIndex(of: "-display_rotation:v:0")! < withAudio.firstIndex(of: "-i")!)
+        #expect(value(after: "-display_rotation:v:0", in: withAudio) == "90")
         #expect(withAudio.contains(["-f", "concat", "-i", "/w/video.ffconcat"]))
         #expect(withAudio.contains(["-f", "concat", "-i", "/w/audio.ffconcat"]))
         #expect(withAudio.contains(["-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "2", "-map_chapters", "-1", "-c", "copy"]))
@@ -359,11 +361,13 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
     // MARK: Validation
 
     func probeJSON(codec: String = "h264", tag: String = "avc1", frames: String = "24", duration: String = "1.000000",
-                   audioStart: String = "0.000000", audioDuration: String = "0.997333") -> String {
+                   audioStart: String = "0.000000", audioDuration: String = "0.997333", width: Int = 1920,
+                   sideData: String = "[]") -> String {
         """
         {"streams": [
           {"index": 0, "codec_type": "video", "codec_name": "\(codec)", "codec_tag_string": "\(tag)",
-           "nb_read_frames": "\(frames)", "start_time": "0.000000", "duration": "\(duration)"},
+           "nb_read_frames": "\(frames)", "start_time": "0.000000", "duration": "\(duration)",
+           "width": \(width), "height": 1080, "side_data_list": \(sideData)},
           {"index": 1, "codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a",
            "start_time": "\(audioStart)", "duration": "\(audioDuration)"}
         ], "format": {"duration": "1.000000"}}
@@ -372,12 +376,28 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
 
     let expectation = PassthroughCommands.Expectation(
         codec: "h264", codecTag: "avc1", frameCount: 24, duration: t(1, 1), frameDuration: t(1, 24), hasAudio: true,
-        audioTolerance: 1.0 / 24
+        audioTolerance: 1.0 / 24, geometry: .init(width: 1920, height: 1080, displayMatrix: PassthroughCommands.VideoGeometry.identity, rotation: nil)
     )
 
     @Test func aValidOutputHasNoProblems() {
         #expect(PassthroughCommands.problems(probeJSON: probeJSON(), errors: [], expected: expectation).isEmpty)
         #expect(PassthroughCommands.problems(probeJSON: probeJSON(duration: "1.041666", audioDuration: "1.03"), errors: [], expected: expectation).isEmpty)
+    }
+
+    @Test func validationRejectsChangedDimensionsOrDisplayMatrix() throws {
+        let rotated = #"[{"side_data_type":"Display Matrix","rotation":90,"displaymatrix":"\n00000000: 0 -65536 0\n00000001: 65536 0 0\n00000002: 0 0 1073741824\n"}]"#
+        let source = try #require(PassthroughCommands.sourceGeometry(probeJSON(sideData: rotated)))
+        #expect(source.rotation == 90)
+        var expected = expectation
+        expected.geometry = source
+        #expect(PassthroughCommands.problems(probeJSON: probeJSON(sideData: rotated), errors: [], expected: expected).isEmpty)
+        #expect(PassthroughCommands.problems(probeJSON: probeJSON(width: 1080, sideData: rotated), errors: [], expected: expected)
+                == ["The video dimensions differ from the source."])
+        #expect(PassthroughCommands.problems(probeJSON: probeJSON(), errors: [], expected: expected)
+                == ["The video display transform differs from the source."])
+        let translated = rotated.replacingOccurrences(of: "0 0 1073741824", with: "65536 0 1073741824")
+        #expect(PassthroughCommands.problems(probeJSON: probeJSON(sideData: translated), errors: [], expected: expected)
+                == ["The video display transform differs from the source."])
     }
 
     @Test func validationReportsEachProblem() {
@@ -399,7 +419,7 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(problems(probeJSON(frames: "20"), expected: unindexed) == ["20 frames decoded for 1 s."])
         var silent = expectation
         silent.hasAudio = true
-        let noAudio = #"{"streams": [{"codec_type": "video", "codec_name": "h264", "codec_tag_string": "avc1", "nb_read_frames": "24", "start_time": "0", "duration": "1"}]}"#
+        let noAudio = #"{"streams": [{"codec_type": "video", "codec_name": "h264", "codec_tag_string": "avc1", "nb_read_frames": "24", "start_time": "0", "duration": "1", "width": 1920, "height": 1080}]}"#
         #expect(problems(noAudio, expected: silent) == ["The exported file has no audio."])
     }
 }

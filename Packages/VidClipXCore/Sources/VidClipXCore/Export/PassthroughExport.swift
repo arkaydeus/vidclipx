@@ -3,6 +3,7 @@ import Foundation
 extension ExportEngine {
     /// One ffmpeg run of a passthrough export, weighted by how long it takes relative to the others.
     struct Step: Sendable {
+        var failureContext: String
         var arguments: [String]
         /// The media length the step processes, for its progress.
         var duration: RationalTime
@@ -26,6 +27,10 @@ extension ExportEngine {
         let segments = try SmartRenderPlanner.segments(source: source, edit: edit)
         if let reason = SmartRenderPlanner.blocker(for: segments, info: source.info) {
             throw ExportError.passthroughNeedsFallback(reason)
+        }
+        let sourceProbe = try await probe(ffprobe, PassthroughCommands.sourceGeometryProbe(source, videoIndex: video.streamIndex))
+        guard let geometry = PassthroughCommands.sourceGeometry(sourceProbe.stdout) else {
+            throw ExportError.passthroughNeedsFallback("The dimensions or display transform of the original video couldn’t be read.")
         }
         let encoder = try? SmartRenderEncoder.matching(source.info).get()
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -58,6 +63,7 @@ extension ExportEngine {
             case .copy:
                 let dts = segment.limitPTS == endOfStream ? nil : limitDTS[segment.limitPTS]
                 first.append(Step(
+                    failureContext: "ffmpeg couldn’t copy a video segment.",
                     arguments: PassthroughCommands.copySegment(segment, source: source, limitDTS: dts, output: file),
                     duration: segment.duration, weight: segment.duration.seconds * 0.05
                 ))
@@ -90,7 +96,10 @@ extension ExportEngine {
                     let name = String(format: "audio-%04d.mov", index)
                     guard let arguments = PassthroughCommands.copyAudio(run, source: source, timeBase: timeBase, output: work.appending(path: name)) else { continue }
                     let duration = PassthroughCommands.time(run.endPTS - run.firstPTS, timeBase)
-                    first.append(Step(arguments: arguments, duration: duration, weight: duration.seconds * 0.02))
+                    first.append(Step(
+                        failureContext: "ffmpeg couldn’t copy an audio segment.",
+                        arguments: arguments, duration: duration, weight: duration.seconds * 0.02
+                    ))
                     entries.append((name, duration))
                 }
                 let list = work.appending(path: "audio.ffconcat")
@@ -99,13 +108,18 @@ extension ExportEngine {
             } else {
                 let file = work.appending(path: "audio.m4a")
                 let plan = try PassthroughCommands.encodeAudio(source: source, edit: edit, output: file)
-                first.append(Step(arguments: plan.arguments, duration: plan.duration, weight: plan.duration.seconds * 0.1))
+                first.append(Step(
+                    failureContext: "ffmpeg couldn’t encode the audio.",
+                    arguments: plan.arguments, duration: plan.duration, weight: plan.duration.seconds * 0.1
+                ))
                 audioInput = .file(file)
             }
         }
         let remux = Step(
+            failureContext: "ffmpeg couldn’t join the segments.",
             arguments: PassthroughCommands.remux(
-                videoList: videoList, audio: audioInput, source: source, codec: codec, container: job.options.container, output: output
+                videoList: videoList, audio: audioInput, source: source, codec: codec, container: job.options.container,
+                rotation: geometry.rotation, output: output
             ),
             duration: edit.duration, weight: edit.duration.seconds * 0.05
         )
@@ -117,7 +131,7 @@ extension ExportEngine {
         func run(_ step: Step) async throws {
             let base = done
             let share = step.weight / total * 0.9
-            try await runFFmpeg(step.arguments, duration: step.duration) { fraction, speed in
+            try await runFFmpeg(step.arguments, duration: step.duration, passthroughFailure: step.failureContext) { fraction, speed in
                 progress(ExportProgress(fraction: min(0.9, base + share * fraction), speed: speed))
             }
             done += share
@@ -134,6 +148,7 @@ extension ExportEngine {
             }
             for (segment, file) in encoded {
                 second.append(Step(
+                    failureContext: "ffmpeg couldn’t encode a video cut.",
                     arguments: PassthroughCommands.encodeSegment(segment, source: source, encoder: encoder, dtsShift: dtsShift, output: file),
                     duration: segment.duration, weight: segment.duration.seconds
                 ))
@@ -147,7 +162,7 @@ extension ExportEngine {
             codec: video.codec, codecTag: codec == .hevc ? "hvc1" : "avc1",
             frameCount: frameCounts.contains(nil) ? nil : frameCounts.reduce(0) { $0 + ($1 ?? 0) },
             duration: edit.duration, frameDuration: video.frameRate?.frameDuration ?? RationalTime(value: 1, timescale: 30),
-            hasAudio: source.info.audio != nil, audioTolerance: audioTolerance
+            hasAudio: source.info.audio != nil, audioTolerance: audioTolerance, geometry: geometry
         )
         let check: ProcessResult
         do {

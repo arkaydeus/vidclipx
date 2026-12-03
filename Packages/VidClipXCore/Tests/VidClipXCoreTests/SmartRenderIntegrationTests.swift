@@ -190,7 +190,7 @@ struct SmartRenderIntegrationTests {
     func frameIndexes(_ url: URL) async throws -> [Int] {
         let raw = directory.url.appending(path: "\(UUID().uuidString).gray")
         _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
-            "-nostdin", "-v", "error", "-y", "-i", url.path, "-map", "0:v", "-fps_mode", "passthrough",
+            "-nostdin", "-v", "error", "-y", "-noautorotate", "-i", url.path, "-map", "0:v", "-fps_mode", "passthrough",
             "-pix_fmt", "gray", "-f", "rawvideo", raw.path,
         ]))
         return Self.indexes(in: try Data(contentsOf: raw), width: SmartRenderCorpus.width, stride: SmartRenderCorpus.width)
@@ -218,7 +218,7 @@ struct SmartRenderIntegrationTests {
     /// Each decoded frame's MD5, in presentation order.
     func frameHashes(_ url: URL, pixelFormat: String) async throws -> [String] {
         let result = try await ProcessRunner.run(Command(tools.ffmpeg, [
-            "-nostdin", "-v", "error", "-i", url.path, "-map", "0:v", "-fps_mode", "passthrough",
+            "-nostdin", "-v", "error", "-noautorotate", "-i", url.path, "-map", "0:v", "-fps_mode", "passthrough",
             "-pix_fmt", pixelFormat, "-f", "framemd5", "-",
         ]))
         return result.stdoutLines.filter { !$0.hasPrefix("#") }.compactMap { line in
@@ -250,6 +250,8 @@ struct SmartRenderIntegrationTests {
         var indexes: [Int] = []
         while let sample = output.copyNextSampleBuffer() {
             guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+            try #require(CVPixelBufferGetWidth(buffer) == SmartRenderCorpus.width)
+            try #require(CVPixelBufferGetHeight(buffer) == SmartRenderCorpus.height)
             CVPixelBufferLockBaseAddress(buffer, .readOnly)
             let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
@@ -353,6 +355,59 @@ struct SmartRenderIntegrationTests {
         try await verify(output, media: media, source: source, edit: edit, expectedFrames: ranges.flatMap { $0.map(Int.init) }, segments: segments)
     }
 
+    @Test(arguments: [SmartRenderCorpus.h264Main, SmartRenderCorpus.hevcMain])
+    func portraitSourcesPreserveDisplayRotationAndCodedFrames(source: SmartRenderCorpus.Source) async throws {
+        let original = try await SmartRenderCorpus.shared.url(for: source)
+        let rotated = directory.url.appending(path: "portrait.mp4")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-display_rotation:v:0", "90", "-i", original.path, "-c", "copy", rotated.path,
+        ]))
+        let media = try await ingestor.ingest(rotated)
+        let sourceTrack = try await videoTrackGeometry(rotated)
+        #expect(sourceTrack.0 == CGSize(width: SmartRenderCorpus.height, height: SmartRenderCorpus.width))
+        let g = Int64(source.gop)
+        let mixed = [5...(2 * g + 5), (4 * g)...(5 * g + 2)]
+        let aligned = [0...(3 * g - 1), (4 * g)...(6 * g - 1)]
+        let originalEdit = edit(mixed, on: media)
+        let exportSource = ExportSource(media: media)
+        let snapped = SmartRenderPlanner.snappedToKeyframes(originalEdit, source: exportSource)
+        if source.isHEVC {
+            await #expect {
+                _ = try await export(media, edit: originalEdit, name: "mixed.mp4")
+            } throws: { error in
+                guard case let ExportError.passthroughNeedsFallback(reason) = error else { return false }
+                return reason.contains("HEVC")
+            }
+        } else {
+            let segments = try SmartRenderPlanner.segments(source: exportSource, edit: originalEdit)
+            #expect(segments.contains { $0.kind == .encode })
+            #expect(segments.contains { $0.kind == .copy })
+            let output = try await export(media, edit: originalEdit, name: "mixed.mp4")
+            try await verify(
+                output, media: media, source: source, edit: originalEdit,
+                expectedFrames: mixed.flatMap { $0.map(Int.init) }, segments: segments
+            )
+            let outputTrack = try await videoTrackGeometry(output)
+            #expect(outputTrack == sourceTrack)
+        }
+        let segments = try SmartRenderPlanner.segments(source: exportSource, edit: snapped)
+        #expect(segments.allSatisfy { $0.kind == .copy })
+        let output = try await export(media, edit: snapped, name: "snapped.mov", container: .mov)
+        try await verify(
+            output, media: media, source: source, edit: snapped,
+            expectedFrames: aligned.flatMap { $0.map(Int.init) }, segments: segments
+        )
+        let outputTrack = try await videoTrackGeometry(output)
+        #expect(outputTrack == sourceTrack)
+    }
+
+    private func videoTrackGeometry(_ url: URL) async throws -> (CGSize, CGAffineTransform) {
+        let asset = AVURLAsset(url: url)
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let (size, transform) = try await track.load(.naturalSize, .preferredTransform)
+        return (CGRect(origin: .zero, size: size).applying(transform).size, transform)
+    }
+
     @Test func gainsAndFadesEncodeTheAudioOnceToAAC() async throws {
         let source = SmartRenderCorpus.h264Main
         let media = try await open(source)
@@ -383,6 +438,66 @@ struct SmartRenderIntegrationTests {
         let output = try await export(media, edit: edit, name: "opus (clip).mp4")
         #expect(try await probe(output).audio?.codec_name == "aac")
         try await verify(output, media: media, source: source, edit: edit, expectedFrames: ranges.flatMap { $0.map(Int.init) }, segments: segments)
+    }
+
+    @Test(arguments: [false, true])
+    func audioMarkersStayWithTheirVideoRangesAtEveryJoin(audioHasGap: Bool) async throws {
+        let source = SmartRenderCorpus.h264Baseline
+        let original = try await SmartRenderCorpus.shared.url(for: source)
+        let input = directory.url.appending(path: audioHasGap ? "audio-gap.mkv" : "audio-markers.mp4")
+        let centers = [0.6, 0.9, 1.6, 1.9, 2.6, 2.9]
+        let frequencies = [400, 600, 800, 1000, 1200, 1400]
+        let markers = zip(centers, frequencies).map { time, frequency in
+            "if(lt(abs(t-\(time))\\,0.04)\\,0.5*sin(2*PI*\(frequency)*t)\\,0)"
+        }.joined(separator: "+")
+        var arguments = [
+            "-nostdin", "-v", "error", "-i", original.path,
+            "-f", "lavfi", "-i", "aevalsrc=\(markers):s=48000:d=4",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+        ]
+        if audioHasGap { arguments += ["-af", "aselect='not(between(t,1.69,1.81))'"] }
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, arguments + [input.path]))
+        let media = try await ingestor.ingest(input)
+        let ranges: [ClosedRange<Int64>] = [12...23, 36...47, 60...71]
+        let edit = edit(ranges, on: media)
+        #expect(SmartRenderPlanner.canCopyAudio(media.info, edit: edit))
+        let output = try await export(media, edit: edit, name: "audio-markers (clip).mp4")
+        #expect(try await frameIndexes(output) == ranges.flatMap { $0.map(Int.init) })
+        let sourcePackets = Set(try await audioPacketHashes(input))
+        let outputPackets = try await audioPacketHashes(output)
+        #expect(!outputPackets.isEmpty)
+        if audioHasGap {
+            #expect(try await probe(output).audio?.codec_name == "aac")
+            #expect(outputPackets.allSatisfy { !sourcePackets.contains($0) })
+        } else {
+            #expect(outputPackets.allSatisfy(sourcePackets.contains))
+        }
+
+        let pcm = try await samples(output)
+        for (index, frequency) in frequencies.enumerated() {
+            // A half-second of video per range, with a unique marker 100 ms inside each cut.
+            let center = Double(index / 2) * 0.5 + (index.isMultiple(of: 2) ? 0.1 : 0.4)
+            let start = Int((center - 0.02) * 48_000)
+            let end = start + 1920
+            try #require(pcm.count >= end)
+            let crossings = (start + 1..<end).count { pcm[$0 - 1] <= 0 && pcm[$0] > 0 }
+            #expect(abs(Double(crossings) / 0.04 - Double(frequency)) <= 25, "marker \(index)")
+            #expect(peak(pcm, from: center - 0.02, to: center + 0.02) > 0.25)
+            #expect(peak(pcm, from: center - 0.08, to: center - 0.065) < 0.05)
+            #expect(peak(pcm, from: center + 0.065, to: center + 0.08) < 0.05)
+        }
+    }
+
+    @Test func videoOnlyPassthroughPublishesWithoutAudio() async throws {
+        let original = try await SmartRenderCorpus.shared.url(for: SmartRenderCorpus.h264Baseline)
+        let silent = directory.url.appending(path: "silent.mp4")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-i", original.path, "-map", "0:v:0", "-c", "copy", silent.path,
+        ]))
+        let media = try await ingestor.ingest(silent)
+        let output = try await export(media, edit: edit([12...23], on: media), name: "silent (clip).mp4")
+        #expect(try await probe(output).audio == nil)
+        #expect(try await frameIndexes(output) == Array(12...23))
     }
 
     // MARK: HEVC

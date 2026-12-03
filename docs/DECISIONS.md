@@ -371,7 +371,8 @@ and a range running to the end of the file. All checks run in `make test`
   source), the source's pixel format (`yuv420p` or `p010le`), its colour primaries, transfer, matrix and
   range when ffprobe reports them (set on the frames with `setparams`, because this ffmpeg takes the
   encoder's colour tags from the frames and ignores `-color_primaries` and the like), no scaling, and the source's own frame timestamps
-  (`-fps_mode passthrough`). Constant quality 80 keeps the re-encoded frames close to the copied ones.
+  (`-fps_mode passthrough`). Autorotation is disabled to keep the cuts in the same coded orientation
+  as the copied frames. Constant quality 80 keeps the re-encoded frames close to the copied ones.
 - The cuts are encoded without B-frames. Their decode timestamps are moved back by the copied
   segments' decode delay (`setts=dts=DTS-…`), measured from the first packet of each copied
   MPEG-TS segment. Decode timestamps then keep increasing across every join. Measuring the copies,
@@ -385,8 +386,9 @@ and a range running to the end of the file. All checks run in `make test`
 - Every segment is an MPEG-TS file, so each carries its parameter sets in-band from
   `h264_mp4toannexb`/`hevc_mp4toannexb` or the encoder. An ffconcat list gives each file its exact
   length, and the concat demuxer joins them with `-c copy` into MP4 (with `+faststart`) or MOV,
-  tagged `avc1` or `hvc1`. The source is a third input only for its global metadata; chapters are
-  dropped as in M4.
+  tagged `avc1` or `hvc1`. ffprobe reads the original track's display matrix before rendering, and
+  the remux restores its rotation on the joined video track. The source input supplies global
+  metadata, and chapters are dropped as in M4.
 - For H.264 with `avc1`, the MP4 muxer keeps the in-band SPS/PPS. Apple's decoder honours them, so
   the copied middle decodes with its own parameter sets. The corpus checks this with AVAssetReader.
 
@@ -411,9 +413,13 @@ and a range running to the end of the file. All checks run in `make test`
 - Every passthrough output is decoded with `ffprobe -count_frames` before publication. It must
   decode without errors, with exactly the planned number of frames (or within one frame of the
   duration when the source has no frame index). Its video duration must be within one frame of the
-  edit, and it must keep the source codec with the `avc1`/`hvc1` tag. Its audio must start and end
-  with the video, within one frame (encoded audio) or two audio packets (copied audio).
-- A failed check, or a blocker found while planning, throws `passthroughNeedsFallback`. The staged
+  edit, and it must keep the source codec with the `avc1`/`hvc1` tag, source dimensions and exact
+  display matrix. Transforms that cannot be restored by setting rotation alone, such as a mirrored
+  matrix, fail validation and offer Full Re-encode. Its audio must start and end with the video,
+  within one frame (encoded audio) or two audio packets (copied audio).
+- A failed check, a blocker found while planning, or a segment or join failure throws
+  `passthroughNeedsFallback` with the reason and available tool diagnostics. Cancellation and
+  destination or filesystem errors follow their usual handling. The staged
   file is removed and the app shows "Passthrough can't export this clip accurately" with the reason
   and three choices.
   - **Snap to Keyframes** widens each range to the keyframe at or before its start and the keyframe
@@ -421,7 +427,7 @@ and a range running to the end of the file. All checks run in `make test`
     passthrough, which then copies everything. It only changes the export; the editor's ranges stay
     as they are. The button is hidden when every cut is already on a keyframe.
   - **Full Re-encode** retries the same destination with the M4 preset in the source's codec
-    (HEVC for HEVC, H.264 otherwise).
+    (HEVC for HEVC, H.264 otherwise), the original cut points and the selected container.
   - **Cancel**.
 - Progress: copying, audio, re-encoding and joining fill the bar to 90%, weighted by media length
   (copies count 5%, audio copies 2%, the AAC encode 10%, the join 5%). The toolbar then shows
@@ -434,5 +440,6 @@ and a range running to the end of the file. All checks run in `make test`
   remembers the last mode chosen. A VP9 source shows H.264 without forgetting a Passthrough
   preference, and the next H.264 source opens with Passthrough again.
 - With Passthrough selected, the sheet hides Resolution, Quality and Frame rate, which only apply to
-  re-encodes. Its note says whether the audio will be copied or encoded.
+  re-encodes. Its note gives the AAC or conditional audio-copy behaviour and omits audio for
+  video-only sources.
 

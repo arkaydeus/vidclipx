@@ -73,7 +73,7 @@ struct ExportSheet: View {
             }
             .formStyle(.columns)
 
-            Text(explanation(request))
+            Text(Self.explanation(request, mode: export.options.mode))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -161,14 +161,20 @@ struct ExportSheet: View {
         return resolution.title
     }
 
-    private func explanation(_ request: ExportModel.Request) -> String {
-        guard export.options.mode == .passthrough else {
-            return "Reads the original file and encodes with the Mac’s hardware encoder. Audio is AAC with your gains and fades. MP4 files are optimised for streaming."
+    static func explanation(_ request: ExportModel.Request, mode: ExportMode) -> String {
+        let passthrough = mode == .passthrough
+        var sentences = [passthrough
+            ? "Copies the original video and re-encodes only the frames near each cut, with the Mac’s hardware encoder matched to the source."
+            : "Reads the original file and encodes with the Mac’s hardware encoder."]
+        if request.source.info.audio != nil {
+            sentences.append(passthrough && SmartRenderPlanner.canCopyAudio(request.source.info, edit: request.edit)
+                ? "Audio is copied when packet timing allows it, or encoded to AAC."
+                : "The audio is encoded to AAC with your gains and fades.")
         }
-        let audio = SmartRenderPlanner.canCopyAudio(request.source.info, edit: request.edit)
-            ? "The audio is copied."
-            : "The audio is encoded to AAC with your gains and fades."
-        return "Copies the original video and re-encodes only the frames near each cut, with the Mac’s hardware encoder matched to the source. \(audio) The result is checked before it is saved."
+        sentences.append(passthrough
+            ? "The result is checked before it is saved."
+            : "MP4 files are optimised for streaming.")
+        return sentences.joined(separator: " ")
     }
 
     private func summary(_ request: ExportModel.Request) -> String {

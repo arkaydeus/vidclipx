@@ -27,7 +27,7 @@ public enum PassthroughCommands {
         let (video, timeBase) = videoStream(of: source)
         let start = time(segment.firstPTS, timeBase) - source.containerStart
         let end = time(segment.limitPTS, timeBase) - source.containerStart
-        var arguments = header + ["-copyts"] + input(source, from: start, to: end)
+        var arguments = header + ["-copyts", "-noautorotate"] + input(source, from: start, to: end)
         var filter = "[0:\(video.streamIndex)]settb=\(timeBase.value)/\(timeBase.timescale),"
             + "trim=start_pts=\(segment.firstPTS):end_pts=\(segment.limitPTS),setpts=PTS-STARTPTS,format=\(encoder.pixelFormat)"
         if let colors = encoder.colorFilter { filter += "," + colors }
@@ -160,11 +160,14 @@ public enum PassthroughCommands {
     }
 
     /// Joins the video segments (and the audio) without re-encoding into the final container,
-    /// with the source's global metadata.
+    /// with the source's display rotation and global metadata.
     public static func remux(
-        videoList: URL, audio: AudioInput, source: ExportSource, codec: ExportCodec, container: ExportContainer, output: URL
+        videoList: URL, audio: AudioInput, source: ExportSource, codec: ExportCodec, container: ExportContainer,
+        rotation: Int? = nil, output: URL
     ) -> [String] {
-        var arguments = header + ["-protocol_whitelist", "file", "-f", "concat", "-i", videoList.path]
+        var arguments = header
+        if let rotation, rotation != 0 { arguments += ["-display_rotation:v:0", "\(rotation)"] }
+        arguments += ["-protocol_whitelist", "file", "-f", "concat", "-i", videoList.path]
         var maps = ["-map", "0:v:0"]
         switch audio {
         case .none:
@@ -186,11 +189,34 @@ public enum PassthroughCommands {
 
     // MARK: Validation
 
+    private static let geometryEntries = "stream_side_data=side_data_type,displaymatrix,rotation"
+
+    /// Probe the original stream, including sources ingested before display transforms were checked.
+    static func sourceGeometryProbe(_ source: ExportSource, videoIndex: Int) -> [String] {
+        ["-v", "error", "-select_streams", "\(videoIndex)", "-print_format", "json",
+         "-show_entries", "stream=width,height:\(geometryEntries)"] + MediaProbe.localInputOptions + ["--", source.url.path]
+    }
+
+    static func sourceGeometry(_ probeJSON: String) -> VideoGeometry? {
+        guard let source = try? JSONDecoder().decode(ProbedOutput.self, from: Data(probeJSON.utf8)) else { return nil }
+        return source.streams?.first?.geometry
+    }
+
     /// ffprobe arguments that decode every frame of the output and report its streams.
     public static func validationProbe(_ output: URL) -> [String] {
-        ["-v", "error", "-count_frames", "-print_format", "json",
-         "-show_entries", "stream=index,codec_type,codec_name,codec_tag_string,nb_read_frames,start_time,duration:format=duration",
+        let stream = "stream=index,codec_type,codec_name,codec_tag_string,nb_read_frames,start_time,duration,width,height"
+        return ["-v", "error", "-count_frames", "-print_format", "json",
+         "-show_entries", "\(stream):\(geometryEntries):format=duration",
          "--", output.path]
+    }
+
+    struct VideoGeometry: Sendable, Hashable {
+        let width: Int
+        let height: Int
+        let displayMatrix: [Int32]
+        let rotation: Int?
+
+        static let identity: [Int32] = [65_536, 0, 0, 0, 65_536, 0, 0, 0, 1_073_741_824]
     }
 
     /// What a passthrough output must look like.
@@ -204,16 +230,41 @@ public enum PassthroughCommands {
         public var hasAudio: Bool
         /// How far the audio may start or end from the video, in seconds.
         public var audioTolerance: Double
+        var geometry: VideoGeometry
     }
 
     struct ProbedOutput: Decodable {
         struct Stream: Decodable {
+            struct SideData: Decodable {
+                var side_data_type: String?
+                var displaymatrix: String?
+                var rotation: Int?
+            }
+
             var codec_type: String?
             var codec_name: String?
             var codec_tag_string: String?
             var nb_read_frames: String?
             var start_time: String?
             var duration: String?
+            var width: Int?
+            var height: Int?
+            var side_data_list: [SideData]?
+
+            var geometry: VideoGeometry? {
+                guard let width, let height, width > 0, height > 0 else { return nil }
+                guard let display = side_data_list?.first(where: { $0.side_data_type == "Display Matrix" }) else {
+                    return VideoGeometry(width: width, height: height, displayMatrix: VideoGeometry.identity, rotation: nil)
+                }
+                // ffprobe prints the nine fixed-point values in three rows prefixed by offsets.
+                let values = display.displaymatrix?.split(separator: "\n").flatMap { row in
+                    row.split(separator: ":", maxSplits: 1).dropFirst().flatMap { columns in
+                        columns.split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
+                    }
+                }
+                guard let values, values.count == 9 else { return nil }
+                return VideoGeometry(width: width, height: height, displayMatrix: values, rotation: display.rotation)
+            }
         }
 
         var streams: [Stream]?
@@ -238,6 +289,13 @@ public enum PassthroughCommands {
         }
         if video.codec_tag_string != expected.codecTag {
             problems.append("The video is tagged \(video.codec_tag_string ?? "unknown") instead of \(expected.codecTag).")
+        }
+        let geometry = video.geometry
+        if geometry?.width != expected.geometry.width || geometry?.height != expected.geometry.height {
+            problems.append("The video dimensions differ from the source.")
+        }
+        if geometry?.displayMatrix != expected.geometry.displayMatrix {
+            problems.append("The video display transform differs from the source.")
         }
         let decoded = video.nb_read_frames.flatMap(Int.init)
         if let expectedFrames = expected.frameCount {

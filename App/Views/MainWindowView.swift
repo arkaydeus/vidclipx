@@ -26,9 +26,9 @@ struct MainWindowView: View {
                     presenting: export.fallback
                 ) { fallback in
                     if fallback.canSnap {
-                        Button("Snap to Keyframes") { export.snapToKeyframes() }
+                        Button("Snap to Keyframes") { export.snapToKeyframes(fallback) }
                     }
-                    Button("Full Re-encode (\(fallback.reencodeMode.title))") { export.fullReencode() }
+                    Button("Full Re-encode (\(fallback.reencodeMode.title))") { export.fullReencode(fallback) }
                     Button("Cancel", role: .cancel) { export.dismissFallback() }
                 } message: { fallback in
                     Text(fallbackMessage(fallback))
@@ -121,10 +121,10 @@ struct MainWindowView: View {
         var options: [String] = []
         if fallback.canSnap {
             options.append("Snap to Keyframes moves each cut to the nearest keyframe outside it and copies the video losslessly.")
-        } else {
+        } else if !fallback.triedSnap {
             options.append("Every cut is already on a keyframe, so snapping can’t help.")
         }
-        options.append("Full Re-encode encodes the whole clip with the Mac’s hardware encoder.")
+        options.append("Full Re-encode uses your original cut points and the Mac’s hardware encoder.")
         return ([fallback.reason] + options).joined(separator: "\n\n")
     }
 

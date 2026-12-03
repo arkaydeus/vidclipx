@@ -14,16 +14,19 @@ import Testing
     /// A shell script standing in for ffmpeg. It writes "partial" to its last argument (the
     /// output), prints progress, then runs `then`.
     func fakeFFmpeg(_ then: String) throws -> URL {
-        let script = directory.url.appending(path: "ffmpeg-\(UUID().uuidString)")
-        try Data("""
-        #!/bin/sh
+        try shellScript("""
         for out; do :; done
         printf partial > "$out"
         echo "out_time_us=1500000"
         echo "speed=2.0x"
         echo "progress=continue"
         \(then)
-        """.utf8).write(to: script)
+        """)
+    }
+
+    private func shellScript(_ body: String) throws -> URL {
+        let script = directory.url.appending(path: "fake-tool-\(UUID().uuidString)")
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: script)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         return script
     }
@@ -69,12 +72,16 @@ import Testing
         #expect(try String(contentsOf: destination, encoding: .utf8) == "partial")
     }
 
-    @Test func cancellingStopsFFmpegAndRemovesThePartialFile() async throws {
+    @Test(arguments: [false, true])
+    func cancellingStopsFFmpegAndRemovesThePartialFile(passthrough: Bool) async throws {
         let pidFile = directory.url.appending(path: "pid")
-        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("echo $$ > '\(pidFile.path)'; exec sleep 30"))
+        let engine = ExportEngine(
+            ffmpeg: try fakeFFmpeg("echo $$ > '\(pidFile.path)'; exec sleep 30"),
+            ffprobe: passthrough ? try geometryProbe() : nil
+        )
         let destination = directory.url.appending(path: "Exports/clip.mp4")
         let sawProgress = Mutex(false)
-        let job = job(destination: destination)
+        let job = passthrough ? passthroughJob(destination: destination) : job(destination: destination)
         let task = Task {
             try await engine.run(job) { update in
                 if update.fraction != nil { sawProgress.withLock { $0 = true } }
@@ -195,6 +202,82 @@ import Testing
         let partials = folderContents(directory.url).filter { $0.hasSuffix(".vidclipx-partial") }
         #expect(partials == [recovery.deletingLastPathComponent().lastPathComponent])
         #expect(try String(contentsOf: recovery, encoding: .utf8) == "recovery")
+    }
+
+    @Test func anotherExportSkipsCleanupLockBeforeTheCreatorTakesIt() async throws {
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        let first = job(destination: directory.url.appending(path: "first.mp4"))
+        let second = job(destination: directory.url.appending(path: "second.mp4"))
+        let folder = directory.url
+        let result = try await engine.run(first, stagingCreated: { stagingDirectory in
+            var locked: [URL] = []
+            ExportEngine.removeAbandonedExports(in: folder) { directory in
+                locked.append(directory)
+                return -1
+            }
+            #expect(locked.isEmpty)
+            let secondResult = try await engine.run(second)
+            #expect(secondResult == second.destination)
+            #expect(FileManager.default.fileExists(atPath: stagingDirectory.path))
+        })
+        #expect(result == first.destination)
+        #expect(folderContents(folder).contains("first.mp4"))
+        #expect(folderContents(folder).contains("second.mp4"))
+        #expect(!folderContents(folder).contains { $0.hasSuffix(".vidclipx-partial") })
+    }
+
+    @Test(arguments: [false, true])
+    func failedPassthroughStepOffersFullReencodeForTheSameJob(failJoin: Bool) async throws {
+        let flag = failJoin ? "-f concat" : "-noautorotate"
+        let ffmpeg = try fakeFFmpeg("""
+        case " $* " in
+          *" \(flag) "*) echo "Synthetic step failure" >&2; exit 1 ;;
+        esac
+        """)
+        let engine = ExportEngine(ffmpeg: ffmpeg, ffprobe: try geometryProbe())
+        let destination = directory.url.appending(path: "clip.mp4")
+        try Data("approved".utf8).write(to: destination)
+        let original = passthroughJob(destination: destination)
+        let error = await #expect(throws: ExportError.self) { try await engine.run(original) }
+        if case let .passthroughNeedsFallback(reason) = error {
+            #expect(reason.contains(failJoin ? "join the segments" : "encode a video cut"))
+            #expect(reason.contains("Synthetic step failure"))
+        } else {
+            Issue.record("Expected a passthrough fallback, got \(String(describing: error))")
+        }
+        #expect(try String(contentsOf: destination, encoding: .utf8) == "approved")
+        var reencode = original
+        reencode.options = ExportOptions(mode: .h264)
+        #expect(try await engine.run(reencode) == destination)
+        #expect(try String(contentsOf: destination, encoding: .utf8) == "partial")
+        #expect(!folderContents(directory.url).contains { $0.hasSuffix(".vidclipx-partial") })
+    }
+
+    @Test func aPassthroughDiskWriteFailureDoesNotOfferAReencode() async throws {
+        let ffmpeg = try fakeFFmpeg("echo 'Error writing trailer: No space left on device' >&2; exit 1")
+        let engine = ExportEngine(ffmpeg: ffmpeg, ffprobe: try geometryProbe())
+        let destination = directory.url.appending(path: "clip.mp4")
+        await #expect(throws: ExportError.ffmpegFailed("Error writing trailer: No space left on device")) {
+            try await engine.run(passthroughJob(destination: destination))
+        }
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    private func geometryProbe() throws -> URL {
+        try shellScript("""
+        case " $* " in
+          *" stream=width,height:"*) echo '{"streams":[{"width":1920,"height":1080}]}' ;;
+          *) exit 1 ;;
+        esac
+        """)
+    }
+
+    private func passthroughJob(destination: URL) -> ExportEngine.Job {
+        var job = job(destination: destination)
+        job.options.mode = .passthrough
+        job.source.info.audio = nil
+        job.source.info.video?.profile = "High"
+        return job
     }
 
     private func gatedEncode() throws -> (engine: ExportEngine, ready: URL, release: URL) {
