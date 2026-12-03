@@ -9,6 +9,23 @@ enum TimelineScrub: Equatable {
     case ended
 }
 
+/// Dragging a keep-range edge in the range lane. Times are unsnapped; the editor snaps them.
+enum TimelineRangeDrag: Equatable {
+    case began(UUID, EditModel.Edge)
+    case moved(to: RationalTime)
+    case ended
+}
+
+/// What the timeline shows of the edit (spec §4.4–4.5).
+struct TimelineEditState: Equatable {
+    var ranges: [EditorModel.Span] = []
+    var selectedRangeID: UUID?
+    /// Pending in point: the first frame to keep.
+    var markIn: Int64?
+    /// Pending out point: the last frame to keep.
+    var markOut: Int64?
+}
+
 /// What the timeline draws for one source.
 final class TimelineContent {
     let duration: Double
@@ -31,8 +48,9 @@ final class TimelineContent {
     }
 }
 
-/// The timeline (spec §4.4): ruler, keyframe ticks, filmstrip and waveform, with pinch,
-/// ⌘+/⌘− zoom and horizontal scrolling. Clicking or dragging moves the playhead.
+/// The timeline (spec §4.4): ruler, keyframe ticks, keep-ranges, filmstrip and waveform, with
+/// pinch, ⌘+/⌘− zoom and horizontal scrolling. Clicking or dragging moves the playhead; in the
+/// range lane, clicking selects a range and dragging an edge trims it.
 struct TimelineView: NSViewRepresentable {
     let content: TimelineContent
     let thumbnails: ThumbnailProvider?
@@ -41,7 +59,10 @@ struct TimelineView: NSViewRepresentable {
     let playheadFrame: Int64
     let isPlaying: Bool
     let zoomRequest: EditorModel.ZoomRequest?
+    var editState = TimelineEditState()
     let onCommand: (TransportCommand) -> Bool
+    var onSelectRange: (UUID?) -> Void = { _ in }
+    var onRangeDrag: (TimelineRangeDrag) -> Void = { _ in }
     let onScrub: (TimelineScrub) -> Void
 
     func makeNSView(context: Context) -> TimelineScrollView {
@@ -51,6 +72,9 @@ struct TimelineView: NSViewRepresentable {
     func updateNSView(_ view: TimelineScrollView, context: Context) {
         view.canvas.onScrub = onScrub
         view.canvas.onCommand = onCommand
+        view.canvas.onSelectRange = onSelectRange
+        view.canvas.onRangeDrag = onRangeDrag
+        view.canvas.editState = editState
         view.configure(content: content, thumbnails: thumbnails)
         view.canvas.setWaveform(waveform, loaded: waveformLoaded)
         view.movePlayhead(to: playheadFrame, isPlaying: isPlaying)
@@ -127,6 +151,7 @@ final class TimelineScrollView: NSScrollView {
         let changed = canvas.pointsPerSecond != pointsPerSecond || canvas.frame.size != size
         canvas.pointsPerSecond = pointsPerSecond
         if canvas.frame.size != size { canvas.setFrameSize(size) }
+        if changed { window?.invalidateCursorRects(for: canvas) }
         if let anchor {
             let maxX = max(0, width - visibleWidth)
             let x = min(max(0, CGFloat(anchor.time) * pointsPerSecond - anchor.viewX), maxX)
@@ -201,7 +226,17 @@ final class TimelineCanvas: NSView {
     var pointsPerSecond: CGFloat = 100
     var onScrub: (TimelineScrub) -> Void = { _ in }
     var onCommand: (TransportCommand) -> Bool = { _ in false }
+    var onSelectRange: (UUID?) -> Void = { _ in }
+    var onRangeDrag: (TimelineRangeDrag) -> Void = { _ in }
+    var editState = TimelineEditState() {
+        didSet {
+            guard editState != oldValue else { return }
+            needsDisplay = true
+            window?.invalidateCursorRects(for: self)
+        }
+    }
     private(set) var isScrubbing = false
+    private var isDraggingEdge = false
     private var waveform: WaveformPeaks?
     private var waveformLoaded = false
 
@@ -213,13 +248,17 @@ final class TimelineCanvas: NSView {
         }
     }
 
-    private enum Layout {
+    enum Layout {
         static let ruler: CGFloat = 20
         static let keyframes: CGFloat = 8
+        static let rangeLane: CGFloat = 16
         static let filmstrip: CGFloat = 54
         static let gap: CGFloat = 2
-        static var filmstripTop: CGFloat { ruler + keyframes }
+        static var rangeTop: CGFloat { ruler + keyframes }
+        static var filmstripTop: CGFloat { rangeTop + rangeLane }
         static var waveformTop: CGFloat { filmstripTop + filmstrip + gap }
+        /// Pointer distance from a range edge that grabs it.
+        static let edgeGrab: CGFloat = 5
     }
 
     override var isFlipped: Bool { true }
@@ -257,6 +296,8 @@ final class TimelineCanvas: NSView {
         drawKeyframes(in: dirtyRect)
         if content.hasVideo { drawFilmstrip(in: dirtyRect, content: content, endX: endX) }
         drawWaveform(in: dirtyRect, content: content, endX: endX)
+        drawRanges(in: dirtyRect, endX: endX)
+        drawMarks()
         drawPlayhead()
     }
 
@@ -337,7 +378,7 @@ final class TimelineCanvas: NSView {
         let path = NSBezierPath()
         for x in keyframePositions(in: dirtyRect) {
             path.move(to: NSPoint(x: x, y: Layout.ruler + 1))
-            path.line(to: NSPoint(x: x, y: Layout.filmstripTop - 2))
+            path.line(to: NSPoint(x: x, y: Layout.rangeTop - 1))
         }
         NSColor.systemOrange.setStroke()
         path.lineWidth = 1.5
@@ -413,16 +454,105 @@ final class TimelineCanvas: NSView {
         path.fill()
     }
 
-    private func drawCaption(_ text: String, in rect: NSRect) {
+    private func drawCaption(_ text: String, in rect: NSRect, size: CGFloat = 11) {
         let visible = rect.intersection(visibleRect)
         guard !visible.isEmpty else { return }
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+            .font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.secondaryLabelColor,
         ]
         let size = (text as NSString).size(withAttributes: attributes)
         (text as NSString).draw(
             at: NSPoint(x: visible.minX + 8, y: visible.midY - size.height / 2), withAttributes: attributes
         )
+    }
+
+    func x(of time: RationalTime) -> CGFloat { CGFloat(time.seconds) * pointsPerSecond }
+
+    private func time(atX x: CGFloat) -> RationalTime {
+        RationalTime(seconds: max(0, Double(x / pointsPerSecond)), timescale: 1_000_000_000)
+    }
+
+    /// The kept ranges as bars in their lane, with the parts of the filmstrip and waveform
+    /// outside every range dimmed.
+    private func drawRanges(in dirtyRect: NSRect, endX: CGFloat) {
+        let ranges = editState.ranges
+        let laneRect = NSRect(x: 0, y: Layout.rangeTop, width: endX, height: Layout.rangeLane)
+        NSColor.controlBackgroundColor.setFill()
+        laneRect.intersection(dirtyRect).fill()
+        if ranges.isEmpty {
+            if laneRect.intersects(dirtyRect) { drawCaption("Press I and O to keep a range", in: laneRect, size: 10) }
+            return
+        }
+        let below = NSRect(x: 0, y: Layout.filmstripTop, width: endX, height: bounds.height - Layout.filmstripTop)
+        NSColor.black.withAlphaComponent(0.45).setFill()
+        var cursor: CGFloat = 0
+        for range in ranges {
+            let startX = x(of: range.start)
+            if startX > cursor {
+                NSRect(x: cursor, y: below.minY, width: startX - cursor, height: below.height).intersection(dirtyRect).fill()
+            }
+            cursor = max(cursor, x(of: range.end))
+        }
+        if cursor < endX {
+            NSRect(x: cursor, y: below.minY, width: endX - cursor, height: below.height).intersection(dirtyRect).fill()
+        }
+
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold), .foregroundColor: NSColor.white,
+        ]
+        for (index, range) in ranges.enumerated() {
+            let (startX, stopX) = (x(of: range.start), x(of: range.end))
+            let bar = NSRect(x: startX, y: Layout.rangeTop + 2, width: max(1, stopX - startX), height: Layout.rangeLane - 4)
+            guard NSRect(x: startX - 4, y: 0, width: stopX - startX + 8, height: bounds.height).intersects(dirtyRect)
+            else { continue }
+            let selected = range.id == editState.selectedRangeID
+            NSColor.controlAccentColor.withAlphaComponent(selected ? 0.95 : 0.55).setFill()
+            NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
+            if selected {
+                NSColor.labelColor.setStroke()
+                let outline = NSBezierPath(roundedRect: bar.insetBy(dx: 0.5, dy: 0.5), xRadius: 3, yRadius: 3)
+                outline.lineWidth = 1
+                outline.stroke()
+            }
+            // Edge handles, and the edges carried down through the rows.
+            NSColor.white.withAlphaComponent(0.9).setFill()
+            if bar.width >= 8 {
+                NSRect(x: startX + 1, y: bar.minY + 3, width: 2, height: bar.height - 6).fill()
+                NSRect(x: stopX - 3, y: bar.minY + 3, width: 2, height: bar.height - 6).fill()
+            }
+            NSColor.controlAccentColor.setFill()
+            NSRect(x: startX, y: below.minY, width: 1, height: below.height).fill()
+            NSRect(x: stopX - 1, y: below.minY, width: 1, height: below.height).fill()
+            let label = "\(index + 1)" as NSString
+            let size = label.size(withAttributes: attributes)
+            if bar.width > size.width + 10 {
+                label.draw(at: NSPoint(x: bar.minX + 5, y: bar.midY - size.height / 2), withAttributes: attributes)
+            }
+        }
+    }
+
+    /// A pending in or out point: a yellow line with a bracket in the range lane.
+    private func drawMarks() {
+        guard let content else { return }
+        let marks: [(frame: Int64, isIn: Bool)] = [
+            editState.markIn.map { ($0, true) }, editState.markOut.map { ($0 + 1, false) },
+        ].compactMap { $0 }
+        for mark in marks {
+            let time = mark.frame > content.lastFrame
+                ? content.grid.time(ofFrame: content.lastFrame + 1) : content.grid.time(ofFrame: mark.frame)
+            let markX = x(of: time)
+            NSColor.systemYellow.setFill()
+            NSRect(x: markX - 0.5, y: Layout.rangeTop, width: 1.5, height: bounds.height - Layout.rangeTop).fill()
+            let bracket = NSBezierPath()
+            let direction: CGFloat = mark.isIn ? 1 : -1
+            bracket.move(to: NSPoint(x: markX + 6 * direction, y: Layout.rangeTop + 1))
+            bracket.line(to: NSPoint(x: markX, y: Layout.rangeTop + 1))
+            bracket.line(to: NSPoint(x: markX, y: Layout.filmstripTop - 1))
+            bracket.line(to: NSPoint(x: markX + 6 * direction, y: Layout.filmstripTop - 1))
+            NSColor.systemYellow.setStroke()
+            bracket.lineWidth = 2
+            bracket.stroke()
+        }
     }
 
     private func drawPlayhead() {
@@ -455,19 +585,80 @@ final class TimelineCanvas: NSView {
         }
     }
 
+    /// What a click in the range lane at `point` grabs: an edge (nearest within reach) or a range.
+    enum RangeHit: Equatable {
+        case edge(UUID, EditModel.Edge)
+        case range(UUID)
+    }
+
+    func rangeHit(at point: NSPoint) -> RangeHit? {
+        guard point.y >= Layout.rangeTop, point.y < Layout.filmstripTop else { return nil }
+        var best: (hit: RangeHit, distance: CGFloat)?
+        for range in editState.ranges {
+            for (edge, edgeX) in [(EditModel.Edge.start, x(of: range.start)), (.end, x(of: range.end))] {
+                let distance = abs(point.x - edgeX)
+                // On a shared boundary, the side the pointer is on wins.
+                let inside = edge == .start ? point.x >= edgeX : point.x <= edgeX
+                let score = distance - (inside ? 0.5 : 0)
+                if distance <= Layout.edgeGrab, score < (best?.distance ?? .infinity) {
+                    best = (.edge(range.id, edge), score)
+                }
+            }
+        }
+        if let best { return best.hit }
+        return editState.ranges.first { x(of: $0.start) <= point.x && point.x < x(of: $0.end) }.map { .range($0.id) }
+    }
+
+    override func resetCursorRects() {
+        for range in editState.ranges {
+            for edgeX in [x(of: range.start), x(of: range.end)] {
+                let rect = NSRect(
+                    x: edgeX - Layout.edgeGrab, y: Layout.rangeTop, width: Layout.edgeGrab * 2, height: Layout.rangeLane
+                )
+                addCursorRect(rect.intersection(visibleRect), cursor: .resizeLeftRight)
+            }
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        let point = convert(event.locationInWindow, from: nil)
+        switch rangeHit(at: point) {
+        case let .edge(id, edge):
+            isDraggingEdge = true
+            onRangeDrag(.began(id, edge))
+            onRangeDrag(.moved(to: time(atX: point.x)))
+            return
+        case let .range(id):
+            onSelectRange(id)
+            return
+        case nil:
+            if point.y >= Layout.rangeTop, point.y < Layout.filmstripTop { onSelectRange(nil) }
+        }
         isScrubbing = true
         onScrub(.began)
         scrub(to: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isDraggingEdge {
+            autoscroll(with: event)
+            onRangeDrag(.moved(to: time(atX: convert(event.locationInWindow, from: nil).x)))
+            return
+        }
+        guard isScrubbing else { return }
         autoscroll(with: event)
         scrub(to: event)
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isDraggingEdge {
+            onRangeDrag(.moved(to: time(atX: convert(event.locationInWindow, from: nil).x)))
+            isDraggingEdge = false
+            onRangeDrag(.ended)
+            return
+        }
+        guard isScrubbing else { return }
         scrub(to: event)
         isScrubbing = false
         onScrub(.ended)

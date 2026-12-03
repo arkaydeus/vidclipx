@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import AppKit
 import Observation
 import UniformTypeIdentifiers
@@ -87,6 +88,41 @@ final class EditorModel {
     /// Bumped to move keyboard focus to the editor (after opening a file, or a click).
     private(set) var focusRequest = 0
 
+    // MARK: Editing state (spec §4.5–4.6). Methods are in EditorEditing.swift.
+
+    enum PreviewMode: String, CaseIterable, Identifiable {
+        case source, edited
+        var id: Self { self }
+        var title: String { self == .source ? "Source" : "Edited" }
+    }
+
+    /// The edit of the open source.
+    var edit = EditModel()
+    var selectedRangeID: UUID?
+    /// Pending in and out points (source frames) until both are set.
+    var markIn: Int64?
+    var markOut: Int64?
+    /// The preview the user chose. The player switches once an Edited composition is built.
+    var previewMode: PreviewMode = .source
+    /// The Edited timeline whose composition the player has loaded; nil while it shows the source.
+    var activeTimeline: EditedTimeline?
+    /// Why the Edited preview couldn't be built or played, until the next switch.
+    var editedPreviewError: String?
+    /// Edit points snap to these frames.
+    var editBounds: EditBounds?
+    /// Applies gain and fades in the Edited preview and meters the output in both modes.
+    let gainTap = AudioGainTap()
+    let editingSettings: EditingSettingsModel
+    /// The window's undo manager once the editor appears; a private one until then (and in tests).
+    @ObservationIgnored var undoManager = UndoManager()
+    @ObservationIgnored var continuousEditSnapshot: EditModel?
+    /// The range edge being dragged on the timeline.
+    @ObservationIgnored var rangeDrag: (id: UUID, edge: EditModel.Edge)?
+    @ObservationIgnored var previewBuilder: EditedPreviewBuilder?
+    @ObservationIgnored var previewTask: Task<Void, Never>?
+    @ObservationIgnored var meterTask: Task<Void, Never>?
+    @ObservationIgnored var previewGeneration = 0
+
     let player: PlayerController
     let recents: RecentFilesModel
     private let makeIngest: @MainActor () -> Ingest?
@@ -100,6 +136,7 @@ final class EditorModel {
     init(
         player: PlayerController = PlayerController(),
         recents: RecentFilesModel = RecentFilesModel(),
+        editingSettings: EditingSettingsModel = EditingSettingsModel(),
         loadWaveform: @escaping @Sendable (IngestedMedia) async throws -> WaveformPeaks? = { media in
             try await WaveformExtractor.peaks(for: media.previewURL, cachedAt: media.cache.waveformURL)
         },
@@ -107,10 +144,18 @@ final class EditorModel {
     ) {
         self.player = player
         self.recents = recents
+        self.editingSettings = editingSettings
         self.loadWaveform = loadWaveform
         self.makeIngest = makeIngest
+        editingSettings.onChange = { [weak self] in self?.defaultFadeChanged() }
+        // Until the window's manager is attached, every edit is its own undo group.
+        undoManager.groupsByEvent = false
         player.onFailure = { [weak self] message in
             guard let self, let media = self.media else { return }
+            if self.activeTimeline != nil {
+                self.editedPreviewFailed(message)
+                return
+            }
             self.close()
             if media.plan.kind != .direct, media.previewURL == media.cache.previewURL {
                 try? FileManager.default.removeItem(at: media.previewURL)
@@ -238,6 +283,7 @@ final class EditorModel {
 
     private func clearPreview() {
         auxiliaryTask?.cancel()
+        resetEditing()
         player.unload()
         waveform = nil
         waveformLoaded = false
@@ -297,6 +343,11 @@ final class EditorModel {
         case .goToEnd: player.goToEnd()
         case .zoomIn: zoom(.zoomIn)
         case .zoomOut: zoom(.zoomOut)
+        case .markIn: markInAtPlayhead()
+        case .markOut: markOutAtPlayhead()
+        case .clearMarks: clearMarks()
+        case .splitAtPlayhead: splitAtPlayhead()
+        case .deleteRange: deleteSelectedRange()
         }
         return true
     }
@@ -325,7 +376,8 @@ final class EditorModel {
 
     private func show(_ media: IngestedMedia) {
         state = .ready(media)
-        player.load(media) { [weak self] in self?.recents.note(media.source) }
+        prepareEditing(for: media)
+        loadSourcePreview(startFrame: 0, rate: 0) { [weak self] in self?.recents.note(media.source) }
         timelineContent = TimelineContent(media: media, lastFrame: player.lastFrame)
         thumbnails = ThumbnailProvider(media: media)
         requestFocus()

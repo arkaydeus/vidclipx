@@ -589,6 +589,7 @@ final class EditorFixture {
     let root: URL
     let suite = "VidClipXTests.editor.\(UUID().uuidString)"
     let recents: RecentFilesModel
+    let editingSettings: EditingSettingsModel
     fileprivate let ingest = FakeIngest()
     let model: EditorModel
 
@@ -601,10 +602,12 @@ final class EditorFixture {
         root = FileManager.default.temporaryDirectory.appending(path: "vidclipx-editor-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         recents = RecentFilesModel(defaults: UserDefaults(suiteName: suite)!)
+        editingSettings = EditingSettingsModel(defaults: UserDefaults(suiteName: suite)!)
         let ingest = ingest
         let root = root
         model = EditorModel(
             recents: recents,
+            editingSettings: editingSettings,
             loadWaveform: loadWaveform,
             makeIngest: {
                 guard toolsReady else { return nil }
@@ -740,7 +743,7 @@ private final class FakeIngest: Sendable {
     }
 }
 
-private enum AppMediaTools {
+enum AppMediaTools {
     static let paths: ToolPaths? = {
         guard let manifest = try? ToolManifest.bundled() else { return nil }
         func path(_ id: ToolID) -> URL {

@@ -50,17 +50,33 @@ final class PlayerController {
     // MARK: Loading
 
     func load(_ media: IngestedMedia, onReady: (() -> Void)? = nil) {
+        load(
+            AVPlayerItem(asset: AVURLAsset(url: media.previewURL)), grid: media.frameGrid,
+            duration: media.duration, onReady: onReady
+        )
+    }
+
+    /// Loads any item whose frames `grid` describes: the preview file (Source) or the
+    /// composition of kept ranges (Edited), starting paused on `startFrame`.
+    func load(
+        _ item: AVPlayerItem, grid: FrameGrid, duration: RationalTime?, startFrame: Int64 = 0,
+        onReady: (() -> Void)? = nil
+    ) {
         unload()
-        grid = media.frameGrid
-        duration = media.duration ?? .zero
-        lastFrame = grid.lastFrame(duration: media.duration)
+        self.grid = grid
+        self.duration = duration ?? .zero
+        lastFrame = grid.lastFrame(duration: duration)
         currentFrame = 0
-        let item = AVPlayerItem(asset: AVURLAsset(url: media.previewURL))
         player.replaceCurrentItem(with: item)
         isLoaded = true
         self.onReady = onReady
         installObservers(for: item)
-        seek(toFrame: 0)
+        seek(toFrame: startFrame)
+    }
+
+    /// Starts playing forward at `rate` (used to keep playing across a preview switch).
+    func play(rate: Float = 1) {
+        apply(rate)
     }
 
     func unload() {

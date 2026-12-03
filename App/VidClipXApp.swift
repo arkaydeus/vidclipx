@@ -10,6 +10,7 @@ struct VidClipXApp: App {
     @State private var library: LibraryModel
     @State private var downloads: DownloadModel
     @State private var editor: EditorModel
+    @State private var editingSettings: EditingSettingsModel
     @State private var updater = AppUpdater()
 
     init() {
@@ -27,10 +28,12 @@ struct VidClipXApp: App {
             else { return nil }
             return Downloader(tools: try YtDlpTools.managed(paths))
         }
-        let editor = EditorModel(makeIngest: EditorModel.managedIngest(tools))
+        let editingSettings = EditingSettingsModel()
+        let editor = EditorModel(editingSettings: editingSettings, makeIngest: EditorModel.managedIngest(tools))
         downloads.openFinishedDownloads(in: editor)
         _downloads = State(initialValue: downloads)
         _editor = State(initialValue: editor)
+        _editingSettings = State(initialValue: editingSettings)
     }
 
     var body: some Scene {
@@ -41,6 +44,7 @@ struct VidClipXApp: App {
                 .environment(library)
                 .environment(downloads)
                 .environment(editor)
+                .environment(editingSettings)
                 .onAppear {
                     delegate.downloads = downloads
                     delegate.editor = editor
@@ -60,6 +64,7 @@ struct VidClipXApp: App {
             SettingsView()
                 .environment(tools)
                 .environment(settings)
+                .environment(editingSettings)
                 .environment(updater)
         }
     }

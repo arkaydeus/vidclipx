@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import VidClipXCore
 
-/// The inspector: details of the open source and, for downloads, its library metadata.
-/// Range, gain and fade controls join it in M3.
+/// The inspector: the keep-ranges with their gain and fades, the master gain and meter, then
+/// details of the open source and, for downloads, its library metadata.
 struct InspectorView: View {
     @Environment(EditorModel.self) private var editor
     @Environment(LibraryModel.self) private var library
@@ -11,6 +11,7 @@ struct InspectorView: View {
     var body: some View {
         if let media = editor.media {
             Form {
+                EditInspectorSections(media: media)
                 SourceSection(media: media, item: library.item(for: media.source))
                 StreamsSection(media: media)
             }
