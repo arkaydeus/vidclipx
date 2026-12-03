@@ -210,12 +210,12 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   playhead and playback.
 - The Source preview plays the full file without gain or fades. Both modes use the same audio
   track, preferring the first track enabled by the container. The Source tap runs at unity, so
-  the level meter works in both modes. *Since 2026-12-03 the source plays only while opening,
-  while trimming an edge, or after the composition failed.*
+  the level meter works in both modes. *Since 2026-12-03 the source plays only during the first
+  build for a whole-source edit. Trims and edited-preview failures show paused source frames.*
 - ~~The toolbar toggle (and Clip → Preview, ⇧⌘E) needs at least one range. Deleting the last range
   returns to Source.~~ *Superseded 2026-12-03: the Source/Edited toggle and ⇧⌘E are removed; the
-  player always plays the edited clip, and with no sections it is empty.* If the composition
-  can't be built or played, the editor falls back to the source and shows why above the picture.
+  player is empty with no sections.* If the composition can't be built or played, the editor
+  shows a paused kept frame and the reason above the picture, with an action to retry.
 
 ### Level meter
 - The tap records each buffer's peak after gain. The meter shows left and right peaks on a
@@ -637,17 +637,18 @@ blocker-policy fallback was needed: multi-selection for marks across a cut shipp
   timeline, with unit tests.
 
 ### Player
-- The player always plays the edited composition (the M3 Edited preview). While it is first
-  built after opening, the source preview shows so the picture and transport respond at once;
-  the composition replaces it keeping the frame and playback.
+- During the first build of a whole-source edit, the source preview drives the picture and
+  transport. The edited composition replaces it, keeping the frame and playback. For a saved
+  cut, the player waits for the edited composition.
 - A split or a mark leaves the same frames in the same order (`EditedLayout.keptSpans`), so the
   loaded composition is kept and only its timeline and gain envelope change; no reload or
-  flicker. Deletes and trims rebuild it.
+  flicker. Deletes and trims unload the previous item while the composition rebuilds.
 - With no sections the player is emptied (the playhead's source frame is remembered), the
-  timeline and the picture show "All sections deleted. Undo (⌘Z) to restore them.", and Export
-  is disabled. Undo builds the clip again at the remembered frame.
-- If the composition can't be built or played, the source plays with the reason shown above the
-  picture, and the next edit tries to build it again.
+  timeline and the picture show "All sections deleted.", and Export is disabled. Undo builds
+  the clip again at the remembered frame. **Restore Whole Video** also works after reopening
+  an empty saved edit and can be undone in one step.
+- If the composition can't be built or played, the source shows a paused kept frame with the
+  reason above the picture. **Retry Preview** rebuilds the composition for the existing edit.
 
 ### Timeline
 - The canvas draws the layout: ruler in edited time; keyframes, waveform and filmstrip mapped

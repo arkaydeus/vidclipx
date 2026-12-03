@@ -51,7 +51,7 @@ private struct RangesSection: View {
             }
 
             if editor.edit.ranges.isEmpty {
-                Text("All sections deleted. Undo (⌘Z) to restore them.")
+                Text("All sections deleted.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

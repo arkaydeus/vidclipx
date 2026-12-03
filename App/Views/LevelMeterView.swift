@@ -71,27 +71,32 @@ struct LevelMeterView: View {
     }
 }
 
-/// Above the picture: why the edited clip fell back to the source, or that every section was
-/// deleted.
+/// Recovery actions above the picture for empty edits and unavailable previews.
 struct PreviewStatusBanner: View {
     @Environment(EditorModel.self) private var editor
 
     var body: some View {
-        Group {
-            if let error = editor.editedPreviewError {
-                Label("Playing the source: the edited clip is unavailable. \(error)", systemImage: "exclamationmark.triangle")
-                    .lineLimit(2)
-            } else if editor.edit.isEmpty {
-                Label("All sections deleted. Undo (⌘Z) to restore them.", systemImage: "scissors")
+        if editor.edit.isEmpty || editor.editedPreviewError != nil {
+            HStack {
+                if editor.edit.isEmpty {
+                    Label(
+                        editor.hasEditHistory && editor.undoManager.canUndo
+                            ? "All sections deleted. Undo with ⌘Z."
+                            : "All sections deleted.",
+                        systemImage: "scissors"
+                    )
+                    Button("Restore Whole Video") { editor.restoreWholeVideo() }
+                } else if let error = editor.editedPreviewError {
+                    Label("Edited preview unavailable. \(error)", systemImage: "exclamationmark.triangle")
+                        .lineLimit(2)
+                    Button("Retry Preview") { editor.retryEditedPreview() }
+                }
             }
+            .font(.callout)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(.regularMaterial, in: Capsule())
+            .padding(8)
         }
-        .font(.callout)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(.regularMaterial, in: Capsule())
-        .padding(8)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
-        .opacity(editor.editedPreviewError != nil || editor.edit.isEmpty ? 1 : 0)
     }
 }

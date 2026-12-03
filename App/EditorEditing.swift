@@ -20,7 +20,7 @@ extension EditorModel {
     /// The source frame under the playhead, whatever the player has loaded.
     var playheadSourceFrame: Int64 {
         if let activeTimeline { return activeTimeline.sourceFrame(forCompositionFrame: player.currentFrame) }
-        if !player.isLoaded, let parkedSourceFrame { return parkedSourceFrame }
+        if !player.isLoaded, let parkedSourceFrame { return keptSourceFrame(near: parkedSourceFrame) }
         return player.currentFrame
     }
 
@@ -40,11 +40,26 @@ extension EditorModel {
 
     /// Moves the playhead to a source frame. A deleted frame goes to the start of the next section.
     func scrub(toSourceFrame frame: Int64) {
-        player.scrub(toFrame: activeTimeline?.compositionFrame(forSourceFrame: frame) ?? frame)
+        movePlayhead(toSourceFrame: frame, scrubbing: true)
     }
 
     func seek(toSourceFrame frame: Int64) {
-        player.seek(toFrame: activeTimeline?.compositionFrame(forSourceFrame: frame) ?? frame)
+        movePlayhead(toSourceFrame: frame, scrubbing: false)
+    }
+
+    private func movePlayhead(toSourceFrame frame: Int64, scrubbing: Bool) {
+        guard isReady, !edit.isEmpty else { return }
+        guard canUseTransport else {
+            if !player.isLoaded { parkedSourceFrame = keptSourceFrame(near: frame) }
+            return
+        }
+        let target = activeTimeline?.compositionFrame(forSourceFrame: frame) ?? frame
+        if scrubbing { player.scrub(toFrame: target) } else { player.seek(toFrame: target) }
+    }
+
+    private func keptSourceFrame(near frame: Int64) -> Int64 {
+        guard let layout, !layout.isEmpty else { return frame }
+        return layout.sourceFrame(forEditedFrame: layout.editedFrame(forSourceFrame: frame))
     }
 
     // MARK: Selection
@@ -91,8 +106,8 @@ extension EditorModel {
     private var sectionsToDelete: [UUID] {
         let selected = edit.ranges.filter { selectedRangeIDs.contains($0.id) }.map(\.id)
         if !selected.isEmpty { return selected }
-        guard let editBounds, activeTimeline != nil || player.isLoaded else { return [] }
-        return edit.range(containing: editBounds.boundary(ofFrame: playheadSourceFrame)).map { [$0.id] } ?? []
+        guard let layout, let index = layout.sectionIndex(containingEditedFrame: playheadFrame) else { return [] }
+        return [layout.sections[index].rangeID]
     }
 
     /// Scissors and ⌘B: cuts the section under the playhead where its frame starts and selects
@@ -129,6 +144,15 @@ extension EditorModel {
         apply("Add Section") { added = $0.addRange(frames: first, through: last, in: editBounds) }
         clearMarks()
         if let added { selectedRangeID = added }
+    }
+
+    func restoreWholeVideo() {
+        guard edit.isEmpty, let editBounds else { return }
+        let ranges = EditModel.wholeSource(in: editBounds).ranges
+        apply("Restore Whole Video") {
+            $0 = EditModel(ranges: ranges, masterGain: $0.masterGain, defaultFade: $0.defaultFade)
+        }
+        clearMarks()
     }
 
     // MARK: Marks
@@ -181,10 +205,9 @@ extension EditorModel {
         rangeDrag = (id, edge, edge == .start ? range.start : range.end)
         beginContinuousEdit()
         player.stop()
-        previewGeneration += 1
-        previewTask?.cancel()
-        previewTask = nil
-        loadSourcePreview(startFrame: Self.edgeFrame(edge, of: range, in: editBounds), rate: 0)
+        cancelPreviewBuild()
+        suspendedPreviewRate = 0
+        loadSourcePreview(startFrame: Self.edgeFrame(edge, of: range, in: editBounds))
     }
 
     /// Moves the dragged edge by the pointer's movement on the edited timeline since the drag began.
@@ -309,18 +332,38 @@ extension EditorModel {
 
     // MARK: Player
 
+    /// The source item can drive transport only while it matches the entire edit.
+    var editKeepsWholeSource: Bool {
+        guard let layout else { return false }
+        let spans = layout.keptSpans
+        guard spans.count == 1, let span = spans.first else { return false }
+        return span.start == layout.bounds.boundary(ofFrame: 0) && span.end == layout.bounds.end
+    }
+
+    var canUseTransport: Bool {
+        isReady && player.isLoaded && rangeDrag == nil && editedPreviewError == nil
+            && (activeTimeline != nil || editKeepsWholeSource)
+    }
+
     /// Keeps the player in step with the edit: new gains and fades reach the tap at once; a
     /// split only remaps the loaded composition; other timing changes rebuild it (after a drag
     /// ends). With no sections left the player is emptied.
     func editDidChange() {
         guard isReady else { return }
         session?.editorEditDidChange(self)
+        if edit.isEmpty {
+            parkPlayer()
+            return
+        }
         // A build in progress applies the current gains when it finishes, and rebuilds if the
         // sections moved meanwhile.
-        if previewTask != nil { return }
+        if previewTask != nil {
+            if !editKeepsWholeSource { suspendPreview() }
+            return
+        }
         if let activeTimeline, Self.layout(of: edit) == activeTimeline.segments.map(Self.Span.init) {
             gainTap.update(activeTimeline.envelope(for: edit))
-        } else if let activeTimeline, let editBounds, !edit.isEmpty,
+        } else if let activeTimeline, let editBounds,
                   EditedLayout(edit: edit, bounds: editBounds).keptSpans == activeTimeline.layout.keptSpans {
             // The same frames in the same order: keep the composition, update the sections.
             let timeline = EditedTimeline(edit: edit, bounds: editBounds)
@@ -347,37 +390,56 @@ extension EditorModel {
 
     static func layout(of edit: EditModel) -> [Span] { edit.ranges.map(Span.init) }
 
+    private func cancelPreviewBuild() {
+        previewGeneration += 1
+        previewTask?.cancel()
+        previewTask = nil
+    }
+
+    /// Removes the stale item immediately while preserving its position and playback intent.
+    private func suspendPreview() {
+        guard player.isLoaded else { return }
+        parkedSourceFrame = liveSourceFrame
+        suspendedPreviewRate = player.playbackIntent
+        activeTimeline = nil
+        player.unload()
+    }
+
     /// Builds and loads the edited clip, keeping the playhead's source frame and playback.
     func reloadPreview() {
         guard isReady, let editBounds, let previewBuilder else { return }
-        previewGeneration += 1
-        let generation = previewGeneration
-        previewTask?.cancel()
-        previewTask = nil
         guard !edit.isEmpty else {
             parkPlayer()
             return
         }
+        cancelPreviewBuild()
+        let generation = previewGeneration
+        if activeTimeline != nil || !editKeepsWholeSource || editedPreviewError != nil { suspendPreview() }
+        editedPreviewError = nil
         let timeline = EditedTimeline(edit: edit, bounds: editBounds)
-        let layout = Self.layout(of: edit)
+        let spans = timeline.layout.keptSpans
         let ready: () -> Void = { [weak self] in self?.firstPreviewReady() }
         previewTask = Task {
             do {
                 let preview = try await buildEditedPreview(previewBuilder, timeline)
                 guard generation == previewGeneration, !Task.isCancelled else { return }
                 previewTask = nil
-                guard Self.layout(of: edit) == layout else {
+                guard layout?.keptSpans == spans else {
                     editDidChange()
                     return
                 }
+                // Splits and marks during the build keep its media but change the mapping and gains.
+                let timeline = Self.layout(of: edit) == timeline.segments.map(Span.init)
+                    ? timeline : EditedTimeline(edit: edit, bounds: editBounds)
                 let sourceFrame = liveSourceFrame
-                let rate = player.rate
+                let rate = player.isLoaded ? player.rate : suspendedPreviewRate
                 gainTap.update(timeline.envelope(for: edit))
                 let item = AVPlayerItem(asset: preview.composition)
                 if let trackID = preview.audioTrackID { item.audioMix = gainTap.audioMix(trackID: trackID) }
                 activeTimeline = timeline
                 editedPreviewError = nil
                 parkedSourceFrame = nil
+                suspendedPreviewRate = 0
                 player.load(
                     item, grid: timeline.grid, duration: timeline.duration,
                     startFrame: timeline.compositionFrame(forSourceFrame: sourceFrame), preservingScrub: true,
@@ -387,7 +449,7 @@ extension EditorModel {
             } catch {
                 guard generation == previewGeneration, !Task.isCancelled else { return }
                 previewTask = nil
-                guard Self.layout(of: edit) == layout else {
+                guard layout?.keptSpans == spans else {
                     editDidChange()
                     return
                 }
@@ -398,11 +460,12 @@ extension EditorModel {
 
     /// No sections: nothing to play. The playhead's source frame is kept for when one returns.
     private func parkPlayer() {
-        guard player.isLoaded || activeTimeline != nil else { return }
-        parkedSourceFrame = liveSourceFrame
-        activeTimeline = nil
+        cancelPreviewBuild()
+        suspendPreview()
+        suspendedPreviewRate = 0
+        editedPreviewError = nil
         gainTap.update(.passThrough)
-        player.unload()
+        firstPreviewReady()
     }
 
     private func firstPreviewReady() {
@@ -417,20 +480,26 @@ extension EditorModel {
         return player.liveFrame
     }
 
-    /// The edited clip couldn't be built or played: the source plays instead, with the reason,
-    /// until the next edit builds it again.
+    /// The edited clip couldn't be built or played. Show a paused frame from a kept section.
     func editedPreviewFailed(_ message: String, at sourceFrame: Int64) {
+        guard !edit.isEmpty else {
+            parkPlayer()
+            return
+        }
+        cancelPreviewBuild()
         editedPreviewError = message
-        previewTask?.cancel()
-        previewTask = nil
-        previewGeneration += 1
-        loadSourcePreview(startFrame: sourceFrame, rate: 0)
+        suspendedPreviewRate = 0
+        parkedSourceFrame = nil
+        loadSourcePreview(startFrame: keptSourceFrame(near: sourceFrame))
+    }
+
+    func retryEditedPreview() {
+        guard editedPreviewError != nil else { return }
+        reloadPreview()
     }
 
     /// The preview file, with the meter tap on the same audio track the edited clip plays.
-    func loadSourcePreview(
-        startFrame: Int64?, rate: Float, preservingScrub: Bool = false, onReady: (() -> Void)? = nil
-    ) {
+    func loadSourcePreview(startFrame: Int64?) {
         guard let media = playbackMedia, let previewBuilder else { return }
         activeTimeline = nil
         gainTap.update(.passThrough)
@@ -438,17 +507,15 @@ extension EditorModel {
         let audioID = previewBuilder.sourceAudioTrackID
         if let audioID { item.audioMix = gainTap.audioMix(trackID: audioID) }
         player.load(
-            item, grid: media.frameGrid, duration: media.duration, startFrame: startFrame, preservingScrub: preservingScrub
+            item, grid: media.frameGrid, duration: media.duration, startFrame: startFrame
         ) { [weak self, weak item] in
             if let item, let audioID {
                 for track in item.tracks where track.assetTrack?.mediaType == .audio {
                     track.isEnabled = track.assetTrack?.trackID == audioID
                 }
             }
-            onReady?()
             self?.firstPreviewReady()
         }
-        if rate != 0 { player.resume(rate: rate) }
     }
 
     // MARK: Lifecycle
@@ -466,9 +533,7 @@ extension EditorModel {
     }
 
     func clearPreviewPlayback() {
-        previewTask?.cancel()
-        previewTask = nil
-        previewGeneration += 1
+        cancelPreviewBuild()
         if let snapshot = continuousEditSnapshot, edit != snapshot {
             registerUndo(restoring: snapshot, actionName: "Adjust Edit")
         }
@@ -476,6 +541,7 @@ extension EditorModel {
         rangeDrag = nil
         activeTimeline = nil
         parkedSourceFrame = nil
+        suspendedPreviewRate = 0
         onFirstPreviewReady = nil
         editedPreviewError = nil
         previewBuilder = nil

@@ -109,6 +109,21 @@ public struct EditedLayout: Sendable, Hashable {
         return section.firstCompositionFrame + (frame - section.firstSourceFrame)
     }
 
+    /// The edited frame at a drawing coordinate, using the same scale as the drawn boundaries.
+    public func editedFrame(atPosition position: Double, unitsPerSecond: Double) -> Int64 {
+        var low: Int64 = 0
+        var high = frameCount
+        while low < high {
+            let mid = low + (high - low) / 2
+            if editedTime(ofFrame: mid).seconds * unitsPerSecond <= position {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return max(0, low - 1)
+    }
+
     /// The source boundary where an edited frame starts: a split or in point there.
     public func sourceBoundary(atStartOfEditedFrame frame: Int64) -> RationalTime {
         guard frame < frameCount else { return sections.last?.sourceEnd ?? .zero }

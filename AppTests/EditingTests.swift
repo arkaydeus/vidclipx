@@ -290,79 +290,205 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(EditingSettingsModel(defaults: UserDefaults(suiteName: fixture.suite)!).defaultFadeMilliseconds == 1000)
     }
 
-    @Test func pendingBuildUsesTheLatestTransportAndRejectsAnObsoleteLayoutDuringDrag() async throws {
+    @Test func firstBuildUsesTheLatestSectionsGainAndPlayhead() async throws {
         let fixture = try EditorFixture()
         let model = fixture.model
         let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
         model.buildEditedPreview = gate.build
         model.open(try fixture.file("clip.mp4"))
-        try await #require(fixture.eventually { model.isReady && gate.count == 1 })
-        let original = model.player.player.currentItem
-        #expect(original?.asset is AVURLAsset)
+        try await #require(fixture.eventually { model.canUseTransport && gate.count == 1 })
+        let original = try #require(model.player.player.currentItem)
+        #expect(original.asset is AVURLAsset)
 
-        model.player.togglePlayPause()
-        model.player.stop()
         model.seek(toSourceFrame: 26)
-        model.beginContinuousEdit()
         model.splitAtPlayhead()
-        gate.release(1)
-        try await #require(fixture.eventually { model.previewTask == nil })
-        #expect(model.player.player.currentItem === original)
-        #expect(model.activeTimeline == nil)
-        #expect(model.gainTap.currentEnvelope.isPassThrough)
-        #expect(gate.count == 1)
-
-        model.player.shuttleForward()
-        #expect(model.player.rate == 1)
-        model.endContinuousEdit("Adjust Sections")
-        try await #require(fixture.eventually { gate.count == 2 })
-        model.player.stop()
+        model.setMasterGain(Decibels(3))
         model.seek(toSourceFrame: 44)
-        gate.release(2)
+        #expect(model.player.player.currentItem === original)
+        gate.release(1)
         try await #require(fixture.eventually { model.activeTimeline != nil })
+        #expect(gate.count == 1)
         #expect(model.activeTimeline?.segments.map(\.sourceStart) == [.zero, t(26, 24)])
-        #expect(model.gainTap.currentEnvelope.segments.count == 2)
+        let envelope = model.gainTap.currentEnvelope
+        #expect(envelope.segments.count == 2)
+        #expect(envelope.segments.first?.gain == Decibels(3).linear)
         #expect(model.playheadSourceFrame == 44)
-        #expect(model.player.rate == 0)
     }
 
-    @Test func buildFailureAndPlaybackFailureFallBackToTheSourceAtTheCurrentFrame() async throws {
+    @Test(arguments: [false, true])
+    func deletingTheLastSectionCancelsAPendingBuild(afterFirstBuild: Bool) async throws {
         let fixture = try EditorFixture()
         let model = fixture.model
         let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        let file = try fixture.file("clip.mp4")
+        if afterFirstBuild {
+            model.open(file)
+            try await #require(fixture.eventually { model.activeTimeline != nil })
+        }
         model.buildEditedPreview = gate.build
-        model.open(try fixture.file("clip.mp4"))
-        try await #require(fixture.eventually { model.isReady && gate.count == 1 })
-        model.seek(toSourceFrame: 28)
-        gate.release(1, failing: true)
-        try await #require(fixture.eventually { model.editedPreviewError != nil })
-        #expect(model.activeTimeline == nil)
-        #expect(model.player.player.currentItem?.asset is AVURLAsset)
-        #expect(model.playheadSourceFrame == 28)
-        #expect(model.player.rate == 0)
+        if afterFirstBuild {
+            model.seek(toEditedFrame: 24)
+            model.splitAtPlayhead()
+            model.deleteSelectedRange()
+        } else {
+            model.open(file)
+        }
+        try await #require(fixture.eventually { gate.count == 1 })
+        let build = try #require(model.previewTask)
+        model.seek(toEditedFrame: 10)
+        model.perform(.togglePlayback)
+        #expect(model.player.isPlaying == !afterFirstBuild)
 
-        // The next edit builds it again.
-        model.setMasterGain(Decibels(3))
+        model.perform(.deleteRange)
+        #expect(model.edit.isEmpty)
+        #expect(model.previewTask == nil)
+        #expect(model.player.player.currentItem == nil)
+        #expect(!model.player.isPlaying)
+        gate.release(1)
+        await build.value
+        #expect(model.activeTimeline == nil)
+        #expect(model.player.player.currentItem == nil)
+        #expect(gate.count == 1)
+    }
+
+    @Test func startingAnEdgeTrimCancelsTheInFlightBuild() async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        model.buildEditedPreview = gate.build
+        model.open(try fixture.file("trim.mov"))
+        try await #require(fixture.eventually { gate.count == 1 })
+        let obsolete = try #require(model.previewTask)
+        let id = try #require(model.edit.ranges.first?.id)
+        model.beginRangeDrag(.end, ofRange: id)
+        model.dragRangeEdge(by: t(-3, 24))
+        let trimItem = try #require(model.player.player.currentItem)
+
+        gate.release(1)
+        await obsolete.value
+        #expect(model.activeTimeline == nil)
+        #expect(model.player.player.currentItem === trimItem)
+        #expect(model.playheadSourceFrame == 44)
+        #expect(!model.canUseTransport)
+
+        model.endRangeDrag()
         try await #require(fixture.eventually { gate.count == 2 })
         gate.release(2)
-        try await #require(fixture.eventually { model.activeTimeline != nil })
-        #expect(model.editedPreviewError == nil)
-        model.seek(toEditedFrame: 40)
+        try await #require(fixture.eventually { model.canUseTransport })
+        #expect(model.player.lastFrame == 44)
+        #expect(model.playheadSourceFrame == 44)
+    }
+
+    @Test(arguments: [false, true])
+    func rebuildBlocksStaleTransportAndResumesOnTheCurrentCut(duringFirstBuild: Bool) async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        let file = try fixture.file("clip.mp4")
+        if !duringFirstBuild {
+            model.open(file)
+            try await #require(fixture.eventually { model.activeTimeline != nil })
+        }
+        model.buildEditedPreview = gate.build
+        if duringFirstBuild {
+            model.open(file)
+            try await #require(fixture.eventually { gate.count == 1 })
+        }
+        model.seek(toEditedFrame: 24)
         model.splitAtPlayhead()
+        model.seek(toEditedFrame: 12)
+        model.perform(.shuttleForward)
+        #expect(model.player.rate == 1)
         model.deleteSelectedRange()
-        try await #require(fixture.eventually { gate.count == 3 })
+
+        #expect(model.player.player.currentItem == nil)
+        #expect(!model.canUseTransport)
+        try await #require(fixture.eventually { gate.count == 1 })
+        let frame = model.playheadSourceFrame
+        exerciseUnavailableTransport(model)
+        #expect(model.playheadSourceFrame == frame)
+        #expect(model.player.player.currentItem == nil)
+
+        model.scrub(toEditedFrame: 6)
+        #expect(model.playheadSourceFrame == 6)
+        gate.release(1)
+        if duringFirstBuild {
+            try await #require(fixture.eventually { gate.count == 2 })
+            #expect(model.player.player.currentItem == nil)
+            #expect(model.playheadSourceFrame == 6)
+            gate.release(2)
+        }
+        try await #require(fixture.eventually { model.canUseTransport })
+        #expect(model.player.lastFrame == 23)
+        #expect(model.player.rate == 1)
+        model.perform(.goToEnd)
+        #expect(model.playheadSourceFrame == 23)
+    }
+
+    @Test func gappedPreviewFailureParksOnAKeptFrameAndCanRetryWithoutEditing() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        defer { gate.releaseAll() }
+        model.buildEditedPreview = gate.build
+        model.seek(toEditedFrame: 12)
+        model.markInAtPlayhead()
+        model.seek(toEditedFrame: 23)
+        model.markOutAtPlayhead()
+        model.seek(toSourceFrame: 20)
+        model.deleteSelectedRange()
+        let edit = model.edit
+        try await #require(fixture.eventually { gate.count == 1 })
+        gate.release(1, failing: true)
+        try await #require(fixture.eventually { model.editedPreviewError != nil })
+
+        #expect(model.activeTimeline == nil)
+        let still = try #require(model.player.player.currentItem)
+        #expect(still.asset is AVURLAsset)
+        #expect(model.playheadSourceFrame == 24)
+        #expect(!model.canUseTransport)
+        exerciseUnavailableTransport(model)
+        #expect(model.player.player.currentItem === still)
+        #expect(model.player.currentFrame == 24)
+        #expect(model.playheadSourceFrame == 24)
+
+        model.retryEditedPreview()
+        try await #require(fixture.eventually { gate.count == 2 })
+        gate.release(2)
+        try await #require(fixture.eventually { model.canUseTransport })
+        #expect(model.editedPreviewError == nil)
+        #expect(model.edit == edit)
+        #expect(model.playheadSourceFrame == 24)
+        model.perform(.goToStart)
+        #expect(model.playheadSourceFrame == 0)
+
         model.seek(toSourceFrame: 35)
-        let task = try #require(model.previewTask)
         let item = try #require(model.player.player.currentItem)
         NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
         #expect(model.activeTimeline == nil)
         #expect(model.playheadSourceFrame == 35)
         #expect(model.player.rate == 0)
         #expect(model.editedPreviewError != nil)
-        gate.release(3)
-        await task.value
-        #expect(model.activeTimeline == nil)
-        #expect(model.playheadSourceFrame == 35)
+
+        model.selectedRangeIDs = Set(edit.ranges.map(\.id))
+        model.perform(.deleteRange)
+        #expect(model.edit.isEmpty)
+        #expect(model.editedPreviewError == nil)
+        #expect(model.player.player.currentItem == nil)
+    }
+
+    private func exerciseUnavailableTransport(_ model: EditorModel) {
+        for command: TransportCommand in [
+            .goToStart, .goToEnd, .stepFrames(-1), .stepFrames(1), .stepSeconds(1),
+            .togglePlayback, .shuttleForward, .shuttleReverse,
+        ] {
+            #expect(model.perform(command))
+            #expect(model.player.rate == 0)
+        }
     }
 
     @Test func gainControlsClampAndFadeToggleUsesTheSettingsDefault() async throws {
@@ -435,6 +561,10 @@ private final class PreviewBuildGate {
         count += 1
         try await withCheckedThrowingContinuation { waiting[count] = $0 }
         return try await builder.makePreview(for: timeline)
+    }
+
+    func releaseAll() {
+        for index in Array(waiting.keys) { release(index) }
     }
 
     func release(_ index: Int, failing: Bool = false) {
@@ -565,6 +695,136 @@ private final class PreviewBuildGate {
         #expect(content.grid.time(ofFrame: content.lastFrame + 1) == t(2, 1))
         #expect(content.editBounds.boundary(ofFrame: content.lastFrame + 1) == t(199, 100))
         #expect(content.duration == 1.99)
+    }
+
+    @Test func clickingAFilmstripCutSelectsAndSeeksToTheRightSection() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("cut.mov"))
+        try await #require(fixture.eventually { editor.activeTimeline != nil })
+        editor.replaceEdit(with: EditModel(ranges: [
+            KeepRange(id: Self.first, start: .zero, end: t(2, 24)),
+            KeepRange(id: Self.second, start: t(1, 1), end: t(2, 1)),
+        ]), actionName: "Set Up Cut")
+        try await #require(fixture.eventually { editor.activeTimeline?.frameCount == 26 })
+
+        let canvas = canvas()
+        canvas.pointsPerSecond = 96
+        canvas.editState = TimelineEditState(layout: editor.layout)
+        canvas.onSelectRange = { editor.selectRange($0) }
+        canvas.onScrub = {
+            if case let .moved(frame) = $0 { editor.scrub(toEditedFrame: frame) }
+        }
+        let window = NSWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.contentView = canvas
+        let cut = canvas.convert(NSPoint(x: 8, y: TimelineCanvas.Layout.filmstripTop + 10), to: nil)
+        canvas.mouseDown(with: try mouseEvent(.leftMouseDown, at: cut, in: window))
+        #expect(editor.selectedRangeID == Self.second)
+        #expect(editor.playheadSourceFrame == 24)
+        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: cut, in: window))
+        #expect(editor.playheadSourceFrame == 24)
+    }
+
+    @Test func changingTheViewportBetweenDragAndMouseUpKeepsTheDisplayedTrim() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("zoomed-trim.mov"))
+        try await #require(fixture.eventually { editor.activeTimeline != nil })
+        editor.seek(toEditedFrame: 24)
+        editor.splitAtPlayhead()
+        let id = editor.edit.ranges[0].id
+
+        let rect = NSRect(x: 0, y: 0, width: 200, height: 174)
+        let window = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: true)
+        let scroll = TimelineScrollView(frame: rect)
+        window.contentView = scroll
+        let canvas = scroll.canvas
+        scroll.configure(content: try #require(editor.timelineContent), thumbnails: nil)
+        scroll.update(TimelineEditState(layout: editor.layout))
+        scroll.apply(.init(id: 1, action: .zoomIn))
+        scroll.apply(.init(id: 2, action: .zoomIn))
+        let cutX = canvas.x(of: t(1, 1))
+        scroll.contentView.scroll(to: NSPoint(x: cutX - 100, y: 0))
+        canvas.onRangeDrag = { [weak scroll] event in
+            switch event {
+            case let .began(id, edge): editor.beginRangeDrag(edge, ofRange: id)
+            case let .moved(delta):
+                editor.dragRangeEdge(by: delta)
+                scroll?.update(TimelineEditState(layout: editor.layout))
+            case .ended: editor.endRangeDrag()
+            }
+        }
+
+        let start = canvas.convert(NSPoint(x: cutX - 1, y: TimelineCanvas.Layout.rangeTop + 3), to: nil)
+        let end = NSPoint(x: start.x - canvas.pointsPerSecond / 8, y: start.y)
+        canvas.mouseDown(with: try mouseEvent(.leftMouseDown, at: start, in: window))
+        canvas.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: end, in: window))
+        try #require(editor.edit.range(id: id)?.end == t(21, 24))
+        let origin = scroll.contentView.bounds.minX
+        scroll.movePlayhead(to: 0, isPlaying: false)
+        #expect(scroll.contentView.bounds.minX == origin)
+        scroll.contentView.scroll(to: NSPoint(x: origin + 40, y: 0))
+        try #require(scroll.contentView.bounds.minX != origin)
+
+        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: end, in: window))
+        #expect(editor.edit.range(id: id)?.end == t(21, 24))
+        #expect(editor.undoManager.undoActionName == "Adjust Section")
+    }
+
+    @Test func shortFilmstripTileUsesOnlyItsOwnSectionAndFitsTheCachedImage() async throws {
+        let fixture = try EditorFixture()
+        let media = try FakeIngest.media(for: fixture.file("filmstrip.mov"), root: fixture.root)
+        let canvas = canvas()
+        canvas.pointsPerSecond = 96
+        let content = TimelineContent(media: media, lastFrame: 47)
+        canvas.content = content
+        canvas.editState = TimelineEditState(layout: EditedLayout(edit: EditModel(ranges: [
+            KeepRange(start: .zero, end: t(2, 24)),
+            KeepRange(start: t(1, 1), end: t(25, 24)),
+        ]), bounds: content.editBounds))
+        let gap = try thumbnail(width: 32, height: 16, color: CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+        let kept = try thumbnail(width: 8, height: 32, color: CGColor(red: 1, green: 0, blue: 1, alpha: 1))
+        let provider = ThumbnailProvider(media: media) { frame in
+            switch frame {
+            case 23: gap
+            case 24: kept
+            default: throw CocoaError(.fileReadNoSuchFile)
+            }
+        }
+        _ = provider.image(forFrame: 23)
+        try await #require(fixture.eventually { provider.image(forFrame: 23) != nil })
+        canvas.thumbnails = provider
+
+        // This samples the centre of the one-frame tile (x = 8…12).
+        func tileColor() throws -> NSColor {
+            let bitmap = try #require(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+            canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / canvas.bounds.width
+            let y = TimelineCanvas.Layout.filmstripTop + TimelineCanvas.Layout.filmstrip / 2
+            return try #require(bitmap.colorAt(x: Int(10 * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB))
+        }
+        let pending = try tileColor()
+        #expect(pending.greenComponent - pending.redComponent < 0.3)
+        try await #require(fixture.eventually { provider.image(forFrame: 24) != nil })
+        let loaded = try tileColor()
+        #expect(min(loaded.redComponent, loaded.blueComponent) - loaded.greenComponent > 0.5, "\(loaded)")
+    }
+
+    private func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 0
+        ))
+    }
+
+    private func thumbnail(width: Int, height: Int, color: CGColor) throws -> CGImage {
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.setFillColor(color)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try #require(context.makeImage())
     }
 
     @Test func drawsSectionsWithTheSelectionHighlightedAndAnEmptyState() throws {

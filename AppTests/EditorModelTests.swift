@@ -706,7 +706,8 @@ struct PlayerControllerTests {
         try await #require(fixture.eventually { gate.started.withLock { $0.contains(2) } })
         await gate.release(2)
         try await #require(fixture.eventually { updates == 3 })
-        #expect(provider.placeholder(forFrame: 1) === provider.image(forFrame: 0))
+        #expect(provider.placeholder(forFrame: 1, startingAt: 0) === provider.image(forFrame: 0))
+        #expect(provider.placeholder(forFrame: 1, startingAt: 1) == nil)
         #expect(provider.image(forFrame: 1) == nil) // Frame 1 was evicted.
 
         try await #require(fixture.eventually { gate.started.withLock { $0.last == 1 && $0.count == 4 } })
@@ -741,8 +742,8 @@ struct PlayerControllerTests {
         try await #require(fixture.eventually { gate.started.withLock { $0.contains(4) } })
         await gate.release(5)
         try await #require(fixture.eventually { provider.image(forFrame: 5) != nil })
-        #expect(provider.placeholder(forFrame: 0) == nil)
-        #expect(provider.placeholder(forFrame: 3) != nil)
+        #expect(provider.placeholder(forFrame: 0, startingAt: 0) == nil)
+        #expect(provider.placeholder(forFrame: 3, startingAt: 0) != nil)
         await gate.release(4)
         try await #require(fixture.eventually { provider.image(forFrame: 4) != nil })
         #expect(gate.started.withLock { Set($0) == [0, 1, 4, 5] && $0.count == 4 })

@@ -131,10 +131,14 @@ What was checked for each pin:
   - sections as numbered bars; clicking a section selects and highlights it and moves the
     playhead there; dragging a section edge trims it and snaps to frames,
   - zoom (pinch, ⌘+/⌘−) and scroll over the edited clip's length,
-  - with every section deleted, an empty state that suggests Undo.
-- The player always plays the **edited clip**: the kept sections with the audio adjustments,
-  built from an `AVMutableComposition` plus an `AVAudioMix`. Playback, stepping, J/K/L and
-  Home/End move through the edited clip only. There is no Source/Edited toggle (2026-12-03).
+  - with every section deleted, an empty state with **Restore Whole Video** and an Undo hint
+    when undo is available. Restoring the whole video is one undoable edit.
+- The player plays the **edited clip**: the kept sections with the audio adjustments, built
+  from an `AVMutableComposition` plus an `AVAudioMix`. The source can drive transport while the
+  first composition builds for a whole-source edit. Timing changes unload stale playback and
+  suspend playback, stepping, J/K/L and Home/End until the new composition is available. If a
+  build or playback fails, the editor shows a paused kept frame and offers **Retry Preview**.
+  There is no Source/Edited toggle (2026-12-03).
 
 ### 4.5 Cutting
 - The edit is **one or more sections** (keep-ranges in source time). Export joins them in
@@ -252,8 +256,7 @@ This is the riskiest component. It gets its own milestone and test corpus.
 
 - **Window:** a sidebar (Library: downloads and recent projects) next to the editor
   (player, transport and timeline) and an inspector (section list, gains, fades).
-- **Toolbar:** a URL field + Download, and Export. (The Source/Edited toggle was removed on
-  2026-12-03: the player always plays the edited clip.)
+- **Toolbar:** a URL field + Download, and Export. The Source/Edited toggle was removed on 2026-12-03.
 - **Sheets:** Download (metadata + quality picker), Export (mode, codec, resolution,
   quality, destination), Tools (first-run install / status).
 - **Settings:** library folder, default quality, default export preset, fade length,
@@ -373,10 +376,10 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
   keeps its normal text behaviour.
 - **Selection:** clicking a section on the timeline selects and highlights it.
 - **Ripple timeline and player:** the timeline shows only the kept sections, end to end in
-  source order; the player always plays the edited clip; the Source/Edited toggle is removed;
-  the transport also shows the source timecode of the current frame. Deleted material comes back
+  source order. The player plays the edited clip when its preview is available, and the
+  transport shows the source timecode of the current frame. Deleted material comes back
   with Undo or by dragging a section edge outward, up to the neighbouring section. With no
-  sections left the timeline shows an empty state and Export is disabled.
+  sections left the editor offers **Restore Whole Video** and Export is disabled.
 - **I/O:** I then O cut at both points and select the section between, as one undo step
   ("Mark Section").
 - **Wording:** user-facing "range" became "section". Code names (`KeepRange`, `EditModel`)

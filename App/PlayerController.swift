@@ -53,6 +53,7 @@ final class PlayerController {
         return min(max(0, grid.frame(at: time)), lastFrame)
     }
     var isPlaying: Bool { rate != 0 }
+    var playbackIntent: Float { resumeRateAfterScrub ?? rate }
 
     // MARK: Loading
 

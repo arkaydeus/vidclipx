@@ -49,6 +49,7 @@ button (⌘B) splits the section at the playhead, and Delete (the button or the 
 the selected section; the timeline closes up and the player plays only what is left. I then O
 cut out a section and select it. Section edges can be dragged to trim, or outward to recover
 deleted frames, with master and per-section gain and edge fades. Every edit can be undone.
+An empty edit offers **Restore Whole Video**, including after reopening a project or autosave.
 
 Export (toolbar, or File → Export…, ⌘E) joins the kept sections into one file and always reads the
 original (never the preview proxy), saving to `<library>/Exports` by default. For H.264 and HEVC

@@ -24,6 +24,15 @@ enum TransportCommand: Equatable {
     /// Delete or forward delete: the selected sections (or the one under the playhead).
     case deleteRange
 
+    var usesPlayback: Bool {
+        switch self {
+        case .togglePlayback, .shuttleReverse, .stop, .shuttleForward, .stepFrames, .stepSeconds, .goToStart, .goToEnd:
+            true
+        default:
+            false
+        }
+    }
+
     static func command(key: KeyEquivalent, characters: String, modifiers: EventModifiers) -> TransportCommand? {
         if modifiers.contains(.command) {
             guard !modifiers.contains(.control), !modifiers.contains(.option) else { return nil }
@@ -191,11 +200,11 @@ private struct TimelinePane: View {
         ) { scrub in
             switch scrub {
             case .began:
-                player.beginScrubbing()
+                if editor.canUseTransport { player.beginScrubbing() }
             case let .moved(frame):
                 editor.scrub(toEditedFrame: frame)
             case .ended:
-                player.endScrubbing()
+                if editor.canUseTransport { player.endScrubbing() }
             }
         }
     }
@@ -238,21 +247,21 @@ private struct TransportBar: View {
             Spacer(minLength: 8)
 
             Group {
-                Button("Go to Start", systemImage: "backward.end.fill") { player.goToStart() }
+                Button("Go to Start", systemImage: "backward.end.fill") { editor.perform(.goToStart) }
                     .help("Go to start (Home)")
-                Button("Back One Frame", systemImage: "chevron.left") { player.step(frames: -1) }
+                Button("Back One Frame", systemImage: "chevron.left") { editor.perform(.stepFrames(-1)) }
                     .help("Back one frame (←); ⇧← goes back one second")
                 Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
-                    player.togglePlayPause()
+                    editor.perform(.togglePlayback)
                 }
                 .help("Play or pause (Space); J, K and L shuttle")
                 .font(.title2)
-                Button("Forward One Frame", systemImage: "chevron.right") { player.step(frames: 1) }
+                Button("Forward One Frame", systemImage: "chevron.right") { editor.perform(.stepFrames(1)) }
                     .help("Forward one frame (→); ⇧→ goes forward one second")
-                Button("Go to End", systemImage: "forward.end.fill") { player.goToEnd() }
+                Button("Go to End", systemImage: "forward.end.fill") { editor.perform(.goToEnd) }
                     .help("Go to end (End)")
             }
-            .disabled(isEmpty)
+            .disabled(!editor.canUseTransport)
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
             .focusable(false)

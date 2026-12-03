@@ -127,7 +127,7 @@ final class EditorModel {
     var markIn: Int64?
     var markOut: Int64?
     /// The timeline of the composition the player has loaded; nil while it shows the source
-    /// (opening, trimming an edge, or after the composition failed) or nothing (no sections).
+    /// (opening, trimming an edge, or after the composition failed) or nothing while unavailable.
     var activeTimeline: EditedTimeline?
     /// Why the edited clip couldn't be built or played, until it next loads.
     var editedPreviewError: String?
@@ -140,13 +140,14 @@ final class EditorModel {
     @ObservationIgnored var undoManager = UndoManager()
     @ObservationIgnored var continuousEditSnapshot: EditModel?
     /// The section edge being dragged on the timeline, and where it was when the drag began.
-    @ObservationIgnored var rangeDrag: (id: UUID, edge: EditModel.Edge, origin: RationalTime)?
+    var rangeDrag: (id: UUID, edge: EditModel.Edge, origin: RationalTime)?
     /// The edit of a source opened with no saved edit: one section covering all of it.
     @ObservationIgnored var makeInitialEdit: (EditBounds, RationalTime) -> EditModel = {
         EditModel.wholeSource(in: $0, defaultFade: $1)
     }
-    /// Where the playhead was (source frame) when the last section was deleted.
-    @ObservationIgnored var parkedSourceFrame: Int64?
+    /// The playhead position and playback intent while the edited item is unloaded.
+    var parkedSourceFrame: Int64?
+    @ObservationIgnored var suspendedPreviewRate: Float = 0
     /// Runs once when the first preview of a newly opened source is ready to play.
     @ObservationIgnored var onFirstPreviewReady: (() -> Void)?
     @ObservationIgnored var hasEditHistory = false
@@ -274,7 +275,10 @@ final class EditorModel {
             finishOpening(failure: Self.missingTools(for: source))
             return
         }
-        if retainedState != nil { player.stop() }
+        if retainedState != nil {
+            player.stop()
+            suspendedPreviewRate = 0
+        }
         let id = UUID()
         openID = id
         state = .opening(Opening(url: source))
@@ -426,6 +430,10 @@ final class EditorModel {
     @discardableResult
     func perform(_ command: TransportCommand) -> Bool {
         guard isReady else { return false }
+        if command.usesPlayback, !canUseTransport {
+            if command == .stop { suspendedPreviewRate = 0 }
+            return true
+        }
         switch command {
         case .togglePlayback: player.togglePlayPause()
         case .shuttleReverse: player.shuttleReverse()
@@ -555,12 +563,14 @@ final class EditorModel {
         if frame == nil { session?.editorDidOpenSource(self) }
         let source = media.source
         if edit.isEmpty {
-            // Nothing to play until a section comes back (undo).
             recents.note(source)
         } else {
-            // The source shows at once; the edited clip replaces it when its composition is built.
             onFirstPreviewReady = { [weak self] in self?.recents.note(source) }
-            loadSourcePreview(startFrame: frame, rate: 0)
+            if editKeepsWholeSource {
+                loadSourcePreview(startFrame: frame)
+            } else {
+                parkedSourceFrame = frame ?? 0
+            }
             reloadPreview()
         }
         timelineContent = TimelineContent(media: media, lastFrame: editBounds?.lastFrame ?? player.lastFrame)
@@ -667,9 +677,9 @@ final class ThumbnailProvider {
         return nil
     }
 
-    /// The nearest loaded image at or before `frame`, shown while the exact one loads.
-    func placeholder(forFrame frame: Int64) -> CGImage? {
-        images.keys.filter { $0 <= frame }.max().flatMap { images[$0] }
+    /// The nearest loaded image between the section start and the requested frame.
+    func placeholder(forFrame frame: Int64, startingAt firstFrame: Int64) -> CGImage? {
+        images.keys.filter { $0 >= firstFrame && $0 <= frame }.max().flatMap { images[$0] }
     }
 
     private func pump() {

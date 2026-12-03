@@ -411,7 +411,8 @@ music, and click the picture first so the editor has focus.
       level is kept; at Zoom to Fit the clip fits again.
 
 ### Everything deleted
-- [ ] Delete every section. The timeline says "All sections deleted. Undo (⌘Z) to restore them.",
-      the same note shows above the black picture, the transport buttons and Export are disabled.
+- [ ] Delete every section. The timeline and picture say "All sections deleted." The picture
+      offers Restore Whole Video and shows the Undo shortcut. Transport and Export are disabled.
 - [ ] Undo: the section returns and the playhead is where it was.
-- [ ] Quit and reopen the video: it opens with no sections, as it was autosaved.
+- [ ] Quit and reopen the video: it opens with no sections, as it was autosaved. Restore Whole
+      Video brings back one full-length section and enables Export. Undo returns to the empty edit.

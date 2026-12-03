@@ -295,6 +295,49 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
     }
 
     @Test(arguments: [false, true])
+    func freshlyOpenedEmptyEditsCanRestoreTheWholeVideoAndUndo(fromProject: Bool) async throws {
+        let first = try Harness(startsEmpty: false)
+        let source = try first.editor.file("empty.mp4")
+        try await first.open(source)
+        let model = first.editor.model
+        model.setMasterGain(Decibels(3))
+        let fingerprint = try #require(model.media?.record.fingerprint)
+        model.deleteSelectedRange()
+        let empty = model.edit
+        try #require(empty.isEmpty)
+        let store = AutosaveStore(root: first.autosaveRoot)
+        try await #require(first.editor.eventually { store.load(for: fingerprint)?.edit == empty })
+
+        let second = try Harness(autosaveRoot: first.autosaveRoot, startsEmpty: false)
+        let reopened = second.editor.model
+        if fromProject {
+            let file = try first.writeProject("Empty", source: source, edit: empty)
+            second.projects.openProject(at: file)
+            try await #require(second.editor.eventually { second.projects.documentURL == file })
+        } else {
+            try await second.open(source)
+        }
+        #expect(reopened.edit == empty)
+        #expect(!reopened.undoManager.canUndo)
+        #expect(reopened.player.player.currentItem == nil)
+        #expect(!second.export.canExport)
+
+        reopened.restoreWholeVideo()
+        #expect(reopened.edit.ranges.map(\.start) == [.zero])
+        #expect(reopened.edit.ranges.map(\.end) == [t(2, 1)])
+        #expect(reopened.edit.masterGain == empty.masterGain)
+        #expect(reopened.edit.defaultFade == empty.defaultFade)
+        #expect(second.export.canExport)
+        #expect(reopened.undoManager.undoActionName == "Restore Whole Video")
+        try await #require(second.editor.eventually { reopened.canUseTransport })
+
+        reopened.undoManager.undo()
+        #expect(reopened.edit == empty)
+        #expect(reopened.player.player.currentItem == nil)
+        #expect(!second.export.canExport)
+    }
+
+    @Test(arguments: [false, true])
     func finderDeliveryWaitsForTheEditorAndMediaTools(useSwiftUI: Bool) async throws {
         let delegate = DownloadTerminationDelegate()
         let harness = try Harness(canIngest: { delegate.mediaToolsReady })

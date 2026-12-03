@@ -121,6 +121,20 @@ private func twoSections() -> (EditModel, UUID, UUID) {
         #expect(layout.section(atSeconds: 0.75) == nil)
     }
 
+    @Test func drawingPositionsOnFrameBoundariesResolveToTheFrameOnTheRight() {
+        var edit = EditModel()
+        _ = edit.addRange(frames: 0, through: 1, in: bounds24)
+        _ = edit.addRange(frames: 24, through: 47, in: bounds24)
+        let layout = EditedLayout(edit: edit, bounds: bounds24)
+        for scale in [96.0, 137.0, 219.3] {
+            let cut = layout.editedTime(ofFrame: 2).seconds * scale
+            #expect(layout.editedFrame(atPosition: cut.nextDown, unitsPerSecond: scale) == 1)
+            #expect(layout.editedFrame(atPosition: cut, unitsPerSecond: scale) == 2)
+            #expect(layout.editedFrame(atPosition: -1, unitsPerSecond: scale) == 0)
+            #expect(layout.editedFrame(atPosition: layout.duration.seconds * scale, unitsPerSecond: scale) == 25)
+        }
+    }
+
     @Test func splitsAtAnEditedFrame() {
         let (initial, first, second) = twoSections()
         var edit = initial

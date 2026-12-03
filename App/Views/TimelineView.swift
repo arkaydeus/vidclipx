@@ -243,7 +243,7 @@ final class TimelineScrollView: NSScrollView {
         guard frame != lastPlayheadFrame else { return }
         lastPlayheadFrame = frame
         canvas.playheadFrame = frame
-        guard !canvas.isScrubbing else { return }
+        guard !canvas.isScrubbing, !canvas.isTrimming else { return }
         let x = canvas.playheadX
         let visible = contentView.bounds
         guard x < visible.minX || x > visible.maxX - 2 else { return }
@@ -275,7 +275,19 @@ final class TimelineCanvas: NSView {
     }
     private(set) var isScrubbing = false
     var isTrimming: Bool { edgeGrab?.started == true }
-    private var edgeGrab: (id: UUID, edge: EditModel.Edge, originalX: CGFloat, started: Bool)?
+    private struct EdgeGrab {
+        let id: UUID
+        let edge: EditModel.Edge
+        let windowX: CGFloat
+        let pointsPerSecond: CGFloat
+        var scrolledX: CGFloat = 0
+        var started = false
+
+        func delta(to x: CGFloat) -> RationalTime {
+            RationalTime(seconds: Double((x - windowX + scrolledX) / pointsPerSecond), timescale: 1_000_000_000)
+        }
+    }
+    private var edgeGrab: EdgeGrab?
     private var waveform: WaveformPeaks?
     private var waveformLoaded = false
 
@@ -331,8 +343,8 @@ final class TimelineCanvas: NSView {
 
     private func seconds(atX x: CGFloat) -> Double { Double(x / pointsPerSecond) }
 
-    private func time(atX x: CGFloat) -> RationalTime {
-        RationalTime(seconds: max(0, seconds(atX: x)), timescale: 1_000_000_000)
+    private func frame(atX x: CGFloat, in layout: EditedLayout) -> Int64 {
+        layout.editedFrame(atPosition: Double(x), unitsPerSecond: Double(pointsPerSecond))
     }
 
     // MARK: Drawing
@@ -359,7 +371,7 @@ final class TimelineCanvas: NSView {
     private func drawEmptyState(in dirtyRect: NSRect) {
         NSColor.windowBackgroundColor.setFill()
         NSRect(x: dirtyRect.minX, y: 0, width: dirtyRect.width, height: Layout.filmstripTop).fill()
-        let text = "All sections deleted. Undo (⌘Z) to restore them." as NSString
+        let text = "All sections deleted." as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor,
         ]
@@ -459,25 +471,26 @@ final class TimelineCanvas: NSView {
         let tileWidth = max(24, Layout.filmstrip * thumbnails.aspectRatio)
         let step = Filmstrip.frameStep(tileSeconds: Double(tileWidth / pointsPerSecond), rate: content.rate)
         // Request every visible tile (newest last, so it loads first), but draw only the dirty ones.
-        let visible = visibleRect
+        let visible = visibleRect.intersection(bounds)
         for piece in layout.pieces(fromSeconds: seconds(atX: visible.minX), toSeconds: seconds(atX: min(visible.maxX, endX))) {
             let section = layout.sections[piece.index]
             let (startX, stopX) = (x(seconds: piece.editedStart), x(seconds: piece.editedEnd))
-            let first = max(0, Int(((visible.minX - startX) / tileWidth).rounded(.down)))
-            let last = Int(((min(visible.maxX, stopX) - startX) / tileWidth).rounded(.up))
-            guard first <= last else { continue }
+            let first = Int((max(0, visible.minX - startX) / tileWidth).rounded(.down))
+            let end = Int(((min(visible.maxX, stopX) - startX) / tileWidth).rounded(.up))
+            guard first < end else { continue }
             NSGraphicsContext.saveGraphicsState()
             NSRect(x: startX, y: Layout.filmstripTop, width: stopX - startX, height: Layout.filmstrip).clip()
-            for tile in first...last {
+            for tile in first..<end {
                 let tileX = startX + CGFloat(tile) * tileWidth
                 guard tileX < stopX else { break }
-                let rect = NSRect(x: tileX, y: Layout.filmstripTop, width: tileWidth, height: Layout.filmstrip)
+                let rect = NSRect(x: tileX, y: Layout.filmstripTop, width: min(tileWidth, stopX - tileX), height: Layout.filmstrip)
                 let snapped = Filmstrip.frame(
                     forTileAt: piece.sourceSeconds(atEditedSeconds: seconds(atX: tileX)), step: step, grid: content.grid,
                     lastFrame: content.lastFrame
                 )
                 let frame = min(max(snapped, section.firstSourceFrame), section.firstSourceFrame + max(0, section.frameCount - 1))
-                let image = thumbnails.image(forFrame: frame) ?? thumbnails.placeholder(forFrame: frame)
+                let image = thumbnails.image(forFrame: frame)
+                    ?? thumbnails.placeholder(forFrame: frame, startingAt: section.firstSourceFrame)
                 guard rect.intersects(dirtyRect), let image else { continue }
                 let scale = min(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
                 let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
@@ -673,28 +686,35 @@ final class TimelineCanvas: NSView {
         guard let layout = editState.layout, !layout.isEmpty else { return }
         let point = convert(event.locationInWindow, from: nil)
         if case let .edge(id, edge) = rangeHit(at: point) {
-            edgeGrab = (id, edge, point.x, false)
+            edgeGrab = EdgeGrab(id: id, edge: edge, windowX: event.locationInWindow.x, pointsPerSecond: pointsPerSecond)
             onSelectRange(id)
             return
         }
         // Below the ruler, a click selects the section under it (or nothing past the end).
-        if point.y >= Layout.rangeTop { onSelectRange(layout.section(atSeconds: seconds(atX: point.x))) }
+        let frame = frame(atX: point.x, in: layout)
+        if point.y >= Layout.rangeTop {
+            let index = point.x >= 0 && point.x < x(of: layout.duration) ? layout.sectionIndex(containingEditedFrame: frame) : nil
+            onSelectRange(index.map { layout.sections[$0].rangeID })
+        }
         isScrubbing = true
         onScrub(.began)
-        scrub(to: event)
+        onScrub(.moved(toFrame: frame))
     }
 
     override func mouseDragged(with event: NSEvent) {
         if var grab = edgeGrab {
+            let clipView = enclosingScrollView?.contentView
+            let before = clipView?.bounds.minX ?? 0
             autoscroll(with: event)
-            let x = convert(event.locationInWindow, from: nil).x
-            if !grab.started {
-                guard x != grab.originalX else { return }
-                grab.started = true
-                edgeGrab = grab
-                onRangeDrag(.began(grab.id, grab.edge))
-            }
-            onRangeDrag(.moved(by: delta(from: grab.originalX, to: x)))
+            // Only include scroll caused by this drag, independent of viewport relayout.
+            grab.scrolledX += (clipView?.bounds.minX ?? 0) - before
+            let delta = grab.delta(to: event.locationInWindow.x)
+            let began = !grab.started
+            guard !began || delta != .zero else { return }
+            grab.started = true
+            edgeGrab = grab
+            if began { onRangeDrag(.began(grab.id, grab.edge)) }
+            onRangeDrag(.moved(by: delta))
             return
         }
         guard isScrubbing else { return }
@@ -704,10 +724,11 @@ final class TimelineCanvas: NSView {
 
     override func mouseUp(with event: NSEvent) {
         if let grab = edgeGrab {
+            if grab.started {
+                onRangeDrag(.moved(by: grab.delta(to: event.locationInWindow.x)))
+            }
             edgeGrab = nil
             if grab.started {
-                let x = convert(event.locationInWindow, from: nil).x
-                onRangeDrag(.moved(by: delta(from: grab.originalX, to: x)))
                 onRangeDrag(.ended)
                 (enclosingScrollView as? TimelineScrollView)?.finishTrim()
             }
@@ -719,15 +740,10 @@ final class TimelineCanvas: NSView {
         onScrub(.ended)
     }
 
-    /// The pointer's movement along the timeline, as a signed time.
-    private func delta(from originalX: CGFloat, to x: CGFloat) -> RationalTime {
-        RationalTime(seconds: seconds(atX: x - originalX), timescale: 1_000_000_000)
-    }
-
     private func scrub(to event: NSEvent) {
         guard let layout = editState.layout, !layout.isEmpty else { return }
         let x = convert(event.locationInWindow, from: nil).x
-        onScrub(.moved(toFrame: layout.editedFrame(at: time(atX: x))))
+        onScrub(.moved(toFrame: frame(atX: x, in: layout)))
     }
 
     override func isAccessibilityElement() -> Bool { true }
