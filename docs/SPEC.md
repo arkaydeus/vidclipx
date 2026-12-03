@@ -141,7 +141,8 @@ What was checked for each pin:
 - **Master gain**, from −∞ to +12 dB, with a level meter during playback.
 - **Per-range gain**, in dB.
 - **Fades at range edges**: fade-in and fade-out with an adjustable length (default 20 ms)
-  so joins don't click. Each range can override the global default.
+  so joins don't click. Each range can override the global default. Passthrough exports don't
+  apply the default length, only per-range overrides (§12).
 - Waveform display (see 4.4).
 - Planned for v2: loudness normalization (EBU R128 / target LUFS).
 
@@ -150,7 +151,7 @@ What was checked for each pin:
 | --- | --- | --- |
 | **H.264** | Hardware `h264_videotoolbox` | AAC |
 | **HEVC** | Hardware `hevc_videotoolbox`, tagged `hvc1` for Apple compatibility | AAC |
-| **Passthrough (smart render)** | Copies the original stream and re-encodes only near cut points (see §6) | Copied when there are no audio adjustments, otherwise AAC |
+| **Passthrough (smart render)** | Copies the original stream and re-encodes only near cut points (see §6) | Copied when there are no gains or per-range fades (the default fade doesn't apply, §12), otherwise AAC |
 
 - Re-encode options: resolution (Source / 2160 / 1440 / 1080 / 720), quality as either
   constant quality (VideoToolbox `-q:v`) or a target bitrate, and frame rate (Source by default).
@@ -210,7 +211,8 @@ For each keep-range `[a, b]`, using the keyframe index:
 5. Edge cases: if `a` is a keyframe there is no head. If the range has no keyframe inside it,
    the whole range is re-encoded.
 6. All segments are joined with the concat demuxer (`-c copy`). Audio is handled separately:
-   either cut-and-copied, or re-encoded once over the joined timeline when gain or fades apply.
+   either cut-and-copied, or re-encoded once over the joined timeline when a gain or a per-range
+   fade applies (the default fade length doesn't apply in passthrough, §12).
 
 **Known risk:** a re-encoded segment's SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) can differ from
 the copied segment's. Some players fail or glitch when parameter sets change mid-stream.
@@ -222,6 +224,11 @@ Mitigations, in order:
 3. Validate the output with ffprobe after export.
 4. If validation fails, offer **Snap to keyframes** (lossless, cuts move to keyframes) or a
    **full re-encode**.
+
+When the plan itself can't be smart-rendered (an HEVC cut off a keyframe, or a cut that needs
+re-encoding in a profile VideoToolbox can't encode), the Export sheet runs the same pure planner
+before Export is pressed, says why, and asks for Snap to keyframes or a full re-encode up front
+(§12).
 
 This is the riskiest component. It gets its own milestone and test corpus.
 
@@ -267,10 +274,6 @@ multiple audio tracks · Intel builds.
 
 ## 11. Open items
 
-- **Bundle identifier and signing:** decided on 2026-12-02 (`com.arktech.vidclipx`, the user's
-  Developer ID certificate, `orkestrator-notary` notarytool profile; see §2 and §12). Applying
-  them to `project.yml` and the release pipeline belongs to the separate Release & Updates work;
-  until that lands, `project.yml` still carries the placeholder `com.example.VidClipX`.
 - **ffmpeg provider risk:** martin-riedl.de is run by one person. If it disappears, the fallback
   is to mirror the pinned zips to our own GitHub release. Only the manifest URLs would change;
   the checksums stay the same.
@@ -278,6 +281,7 @@ multiple audio tracks · Intel builds.
 ## 12. Decisions (2026-12-02)
 
 Product decisions settled with the user on 2026-12-02. Later milestones build on them.
+Decisions settled later are marked with their date.
 Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISIONS.md).
 
 ### Distribution
@@ -322,6 +326,24 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
 - **Passthrough audio:** copy the source audio when there are no audio adjustments and the
   codec can be copied into the target container and played by Apple players (AAC, ALAC, MP3,
   AC-3, E-AC-3); otherwise encode AAC.
+- **No default fades in Passthrough (2026-12-03):** a Passthrough export treats the edit's
+  default fade length as 0. Explicit per-range fade overrides above 0 and non-zero master or
+  range gains still count as adjustments: the audio is then encoded once to AAC with them
+  applied. With none of them and an Apple-playable codec, the audio is copied. H.264/HEVC
+  re-encodes and the Edited preview keep the default fades. The Export sheet's note says which
+  case applies: "Audio copied unchanged (no fades in Passthrough)", "Audio encoded to AAC:
+  gain/fade adjustments", or "Audio encoded to AAC: <codec> can't be copied".
+- **Blocked passthrough is decided in the Export sheet (2026-12-03):** with Passthrough
+  selected, the sheet runs the smart-render planner (the same pure code the export engine uses)
+  on the edit. When the plan is blocked (an HEVC source with a cut off a keyframe, or a cut that
+  needs re-encoding in a profile or pixel format VideoToolbox can't encode), it shows an inline
+  notice saying why and a required choice: **Snap to keyframes** (the default; lossless, shows
+  how far the cuts move, and hidden when every cut is already on a keyframe) or **Full
+  re-encode** in the source codec with the original cut points. Export runs that choice directly,
+  with no dialog afterwards. Snap keeps the passthrough audio rule; Full re-encode uses the
+  re-encode rule, so default fades apply. The post-export fallback dialog stays for failures found
+  only after encoding: validation failures (for example open-GOP sources) and segment or join
+  errors.
 
 ### Process
 - **Blocker policy:** if a technical wall is hit, ship the spec's fallback, record it in

@@ -226,9 +226,11 @@ HEVC video from an iPhone.
 ### Export sheet
 - [ ] On an H.264 or HEVC source, the sheet opens with Passthrough selected. Resolution, Quality and
       Frame rate are hidden; the note says the video is copied and only frames near cuts re-encoded.
-- [ ] With a range that has gains or fades, the note says the audio is encoded to AAC; set the range
-      and default fades to 0 ms and gains to 0 dB, and it says audio is copied when packet timing
-      allows it. For a video-only source, the note omits audio.
+- [ ] With default settings (default fade length, all gains at 0 dB, no per-range fade overrides), the
+      note says "Audio copied unchanged (no fades in Passthrough)". Set a range's gain or an explicit
+      per-range fade and it says "Audio encoded to AAC: gain/fade adjustments"; for an Opus or Vorbis
+      source it says the codec can't be copied. For a video-only source, the note omits audio.
+      (Since the passthrough follow-up, 2026-12-03: the default fade no longer counts.)
 - [ ] Open a VP9 or AV1 source: Passthrough is disabled with its reason and H.264 is selected. Open the
       H.264 source again: Passthrough is selected again.
 
@@ -238,10 +240,18 @@ HEVC video from an iPhone.
       end, and Reveal in Finder shows the file.
 - [ ] Cancel a passthrough export of a long video halfway: no file and no hidden `.vidclipx-partial`
       directory remains in the Exports folder (`ls -a`).
-- [ ] Export the iPhone HEVC video with cuts away from keyframes: a dialog explains that Apple players
-      can't play HEVC that mixes copied and re-encoded video, and offers Snap to Keyframes, Full
-      Re-encode (HEVC) and Cancel. Snap to Keyframes exports a slightly longer clip; Full Re-encode
-      exports the exact cuts as HEVC.
+- [ ] Open the Export sheet for the iPhone HEVC video with cuts away from keyframes, Passthrough
+      selected. Before Export is pressed, the sheet shows a notice that HEVC cuts must be on keyframes
+      to export without re-encoding, and a required choice: Snap to keyframes (selected, with "cuts
+      move by up to … s") or Full re-encode (HEVC). Export with Snap: a slightly longer clip is copied
+      losslessly and no dialog appears afterwards. Export again with Full re-encode: the exact cuts are
+      exported as HEVC, again with no dialog. Switching the format to H.264 or HEVC hides the notice.
+- [ ] Move every cut of the HEVC video onto keyframes (or open an H.264 source): no notice is shown and
+      Export behaves as before.
+- [ ] If you have an H.264 High 10 (or 4:2:2 / 4:4:4) source, cut it away from keyframes: the sheet
+      shows the same choice, with a notice naming the profile VideoToolbox can't encode.
+- [ ] Export an open-GOP HEVC source (x265's default) with every cut on a keyframe: validation fails
+      after encoding and the "Passthrough can't export this clip accurately" dialog is still offered.
 
 ### Playback of passthrough outputs
 - [ ] The H.264 passthrough MP4 plays in QuickTime Player, Safari and Chrome without a glitch, freeze
@@ -249,8 +259,11 @@ HEVC video from an iPhone.
       (step with ←/→ in QuickTime around each join).
 - [ ] The same export as MOV plays in QuickTime Player.
 - [ ] The re-encoded frames next to each cut look the same as the copied ones (no visible quality jump).
-- [ ] With no gains or fades, the sound stays in sync at the start and end of every range (watch
-      lips at the last range), and Get Info shows the source's audio codec (AAC).
+- [ ] With default settings (no gains, no per-range fades; the default fade doesn't apply in
+      Passthrough), the sound stays in sync at the start and end of every range (watch lips at the
+      last range), and Get Info shows the source's audio codec (AAC): the audio was copied.
+- [ ] An H.264 or HEVC re-encode of the same ranges still fades in and out over the default fade
+      length at each join, as the Edited preview does.
 - [ ] The snapped HEVC export plays in QuickTime Player and Safari, starting and ending on keyframes.
 - [ ] For a portrait source with display rotation, the snapped export stays portrait. An H.264
       export with cuts away from keyframes also stays portrait at every join.

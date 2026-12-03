@@ -912,12 +912,16 @@ final class FakeIngest: Sendable {
     }
 
     static func media(for url: URL, root: URL) throws -> IngestedMedia {
+        var video = MediaProbe.Stream(
+            index: 0, codecType: "video", codecName: "h264", codecTagString: "avc1", width: 320, height: 180,
+            rFrameRate: "24/1", avgFrameRate: "24/1", timeBase: "1/12288"
+        )
+        // As ffprobe reports a typical H.264 source, so passthrough can re-encode its cuts.
+        video.profile = "High"
+        video.pixelFormat = "yuv420p"
         let probe = MediaProbe(
             streams: [
-                MediaProbe.Stream(
-                    index: 0, codecType: "video", codecName: "h264", codecTagString: "avc1", width: 320, height: 180,
-                    rFrameRate: "24/1", avgFrameRate: "24/1", timeBase: "1/12288"
-                ),
+                video,
                 MediaProbe.Stream(index: 1, codecType: "audio", codecName: "aac", sampleRate: "48000", channels: 2),
             ],
             format: MediaProbe.Format(formatName: "mov,mp4,m4a,3gp,3g2,mj2", duration: "2.000000")

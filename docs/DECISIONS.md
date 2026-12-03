@@ -329,13 +329,15 @@ Passthrough follows SPEC §6. Two blocker-policy fallbacks were shipped; both ar
   `hev1` tag keeps them, but AVFoundation doesn't play `hev1` at all. VideoToolbox can't be told to
   emit the source's parameter sets or different IDs. So an HEVC passthrough whose plan has both
   copied and re-encoded segments stops before encoding and shows the fallback dialog: **Snap to
-  Keyframes** or **Full Re-encode (HEVC)**. HEVC exports whose cuts are all on keyframes (or end at
+  Keyframes** or **Full Re-encode (HEVC)**. *(Superseded 2026-12-03: the Export sheet detects this
+  up front and asks before Export; see "Passthrough follow-up" below.)* HEVC exports whose cuts are all on keyframes (or end at
   the end of the file) are copied losslessly and pass the corpus, Main and Main 10.
 - **Profiles VideoToolbox can't encode.** Re-encoded cuts must match the source, and VideoToolbox
   encodes H.264 only in Baseline, Main, High and Extended profiles with 8-bit 4:2:0, and HEVC in
   Main (4:2:0) and Main 10 (4:2:0). Other sources (H.264 High 10, High 4:2:2, High 4:4:4, 4:2:2/4:4:4
   pixel formats, HEVC Range Extensions) get the same dialog when a cut needs re-encoding. Cuts on
-  keyframes still copy losslessly.
+  keyframes still copy losslessly. *(Superseded 2026-12-03: asked in the Export sheet instead of a
+  dialog; see below.)*
 - **Open-GOP sources** (for example x265's default `open-gop=1`) aren't a blocker for the corpus, but
   they fail validation: a copied run of GOPs loses the leading pictures that belong to the next
   keyframe. Validation reports the missing frames and shows the dialog. Snapping hits the same
@@ -398,7 +400,8 @@ and a range running to the end of the file. All checks run in `make test`
 ### Audio
 - Copied (spec §12) when no gain or fade applies (master and range gains at 0 dB and every effective
   fade 0 ms) and the codec is AAC, ALAC, MP3, AC-3 or E-AC-3. With the default 20 ms fades the audio
-  is therefore encoded unless the fades are set to 0.
+  is therefore encoded unless the fades are set to 0. *(Superseded 2026-12-03: passthrough ignores
+  the default fade, so default settings copy the audio; see below.)*
 - Copying uses whole packets. ffprobe lists the packets around each range. Each range starts at the
   packet nearest its start and takes packets until one more would overshoot the joined video by
   more than half a packet. The joins therefore stay within half a packet (10.7 ms for 48 kHz AAC)
@@ -421,7 +424,9 @@ and a range running to the end of the file. All checks run in `make test`
   matrix, fail validation and offer Full Re-encode. Its audio must start and end with the video,
   within one frame (encoded audio) or two audio packets (copied audio).
 - A failed check, a blocker found while planning, or a segment or join failure throws
-  `passthroughNeedsFallback` with the reason and available tool diagnostics. Cancellation and
+  `passthroughNeedsFallback` with the reason and available tool diagnostics. (Since 2026-12-03 the
+  sheet resolves planning blockers before Export, so in practice the dialog follows only failures
+  found after encoding.) Cancellation and
   destination or filesystem errors follow their usual handling. The staged
   file is removed and the app shows "Passthrough can't export this clip accurately" with the reason
   and three choices.
@@ -444,7 +449,7 @@ and a range running to the end of the file. All checks run in `make test`
   preference, and the next H.264 source opens with Passthrough again.
 - With Passthrough selected, the sheet hides Resolution, Quality and Frame rate, which only apply to
   re-encodes. Its note gives the AAC or conditional audio-copy behaviour and omits audio for
-  video-only sources.
+  video-only sources. *(Superseded 2026-12-03: the note names the passthrough audio case; see below.)*
 
 ## M6 — Projects, autosave and settings (2026-12-03)
 
@@ -540,3 +545,56 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
   Installed versions stay on disk so a running download keeps its executable. Local editing and
   export use ffmpeg and ffprobe independently of the downloader's readiness.
 
+## Passthrough follow-up (2026-12-03)
+
+Two decisions the user made on the M5 passthrough export (SPEC §12), plus the implementation
+choices below. No blocker-policy fallbacks were needed.
+
+### Q1: blocked plans are decided in the Export sheet
+- `SmartRenderPlanner.plan(source:edit:)` returns the segments and a `SmartRenderBlocker` (kind
+  and message). The engine calls it and still refuses a blocked plan; the sheet calls
+  `SmartRenderPlanner.check(source:edit:)`, which wraps the same `plan` call, so the two can't
+  disagree. Blocked means: an HEVC plan that mixes copied and re-encoded segments (message starts
+  "HEVC cuts must be on keyframes to export without re-encoding"), or any re-encoded segment when
+  `SmartRenderEncoder.matching` rejects the source's profile or pixel format (the message names
+  the profile, for example "H.264 High 10", or the pixel format).
+- The check runs when the sheet opens. The sheet's request is a snapshot of the edit taken at that
+  point and the sheet is modal, so the edit can't change while it is open. The check doesn't
+  depend on the other options; the notice shows only while Passthrough is selected.
+- Snap to keyframes is offered only when snapping moves a cut and the snapped plan is no longer
+  blocked; otherwise only Full re-encode is offered and the sheet says every cut is already on a
+  keyframe. The distance shown is the largest move of any range edge to its keyframe
+  (`largestSnapShift`), per original range before overlapping ranges merge.
+- Export runs the chosen strategy directly. Snap starts a passthrough of the snapped edit (export
+  only; the editor's ranges are unchanged). If that export then fails validation, the existing
+  dialog offers only Full Re-encode, as after a snap retry in M5. Full re-encode uses the same
+  preset as the dialog's Full Re-encode: the source's codec (HEVC for HEVC, H.264 otherwise) at
+  the source's size and frame rate with constant quality 65, the original cut points and the
+  selected container.
+- The post-export dialog is unchanged and still covers validation failures (for example open GOP),
+  segment and join errors.
+
+### Q2: no default fades in passthrough
+- `SmartRenderPlanner.passthroughEdit` sets the edit's default fade to 0; the engine applies it to
+  the whole passthrough job, so both the copy decision and the AAC encode (when a gain or override
+  forces one) leave out the default fade. Per-range overrides above 0 and any non-zero master or
+  range gain still apply. An explicit 0 ms override is not an adjustment.
+- `SmartRenderPlanner.passthroughAudio` returns the case the sheet's note names: copied, encoded for
+  adjustments, or encoded because the codec can't be copied. When the codec can't be copied, that
+  reason is shown even if there are also adjustments, because removing them wouldn't allow a copy.
+  `canCopyAudio` now means the same as `passthroughAudio == .copy`.
+- As in M5, copyable audio is still encoded in the rare case its packets don't cover a range
+  (late start, a gap, or an early end away from the end of the stream); the sheet's note can't know
+  this before ffprobe lists the packets.
+- The re-encode planner and the Edited preview are unchanged and keep the default fades.
+
+### Tests
+- `SmartRenderPlannerTests` cover the plan/blocker pairing, the sheet check (snap offered, distance,
+  no snap when it can't help, unblocked plans) and the passthrough audio cases.
+- The passthrough corpus (`SmartRenderIntegrationTests`) now builds its edits with the editor's
+  default 20 ms fade: the H.264 corpus copies the audio packets unchanged under default settings, a
+  gain plus a fade-out override encodes once to AAC with no fade-in at the first cut and the
+  override's fade at the end, and a master gain alone encodes without the default fade.
+- `ExportModelTests` cover the HEVC notice with Snap and with Full re-encode (no dialog), the
+  unsupported H.264 profiles, unblocked plans, the only-re-encode case, a failed snap still offering
+  Full Re-encode, and the audio notes.

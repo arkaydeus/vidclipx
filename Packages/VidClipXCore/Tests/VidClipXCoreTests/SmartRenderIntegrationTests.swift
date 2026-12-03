@@ -142,7 +142,9 @@ struct SmartRenderIntegrationTests {
         return [5...(2 * g + 5), (3 * g + 2)...(3 * g + 4), (4 * g)...(5 * g + 2), (n - g - 3)...(n - 1)]
     }
 
-    func edit(_ ranges: [ClosedRange<Int64>], on media: IngestedMedia, fade: RationalTime = .zero) -> EditModel {
+    /// The ranges with the editor's default settings: the standard 20 ms default fade, 0 dB gains
+    /// and no per-range fade overrides. Passthrough ignores the default fade (spec §12).
+    func edit(_ ranges: [ClosedRange<Int64>], on media: IngestedMedia, fade: RationalTime = EditModel.standardFade) -> EditModel {
         let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
         var edit = EditModel(defaultFade: fade)
         for range in ranges { edit.addRange(frames: range.lowerBound, through: range.upperBound, in: bounds) }
@@ -335,7 +337,10 @@ struct SmartRenderIntegrationTests {
         let expected = ranges.flatMap { $0.map(Int.init) }
         try await verify(output, media: media, source: source, edit: edit, expectedFrames: expected, segments: segments)
 
-        // No gains or fades and AAC: the audio packets are copied, not re-encoded.
+        // Default settings (the default fade doesn't apply in passthrough) and AAC: the audio
+        // packets are copied, not re-encoded.
+        #expect(edit.defaultFade == EditModel.standardFade)
+        #expect(SmartRenderPlanner.passthroughAudio(media.info, edit: edit) == .copy)
         let sourcePackets = Set(try await audioPacketHashes(media.source))
         let outputPackets = try await audioPacketHashes(output)
         #expect(!outputPackets.isEmpty)
@@ -408,13 +413,14 @@ struct SmartRenderIntegrationTests {
         return (CGRect(origin: .zero, size: size).applying(transform).size, transform)
     }
 
-    @Test func gainsAndFadesEncodeTheAudioOnceToAAC() async throws {
+    @Test func gainsAndFadeOverridesEncodeTheAudioOnceToAAC() async throws {
         let source = SmartRenderCorpus.h264Main
         let media = try await open(source)
         let ranges = ranges(for: source)
         var edit = edit(ranges, on: media, fade: RationalTime(value: 1, timescale: 50))
         edit.setGain(Decibels(-6), ofRange: edit.ranges[0].id)
-        #expect(SmartRenderPlanner.hasAudioAdjustments(edit))
+        edit.setFade(.end, ofRange: edit.ranges[3].id, to: RationalTime(value: 1, timescale: 10))
+        #expect(SmartRenderPlanner.passthroughAudio(media.info, edit: edit) == .encodeAdjustments)
         let segments = try SmartRenderPlanner.segments(source: ExportSource(media: media), edit: edit)
         let output = try await export(media, edit: edit, name: "gain (clip).mp4")
         try await verify(output, media: media, source: source, edit: edit, expectedFrames: ranges.flatMap { $0.map(Int.init) }, segments: segments)
@@ -424,8 +430,28 @@ struct SmartRenderIntegrationTests {
         #expect(try await audioPacketHashes(output).allSatisfy { !sourcePackets.contains($0) })
         let pcm = try await samples(output)
         let firstRange = peak(pcm, from: 0.2, to: 0.6)
-        let lastRange = peak(pcm, from: edit.duration.seconds - 0.4, to: edit.duration.seconds - 0.1)
+        let lastRange = peak(pcm, from: edit.duration.seconds - 0.4, to: edit.duration.seconds - 0.15)
         #expect(abs(firstRange / lastRange - 0.501) < 0.06, "\(firstRange) vs \(lastRange)")
+        // The 100 ms fade-out override applies; the 20 ms default fade doesn't. The 440 Hz tone
+        // is at full level 30 ms into the first range (no default fade-in, only the -6 dB gain),
+        // and about half-way down 50 ms before the end (the override's mid-point).
+        #expect(abs(peak(pcm, from: 0, to: 0.01) / firstRange - 1) < 0.15)
+        let end = edit.duration.seconds
+        #expect(abs(peak(pcm, from: end - 0.055, to: end - 0.045) / lastRange - 0.5) < 0.12)
+    }
+
+    @Test func gainsOnlyStillOmitTheDefaultFade() async throws {
+        let source = SmartRenderCorpus.h264Main
+        let media = try await open(source)
+        var edit = edit([5...24], on: media)
+        edit.setMasterGain(Decibels(-6))
+        #expect(SmartRenderPlanner.passthroughAudio(media.info, edit: edit) == .encodeAdjustments)
+        let output = try await export(media, edit: edit, name: "master (clip).mp4")
+        #expect(try await probe(output).audio?.codec_name == "aac")
+        let pcm = try await samples(output)
+        // No 20 ms fade-in: the first 10 ms are already at the gained level.
+        let body = peak(pcm, from: 0.2, to: 0.5)
+        #expect(abs(peak(pcm, from: 0, to: 0.01) / body - 1) < 0.15)
     }
 
     @Test func opusAudioIsEncodedToAACWithoutAdjustments() async throws {

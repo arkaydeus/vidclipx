@@ -3,7 +3,9 @@ import VidClipXCore
 
 /// The Export sheet (spec §4.7, §7): mode, resolution, quality, frame rate and container.
 /// Resolution, quality and frame rate apply to re-encodes; Passthrough keeps the source's.
-/// "Export…" asks where to save, then the export runs in the background.
+/// When Passthrough can't be smart-rendered as planned, a notice asks for Snap to keyframes or
+/// a full re-encode before Export (§6, §12). "Export…" asks where to save, then the export runs
+/// in the background.
 struct ExportSheet: View {
     @Environment(ExportModel.self) private var export
 
@@ -40,6 +42,9 @@ struct ExportSheet: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let blocked = export.blockedPassthrough {
+                    blockedNotice(blocked)
+                }
 
                 if video != nil, export.options.mode != .passthrough {
                     Picker("Resolution", selection: $export.options.resolution) {
@@ -73,7 +78,9 @@ struct ExportSheet: View {
             }
             .formStyle(.columns)
 
-            Text(Self.explanation(request, mode: export.options.mode))
+            Text(Self.explanation(
+                request, mode: export.options.mode, blocked: export.blockedPassthrough, strategy: export.effectiveBlockedStrategy
+            ))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -89,6 +96,49 @@ struct ExportSheet: View {
         }
         .padding(22)
         .frame(width: 480)
+    }
+
+    // MARK: Blocked passthrough
+
+    /// Why Passthrough can't smart-render this edit, and the required choice of what to do instead.
+    @ViewBuilder private func blockedNotice(_ blocked: ExportModel.BlockedPassthrough) -> some View {
+        @Bindable var export = export
+        Label {
+            Text(blocked.blocker.message)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+        }
+        .font(.callout)
+        Picker("Export as", selection: $export.blockedStrategy) {
+            if blocked.canSnap {
+                Text(Self.title(of: .snapToKeyframes, blocked: blocked)).tag(ExportModel.BlockedStrategy.snapToKeyframes)
+            }
+            Text(Self.title(of: .fullReencode, blocked: blocked)).tag(ExportModel.BlockedStrategy.fullReencode)
+        }
+        .pickerStyle(.radioGroup)
+        if !blocked.canSnap {
+            Text("Every cut is already on a keyframe, so snapping can’t help.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    static func title(of strategy: ExportModel.BlockedStrategy, blocked: ExportModel.BlockedPassthrough) -> String {
+        switch strategy {
+        case .snapToKeyframes:
+            "Snap to keyframes (lossless; cuts move by up to \(seconds(blocked.largestSnapShift)))"
+        case .fullReencode:
+            "Full re-encode (\(blocked.reencodeMode.title), original cut points)"
+        }
+    }
+
+    /// `0.4 s`, or `0.08 s` below a tenth of a second.
+    static func seconds(_ time: RationalTime) -> String {
+        let value = time.seconds
+        return value.formatted(.number.precision(.fractionLength(value < 0.1 ? 2 : 1))) + " s"
     }
 
     // MARK: Quality
@@ -161,20 +211,48 @@ struct ExportSheet: View {
         return resolution.title
     }
 
-    static func explanation(_ request: ExportModel.Request, mode: ExportMode) -> String {
-        let passthrough = mode == .passthrough
-        var sentences = [passthrough
-            ? "Copies the original video and re-encodes only the frames near each cut, with the Mac’s hardware encoder matched to the source."
-            : "Reads the original file and encodes with the Mac’s hardware encoder."]
-        if request.source.info.audio != nil {
-            sentences.append(passthrough && SmartRenderPlanner.canCopyAudio(request.source.info, edit: request.edit)
-                ? "Audio is copied when packet timing allows it, or encoded to AAC."
-                : "The audio is encoded to AAC with your gains and fades.")
+    /// The note under the form: what the export does with the video and the audio. A blocked
+    /// passthrough describes the chosen strategy: Snap keeps the passthrough audio rule, Full
+    /// re-encode the re-encode rule (default fades apply).
+    static func explanation(
+        _ request: ExportModel.Request, mode: ExportMode,
+        blocked: ExportModel.BlockedPassthrough? = nil, strategy: ExportModel.BlockedStrategy? = nil
+    ) -> String {
+        let info = request.source.info
+        let passthrough = mode == .passthrough && strategy != .fullReencode
+        var sentences: [String] = []
+        switch (mode, strategy) {
+        case (.passthrough, .snapToKeyframes?):
+            sentences.append("Copies the original video losslessly, with each cut moved to a keyframe for this export only.")
+        case (.passthrough, .fullReencode?):
+            let codec = blocked?.reencodeMode.title ?? ExportModel.reencodeMode(for: request.source).title
+            sentences.append("Re-encodes the whole clip in \(codec) at the original cut points with the Mac’s hardware encoder.")
+        case (.passthrough, nil):
+            sentences.append("Copies the original video and re-encodes only the frames near each cut, with the Mac’s hardware encoder matched to the source.")
+        default:
+            sentences.append("Reads the original file and encodes with the Mac’s hardware encoder.")
         }
-        sentences.append(passthrough
-            ? "The result is checked before it is saved."
-            : "MP4 files are optimised for streaming.")
+        if passthrough {
+            let edit = strategy == .snapToKeyframes ? blocked?.snappedEdit ?? request.edit : request.edit
+            if let note = passthroughAudioNote(SmartRenderPlanner.passthroughAudio(info, edit: edit)) {
+                sentences.append(note)
+            }
+            sentences.append("The result is checked before it is saved.")
+        } else {
+            if info.audio != nil { sentences.append("The audio is encoded to AAC with your gains and fades.") }
+            sentences.append("MP4 files are optimised for streaming.")
+        }
         return sentences.joined(separator: " ")
+    }
+
+    /// Which passthrough audio case applies (spec §12): no default fades in Passthrough.
+    static func passthroughAudioNote(_ audio: PassthroughAudio) -> String? {
+        switch audio {
+        case .none: nil
+        case .copy: "Audio copied unchanged (no fades in Passthrough)."
+        case .encodeAdjustments: "Audio encoded to AAC: gain/fade adjustments."
+        case let .encodeCodec(codec): "Audio encoded to AAC: \(ExportMode.displayName(ofCodec: codec)) can’t be copied."
+        }
     }
 
     private func summary(_ request: ExportModel.Request) -> String {
