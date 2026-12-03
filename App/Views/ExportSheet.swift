@@ -2,6 +2,7 @@ import SwiftUI
 import VidClipXCore
 
 /// The Export sheet (spec §4.7, §7): mode, resolution, quality, frame rate and container.
+/// Resolution, quality and frame rate apply to re-encodes; Passthrough keeps the source's.
 /// "Export…" asks where to save, then the export runs in the background.
 struct ExportSheet: View {
     @Environment(ExportModel.self) private var export
@@ -40,7 +41,7 @@ struct ExportSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if video != nil {
+                if video != nil, export.options.mode != .passthrough {
                     Picker("Resolution", selection: $export.options.resolution) {
                         ForEach(ExportResolution.allCases) { resolution in
                             Text(title(of: resolution, video: video)).tag(resolution)
@@ -72,7 +73,7 @@ struct ExportSheet: View {
             }
             .formStyle(.columns)
 
-            Text("Reads the original file and encodes with the Mac’s hardware encoder. Audio is AAC with your gains and fades. MP4 files are optimised for streaming.")
+            Text(explanation(request))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -160,6 +161,16 @@ struct ExportSheet: View {
         return resolution.title
     }
 
+    private func explanation(_ request: ExportModel.Request) -> String {
+        guard export.options.mode == .passthrough else {
+            return "Reads the original file and encodes with the Mac’s hardware encoder. Audio is AAC with your gains and fades. MP4 files are optimised for streaming."
+        }
+        let audio = SmartRenderPlanner.canCopyAudio(request.source.info, edit: request.edit)
+            ? "The audio is copied."
+            : "The audio is encoded to AAC with your gains and fades."
+        return "Copies the original video and re-encodes only the frames near each cut, with the Mac’s hardware encoder matched to the source. \(audio) The result is checked before it is saved."
+    }
+
     private func summary(_ request: ExportModel.Request) -> String {
         let count = request.edit.ranges.count
         var parts = [
@@ -186,8 +197,11 @@ struct ExportToolbarView: View {
                         ProgressView(value: fraction)
                             .progressViewStyle(.circular)
                             .controlSize(.small)
-                        Text(export.isCancelling ? "Cancelling…" : "Exporting \(Int((fraction * 100).rounded(.down)))%")
-                            .monospacedDigit()
+                        Text(
+                            export.isCancelling ? "Cancelling…"
+                                : export.isValidating ? "Checking…" : "Exporting \(Int((fraction * 100).rounded(.down)))%"
+                        )
+                        .monospacedDigit()
                     } else {
                         ProgressView().controlSize(.small)
                         Text(export.isCancelling ? "Cancelling…" : "Exporting…")

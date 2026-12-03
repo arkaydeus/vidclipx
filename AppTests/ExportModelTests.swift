@@ -103,7 +103,7 @@ import VidClipXCore
         #expect(model.options.quality == .bitrate(kilobits: ExportQuality.bitrateRange.upperBound))
     }
 
-    @Test func theSheetOpensWithTheDefaultPresetAndPassthroughDisabled() async throws {
+    @Test func theSheetOpensWithPassthroughAsTheDefaultForH264() async throws {
         let harness = try Harness()
         #expect(!harness.model.canExport)
         harness.model.showSheet()
@@ -119,18 +119,48 @@ import VidClipXCore
         harness.model.showSheet()
         let request = try #require(harness.model.request)
         #expect(harness.model.isSheetPresented)
-        #expect(harness.model.options == ExportOptions(mode: .h264, resolution: .source, quality: .constantQuality(65)))
+        #expect(harness.model.options == ExportOptions(mode: .passthrough, resolution: .source, quality: .constantQuality(65)))
         #expect(request.source.url == harness.editor.model.media?.source)
+        #expect(request.source.keyframePTS == [0, 6144, 12288, 18432])
         #expect(request.edit == harness.editor.model.edit)
         #expect(request.title == "clip")
-        let passthrough = harness.model.availability(of: .passthrough)
-        #expect(!passthrough.isAvailable)
-        #expect(passthrough.reason?.isEmpty == false)
+        #expect(harness.model.availability(of: .passthrough).isAvailable)
         #expect(harness.model.availability(of: .h264).isAvailable)
         #expect(harness.model.availability(of: .hevc).isAvailable)
 
         harness.model.dismissSheet()
         #expect(!harness.model.isSheetPresented)
+    }
+
+    /// A probed VP9 source.
+    static func vp9Request(edit: EditModel) -> ExportModel.Request {
+        let probe = MediaProbe(
+            streams: [MediaProbe.Stream(index: 0, codecType: "video", codecName: "vp9", width: 320, height: 180, rFrameRate: "24/1", timeBase: "1/1000")],
+            format: MediaProbe.Format(formatName: "matroska,webm", duration: "2.000000")
+        )
+        return ExportModel.Request(
+            source: ExportSource(url: URL(filePath: "/Videos/clip.webm"), info: MediaInfo(probe: probe)), edit: edit, title: "clip"
+        )
+    }
+
+    @Test func otherCodecsShowPassthroughDisabledAndDefaultToH264UntilAnH264SourceReturns() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        harness.model.present(Self.vp9Request(edit: harness.editor.model.edit))
+        #expect(harness.model.options.mode == .h264)
+        let passthrough = harness.model.availability(of: .passthrough)
+        #expect(!passthrough.isAvailable)
+        #expect(passthrough.reason == "Passthrough needs H.264 or HEVC video. This source is VP9.")
+        harness.model.dismissSheet()
+
+        // The preference for Passthrough survives the VP9 source.
+        harness.model.showSheet()
+        #expect(harness.model.options.mode == .passthrough)
+        // A mode the user picks is kept for the next source that can use it.
+        harness.model.options.mode = .hevc
+        harness.model.dismissSheet()
+        harness.model.present(Self.vp9Request(edit: harness.editor.model.edit))
+        #expect(harness.model.options.mode == .hevc)
     }
 
     @Test func optionsTheSourceCantUseFallBackWhenTheSheetOpens() async throws {
@@ -233,6 +263,87 @@ import VidClipXCore
         try await #require(harness.editor.eventually { harness.model.failure != nil })
         #expect(harness.model.failure?.details == "Error while opening encoder")
         #expect(harness.model.phase == .idle)
+    }
+
+    @Test func aPassthroughThatNeedsAFallbackOffersSnapToKeyframes() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        harness.run.failure = .passthroughNeedsFallback("22 frames decoded instead of 24.")
+        harness.model.showSheet()
+        let destination = harness.editor.root.appending(path: "out.mp4")
+        harness.destination = destination
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.fallback != nil })
+        let fallback = try #require(harness.model.fallback)
+        #expect(fallback.reason == "22 frames decoded instead of 24.")
+        #expect(fallback.canSnap)
+        #expect(fallback.reencodeMode == .h264)
+        #expect(harness.model.failure == nil)
+        #expect(harness.model.phase == .idle)
+
+        // Keyframes every 12 frames: 0–23 stays, 30–40 widens to 24 through the end (frame 47).
+        harness.run.failure = nil
+        harness.model.snapToKeyframes()
+        #expect(harness.model.fallback == nil)
+        try await #require(harness.editor.eventually { harness.model.finishedURL == destination })
+        let job = try #require(harness.run.jobs.last)
+        #expect(job.destination == destination)
+        #expect(job.options.mode == .passthrough)
+        #expect(job.edit.ranges.map(\.start) == [.zero, RationalTime(value: 1, timescale: 1)])
+        #expect(job.edit.ranges.map(\.end) == [RationalTime(value: 1, timescale: 1), RationalTime(value: 2, timescale: 1)])
+        // The editor's own edit is unchanged.
+        #expect(harness.editor.model.edit.ranges[1].start == RationalTime(value: 30, timescale: 24))
+    }
+
+    @Test func fullReencodeRetriesTheSameDestinationWithTheSourceCodec() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        harness.run.failure = .passthroughNeedsFallback("Apple players can’t play HEVC that mixes copied video with video re-encoded at the cuts.")
+        harness.model.showSheet()
+        harness.destination = harness.editor.root.appending(path: "out.mov")
+        harness.model.options.container = .mov
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.fallback != nil })
+
+        harness.run.failure = nil
+        harness.model.fullReencode()
+        try await #require(harness.editor.eventually { harness.model.finishedURL != nil })
+        let job = try #require(harness.run.jobs.last)
+        #expect(harness.run.jobs.count == 2)
+        #expect(job.options.mode == .h264)
+        #expect(job.options.container == .mov)
+        #expect(job.destination == harness.editor.root.appending(path: "out.mov"))
+        #expect(job.edit == harness.editor.model.edit)
+
+        // Cancel leaves nothing running.
+        harness.run.failure = .passthroughNeedsFallback("Check failed.")
+        harness.model.start(ExportEngine.Job(
+            source: job.source, edit: job.edit, options: ExportOptions(), destination: harness.editor.root.appending(path: "again.mp4")
+        ))
+        try await #require(harness.editor.eventually { harness.model.fallback != nil })
+        harness.model.dismissFallback()
+        #expect(harness.model.fallback == nil)
+        #expect(harness.model.phase == .idle)
+        #expect(harness.run.jobs.count == 3)
+    }
+
+    @Test func alreadyAlignedCutsCantSnap() throws {
+        let probe = MediaProbe(
+            streams: [MediaProbe.Stream(index: 0, codecType: "video", codecName: "h264", rFrameRate: "24/1", timeBase: "1/12288")],
+            format: MediaProbe.Format(formatName: "mov,mp4,m4a,3gp,3g2,mj2", duration: "2.000000")
+        )
+        let source = ExportSource(url: URL(filePath: "/v.mp4"), info: MediaInfo(probe: probe), keyframePTS: [0, 6144, 12288, 18432])
+        let edit = EditModel(ranges: [KeepRange(start: .zero, end: RationalTime(value: 1, timescale: 1))])
+        let fallback = ExportModel.Fallback(reason: "x", job: ExportEngine.Job(source: source, edit: edit, options: .default, destination: URL(filePath: "/o.mp4")))
+        #expect(!fallback.canSnap)
+    }
+
+    @Test func theToolbarShowsTheCheckingStage() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        #expect(!harness.model.isValidating)
+        #expect(ExportProgress(fraction: 0.9, stage: .validating).stage == .validating)
+        #expect(ExportProgress.starting.stage == .exporting)
     }
 
     @Test func missingToolsAreReported() async throws {
