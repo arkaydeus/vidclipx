@@ -157,9 +157,11 @@ private struct URLField: View {
     let onSubmit: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
+            // Plain: the toolbar's Liquid Glass capsule is the field's background, so a rounded
+            // bezel would only add a second, misaligned edge.
             TextField("Paste a video URL", text: $text)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .frame(minWidth: 260, idealWidth: 420, maxWidth: 520)
                 .onSubmit(onSubmit)
             Button("Download", systemImage: "arrow.down.circle", action: onSubmit)
@@ -167,6 +169,10 @@ private struct URLField: View {
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .help("Fetch the video’s details and choose a quality")
         }
+        // Even insets from the capsule's rounded ends, matching the export status. Download is a
+        // standard toolbar button with some inset of its own, so it gets less padding.
+        .padding(.leading, ExportToolbarView.capsuleInset)
+        .padding(.trailing, ExportToolbarView.capsuleInset - ExportToolbarView.toolbarButtonInset)
     }
 }
 
