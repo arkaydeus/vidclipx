@@ -101,7 +101,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def sparkle_fixture_tools(self):
         for tool in ("generate_appcast", "sign_update"):
-            self.assertTrue((TOOLS / tool).is_file(), f"Run make build first to resolve Sparkle: {TOOLS}")
+            self.assertTrue((TOOLS / tool).is_file(), f"Run 'mise run build' first to resolve Sparkle: {TOOLS}")
             self.mock(tool, f'exec "$SPARKLE_TOOLS/{tool}" --ed-key-file "$FIXTURE/public-test-vector" "$@"')
         self.mock("generate_keys", f'echo "{PUBLIC_KEY}"')
         self.mock("curl", r'''
@@ -244,7 +244,7 @@ esac
         self.sparkle_fixture_tools()
         self.fixture_app("0.1.0", "1")
         self.mock("security", 'echo \'  1) FIXTURE "Developer ID Application: Fixture (TESTTEAM)"\'')
-        self.mock("mise", "true")
+        self.mock("xcodegen", "true")
         self.mock("codesign", r'''
 if [[ "$1" == -dvv ]]; then
     printf '%s\n' TeamIdentifier=TESTTEAM Timestamp=Test 'flags=0x10000(runtime)'

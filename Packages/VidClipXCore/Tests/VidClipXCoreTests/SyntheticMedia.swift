@@ -2,7 +2,7 @@ import Foundation
 @testable import VidClipXCore
 
 /// The managed ffmpeg/ffprobe from the app's tools folder (spec §3). Media integration tests
-/// are skipped when they aren't installed (run the app once, or `make test-network`).
+/// are skipped when they aren't installed (run the app once, or `mise run test-network`).
 enum ManagedMediaTools {
     static let paths: (ffmpeg: URL, ffprobe: URL)? = {
         guard let manifest = try? ToolManifest.bundled() else { return nil }

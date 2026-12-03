@@ -9,7 +9,7 @@
 #   5. checks everything with codesign, spctl and stapler.
 #
 # Verified outputs and their source manifest go to build/release/.
-# Nothing is uploaded; `make publish` does that.
+# Nothing is uploaded; `mise run publish` does that.
 #
 # Needs the "Developer ID Application" certificate and the `orkestrator-notary` notarytool
 # keychain profile in the login keychain, and Sparkle's EdDSA private key (generate_keys).
@@ -18,6 +18,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 source scripts/release-common.sh
+
+# XcodeGen comes from the version pinned in mise.toml; `mise run release` puts it on PATH.
+command -v xcodegen >/dev/null || fail "XcodeGen not found; run 'mise run release'"
 
 NOTARY_PROFILE="${NOTARY_PROFILE:-orkestrator-notary}"
 
@@ -63,7 +66,7 @@ SPARKLE_BIN="$DERIVED/SourcePackages/artifacts/sparkle/Sparkle/bin"
 mkdir -p "$SOURCE" "$ARTIFACTS" "$WORK"
 git archive "$COMMIT" | tar -xf - -C "$SOURCE"
 
-(cd "$SOURCE" && mise exec -- xcodegen generate >/dev/null)
+(cd "$SOURCE" && xcodegen generate >/dev/null)
 PROJECT="$SOURCE/VidClipX.xcodeproj"
 BUILD_SETTINGS="$(xcodebuild -project "$PROJECT" -target VidClipX -configuration Release \
     -showBuildSettings)"
@@ -195,4 +198,4 @@ mv "$ARTIFACTS" "$OUT"
 log "Release $VERSION ($BUILD) for $COMMIT ready in $OUT"
 ls -lh "$OUT/VidClipX-$VERSION.dmg" "$OUT/VidClipX-$VERSION.zip" "$OUT/appcast.xml" "$OUT/manifest.txt"
 cat "$OUT/notarization.txt"
-echo "Publish with: make publish   (see docs/RELEASING.md)"
+echo "Publish with: mise run publish   (see docs/RELEASING.md)"

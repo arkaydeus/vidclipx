@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Publishes the release built by `make release` to GitHub Releases (see docs/RELEASING.md).
+# Publishes the release built by `mise run release` to GitHub Releases (see docs/RELEASING.md).
 # Verifies tag v<version> points to the packaged commit and uploads the dmg, zip and appcast.
 # Sparkle's feed URL (releases/latest/download/appcast.xml) follows the newest release, so
 # this must be a full (not draft, not prerelease) release.
 #
-# Never run by `make release` or CI. Set YES=1 to skip the confirmation prompt.
+# Never run by `mise run release` or CI. Set YES=1 to skip the confirmation prompt.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -23,11 +23,11 @@ APPCAST="$OUT/appcast.xml"
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BUILD" =~ ^[0-9]+$ ]] ||
     fail "invalid version or build in project.yml"
-[[ -f "$OUT/manifest.txt" ]] || fail "no verified release manifest; run 'make release' first"
+[[ -f "$OUT/manifest.txt" ]] || fail "no verified release manifest; run 'mise run release' first"
 expected_manifest="$(release_manifest "$OUT" "$COMMIT" "$VERSION" "$BUILD")" ||
     fail "could not read all verified release assets"
 [[ "$(cat "$OUT/manifest.txt")" == "$expected_manifest" ]] ||
-    fail "release assets do not match this commit, version, build or manifest; rerun 'make release'"
+    fail "release assets do not match this commit, version, build or manifest; rerun 'mise run release'"
 xcrun stapler validate "$DMG" >/dev/null || fail "$DMG is not stapled"
 
 command -v gh >/dev/null || fail "GitHub CLI (gh) not found"

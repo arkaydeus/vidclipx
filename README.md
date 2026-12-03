@@ -8,16 +8,26 @@ audio, and exporting H.264/HEVC with hardware encoding or passthrough. See
 
 ## Development
 
-Requires Xcode 27+ (Swift 6) and [mise](https://mise.jdx.dev) (pins XcodeGen).
+Requires Xcode 27+ (Swift 6) and [mise](https://mise.jdx.dev). Project tasks are mise tasks
+defined in `mise.toml`, which also pins the command-line tools the tasks and scripts use
+(XcodeGen, GitHub CLI and Python). Xcode's tools (`xcodebuild`, `xcrun`, `swift`), `hdiutil`
+and `codesign` come from macOS and Xcode and are not managed by mise.
 
 ```sh
-mise install        # XcodeGen 2.46.0
-make project        # generate VidClipX.xcodeproj using mise's pinned XcodeGen
-make run            # build and launch
-make test           # VidClipXCore unit and media integration tests
-make test-app       # app tests: tools, downloads, editor, editing, export and projects
-make test-network   # download the real pinned tools into a temp dir and run them
+mise trust                  # once per clone: allow mise to load this repo's mise.toml
+mise install                # pinned XcodeGen, GitHub CLI and Python (or: mise run bootstrap)
+mise tasks                  # list every task with its description
+mise run project            # generate VidClipX.xcodeproj using the pinned XcodeGen
+mise run run                # build and launch
+mise run test               # VidClipXCore unit and media integration tests
+mise run test-app           # app tests: tools, downloads, editor, editing, export and projects
+mise run test-network       # download the real pinned tools into a temp dir and run them
+mise run icon               # regenerate the placeholder app icon
+mise run clean              # remove build outputs
 ```
+
+`mise run build` and `mise run test-app` regenerate the Xcode project first, and `mise run run`
+builds first.
 
 A live download check (real YouTube video, real managed tools) is opt-in:
 `cd Packages/VidClipXCore && VIDCLIPX_NETWORK_TESTS=1 swift test --filter LiveDownloadNetworkTests`.
@@ -31,7 +41,7 @@ their SHA-256, and installs them into `~/Library/Application Support/VidClipX/to
 Opened files are previewed directly when AVFoundation can play them. Otherwise VidClipX
 remuxes them or builds an H.264 preview proxy. Previews, keyframe indexes, waveforms and
 thumbnails are cached in `~/Library/Caches/VidClipX/media`, keyed by the file's path, size and
-modification time. The media integration tests (`make test`, `make test-app`) need the managed
+modification time. The media integration tests (`mise run test`, `mise run test-app`) need the managed
 ffmpeg/ffprobe installed (launch the app once), and are skipped otherwise.
 
 In the editor, I and O mark keep-ranges. Ranges can be split (⌘B), deleted and trimmed on the
@@ -70,9 +80,9 @@ Release builds are Developer ID signed, notarized and stapled, and update themse
 Sparkle from GitHub Releases. Debug builds are ad-hoc signed and need no certificate.
 
 ```sh
-make bump VERSION=x.y.z   # set the version and increment the build number
-make release              # signed, notarized dmg + update zip + signed appcast in build/release/
-make publish              # upload them to a new GitHub release (run by hand)
+mise run bump x.y.z [build]   # set the version and increment (or set) the build number
+mise run release              # signed, notarized dmg + update zip + signed appcast in build/release/
+mise run publish              # upload them to a new GitHub release (run by hand)
 ```
 
 See [docs/RELEASING.md](docs/RELEASING.md) for the one-time setup and the full checklist.

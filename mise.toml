@@ -1,2 +1,80 @@
+# Project tools and tasks. Run `mise trust` once in a fresh clone, then `mise install`.
+# List the tasks with `mise tasks` and run one with `mise run <task>`.
+#
+# Xcode (xcodebuild, xcrun, swift), hdiutil, codesign and open come from macOS and Xcode and
+# are not managed by mise. Sparkle's tools come from the SPM artifacts in build/DerivedData.
+
 [tools]
 xcodegen = "2.46.0"
+gh = "2.106.0"
+python = "3.14.10"
+
+[vars]
+derived = "build/DerivedData"
+
+[tasks.bootstrap]
+description = "Install the pinned tools (XcodeGen, GitHub CLI, Python)"
+run = "mise install"
+
+[tasks.project]
+description = "Generate VidClipX.xcodeproj from project.yml with the pinned XcodeGen"
+run = "xcodegen generate"
+
+[tasks.build]
+description = "Build the Debug app into build/DerivedData"
+depends = ["project"]
+run = "xcodebuild -project VidClipX.xcodeproj -scheme VidClipX -configuration Debug -derivedDataPath {{vars.derived}} -quiet build"
+
+[tasks.test]
+description = "Run the VidClipXCore unit and media integration tests"
+dir = "{{config_root}}/Packages/VidClipXCore"
+run = "swift test"
+
+[tasks.test-app]
+description = "Run the app tests (VidClipXTests)"
+depends = ["project"]
+run = "xcodebuild -project VidClipX.xcodeproj -scheme VidClipX -configuration Debug -derivedDataPath {{vars.derived}} -destination 'platform=macOS' -only-testing:VidClipXTests -quiet test"
+
+# Downloads the real pinned tools (~250 MB) into a temp folder and runs them.
+[tasks.test-network]
+description = "Download the real pinned media tools into a temp dir and run them"
+dir = "{{config_root}}/Packages/VidClipXCore"
+env = { VIDCLIPX_NETWORK_TESTS = "1" }
+run = "swift test --filter PinnedToolsNetworkTests"
+
+[tasks.run]
+description = "Build and launch the Debug app"
+depends = ["build"]
+run = "open {{vars.derived}}/Build/Products/Debug/VidClipX.app"
+
+# Developer ID signed, notarized and stapled dmg + Sparkle update zip + signed appcast in
+# build/release/. Needs the Developer ID certificate and the orkestrator-notary profile.
+[tasks.release]
+description = "Build a signed, notarized dmg, update zip and signed appcast in build/release/"
+run = "scripts/release.sh"
+
+# Uploads build/release/ to a new GitHub release. Run by hand only (docs/RELEASING.md).
+[tasks.publish]
+description = "Upload build/release/ to a new GitHub release (run by hand only)"
+run = "scripts/publish.sh"
+
+# mise run bump x.y.z [build]. The version is checked here rather than marked required in the
+# usage spec, so that a missing version prints the usage line and exits 64.
+[tasks.bump]
+description = "Set the marketing version and increment (or set) the build number"
+usage = '''
+arg "[version]" help="Marketing version, x.y.z (required)"
+arg "[build]" help="Build number (defaults to the current build number + 1)"
+'''
+run = '''
+[ -n "${usage_version:-}" ] || { echo "usage: mise run bump <x.y.z> [build]" >&2; exit 64; }
+scripts/bump-version.sh "$usage_version" ${usage_build:+"$usage_build"}
+'''
+
+[tasks.icon]
+description = "Regenerate the placeholder app icon asset catalog"
+run = "scripts/make-icon.sh"
+
+[tasks.clean]
+description = "Remove build outputs and the VidClipXCore package build folder"
+run = "rm -rf build Packages/VidClipXCore/.build"

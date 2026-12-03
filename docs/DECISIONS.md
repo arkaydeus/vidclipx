@@ -346,7 +346,7 @@ Passthrough follows SPEC §6. Two blocker-policy fallbacks were shipped; both ar
 ### Corpus results
 Synthetic CFR sources (`testsrc2` with the frame number drawn as a 10-bit pattern, 440 Hz sine),
 four ranges each: head + copied GOP + tail, a range with no keyframe, a range starting on a keyframe,
-and a range running to the end of the file. All checks run in `make test`
+and a range running to the end of the file. All checks run in `mise run test`
 (`SmartRenderIntegrationTests`).
 
 | Source | Result |
