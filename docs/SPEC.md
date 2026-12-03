@@ -164,6 +164,8 @@ What was checked for each pin:
 - Save and restore a `.vidclipx` project: a JSON file holding a reference to the source
   file (bookmark data plus path), the ranges, audio settings and export settings.
 - If the source file has moved, the app asks you to relink it.
+- (Built in M6: the file has a schema version; the type is exported so Finder opens it in
+  VidClipX; edits also autosave per source, see §12 and [DECISIONS.md](DECISIONS.md).)
 
 ## 5. Architecture
 
@@ -269,9 +271,6 @@ multiple audio tracks · Intel builds.
   Developer ID certificate, `orkestrator-notary` notarytool profile; see §2 and §12). Applying
   them to `project.yml` and the release pipeline belongs to the separate Release & Updates work;
   until that lands, `project.yml` still carries the placeholder `com.example.VidClipX`.
-- **yt-dlp version override UI:** Settings → Tools can reinstall the pinned yt-dlp, but the
-  custom-version override described in §3 (`YtDlpRelease` in `VidClipXCore`) has no UI yet.
-  The download error hint points users to Settings → Tools.
 - **ffmpeg provider risk:** martin-riedl.de is run by one person. If it disappears, the fallback
   is to mirror the pinned zips to our own GitHub release. Only the manifest URLs would change;
   the checksums stay the same.
@@ -310,7 +309,7 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
 - **One download at a time.** Starting another while one runs asks the user to cancel the
   current download or wait for it.
 - **Library sidebar:** lists downloads by scanning the library folder (with their info JSON and
-  thumbnail). Recent projects in the sidebar arrive in M6.
+  thumbnail). Recent projects appear above the downloads (built in M6).
 - Opening a downloaded file in the editor arrives in M2; in M1, selecting a library item shows
   its details and Show in Finder. (Built in M2: selecting a library item opens it in the editor,
   and its details are in the inspector; see [DECISIONS.md](DECISIONS.md).)

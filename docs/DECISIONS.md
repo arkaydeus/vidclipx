@@ -62,8 +62,8 @@ and accepting Wait for a later URL replaces it.
 A failure is treated as "update yt-dlp" when stderr contains yt-dlp's own "please report this
 issue"/"latest version" wording or known breakage signs (unable to extract, nsig/signature
 or challenge failures, HTTP 403, no formats found). The error sheet always shows stderr
-verbatim and adds the hint with a button to Settings → Tools. A yt-dlp version override UI
-does not exist yet (see SPEC §11).
+verbatim and adds the hint with a button to Settings → Tools, where a newer yt-dlp release can
+be installed (built in M6, see below).
 
 ### Library listing
 The sidebar scans the top level of the library folder for media files and reads each one's
@@ -182,7 +182,8 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   is at most half its range, so fade-in and fade-out never overlap.
 - The default length (20 ms) is set in Settings → Editing (0–1000 ms) and is stored in the edit
   so export and saved projects use the same value. It's a preference, so changing it is not an
-  undo step, and undo keeps the current Settings value. A range can override either edge
+  undo step, and undo keeps the current Settings value (since M6, the open edit's default fade,
+  which differs only after restoring a project or autosave). A range can override either edge
   (0–10 s).
 
 ### Undo
@@ -302,6 +303,8 @@ encoders as the spec intended. The choices below were made during the build.
   quality, MP4, rather than the Passthrough default in SPEC §12, which M5 brings in.
 - The sheet's choices persist while the app runs (not across launches); options a new source
   can't use (a larger size or a higher frame rate) fall back to Source when the sheet opens.
+  (Superseded in M6: each source keeps its own choices, autosaved with its edit, and a source
+  without saved choices starts at the default preset from Settings → Export.)
 - "Export…" opens a save panel each time, prefilled with `<title> (clip).mp4` (or `.mov`) in
   `<library>/Exports`, which is created if missing. The title is the download's info-JSON title
   for Library items, otherwise the file name without its extension. `/` and `:` become `-`, and the
@@ -442,4 +445,90 @@ and a range running to the end of the file. All checks run in `make test`
 - With Passthrough selected, the sheet hides Resolution, Quality and Frame rate, which only apply to
   re-encodes. Its note gives the AAC or conditional audio-copy behaviour and omits audio for
   video-only sources.
+
+## M6 — Projects, autosave and settings (2026-12-03)
+
+No blocker-policy fallbacks were needed in M6. The choices below were made during the build.
+
+### Project file
+- A `.vidclipx` file is pretty-printed JSON with sorted keys: `schemaVersion` (currently 1),
+  `source`, `edit` (the M3 `EditModel`: ranges, gains, fades, master gain and the default fade)
+  and `export` (the Export sheet's `ExportOptions`). An app refuses a project with a newer
+  `schemaVersion`, and a damaged one, with a message; overlapping or unordered ranges are
+  rejected rather than silently merged. `Project`, `ProjectSource` and `AutosaveStore` are in
+  `VidClipXCore` with unit tests; encoding is stable, so an unchanged project rewrites the same
+  bytes.
+- `source` holds the resolved absolute `path`, `bookmark` data (a plain bookmark with no security
+  scope, since the app isn't sandboxed), and the file's `size` and modification time
+  (`modified`, to the nanosecond) when it was saved.
+- The type `com.arktech.vidclipx.project` (conforming to `public.json`) is exported in
+  `App/Resources/Info.plist`, with a document type that makes VidClipX its owner, so Finder shows
+  and opens `.vidclipx` files with it. `project.yml` is unchanged. Because VidClipX isn't a
+  document app (SPEC §12), the app delegate's `application(_:open:)` receives the files and
+  holds them until the window's models are ready (a launch by double-click).
+- The default export preset is saved as its own Settings value; a saved project's `export`
+  restores the choices made for that source exactly, including a mode the source can't use
+  (the sheet still shows H.264 for it).
+
+### Finding the source (relink)
+- Opening a project resolves the bookmark first, which follows moves and renames on the same
+  volume, then the saved path. A candidate counts only when it is a regular file outside the
+  Trash with the saved size and modification time. When the bookmark finds the file somewhere
+  new, the project file is rewritten with the new reference without asking.
+- When neither works (the file was deleted, copied to another disk, or changed), an alert says
+  which file is missing or changed and offers Locate…. The chosen file becomes the project's
+  source (new bookmark, path, size and time), the project file is rewritten, and the edit opens
+  normalized against the new file's frames. If the project can't be rewritten (for example, it is
+  read-only), the edit still opens and the alert suggests Save As….
+
+### Opening, saving and the window
+- File → Open… accepts media files and projects. Opening a project replaces the open source
+  after its autosave. If the project's source is already open and unchanged, the project's edit
+  replaces the current one as an undoable "Open Project" step instead of reopening the file.
+- File → Save writes to the project the open source came from or was last saved to; without
+  one it acts as Save As…, which suggests `<title>.vidclipx` in `<library>/Projects` (created on
+  demand; the sidebar scans only the library's top level for media). The window title shows the
+  project's name while its source is open.
+- Recent projects (ten, newest first, in user defaults) are listed in the Library sidebar above
+  the downloads and in File → Open Recent above recent files. A project that no longer exists is
+  removed from the list when opened. Clear Menu clears both lists.
+- Explicit saves are for sharing and archiving (SPEC §12): there is no "unsaved changes" prompt,
+  because autosave keeps every edit.
+
+### Autosave
+- Each source has one hidden project, `~/Library/Application Support/VidClipX/Autosave/<path
+  hash>.vidclipx`, named with the same hash of the resolved path as the source's cache entries.
+  The cache key also covers the file's inode change time, which changes on metadata-only edits
+  (permissions, extended attributes); the autosave instead records the size and modification time
+  and is ignored if either differs, so a metadata change doesn't lose the edit and a replaced file
+  doesn't get the old edit.
+- Changes to the edit or to the Export sheet's choices are written one second after the last
+  change, so drags and typing write once. Replacing or closing the source and quitting write any
+  pending change immediately. Opening a source doesn't write anything; opening a project writes
+  its state as the source's autosave, so reopening the source shows the same edit.
+- Restoring isn't an edit: it isn't on the undo stack and doesn't block a finished download from
+  opening (the edit it replaces is autosaved first).
+- A restored edit keeps its own default fade (from the project or autosave), so the editor is
+  restored exactly; the inspector shows that value. Changing Settings → Editing → Fade length
+  still applies to the open edit, as in M3, and undo now keeps the open edit's default fade rather
+  than reading Settings (the same value except after a restore).
+
+### Settings
+- Downloads (library folder, default quality) and Editing (fade length) are unchanged from M1 and
+  M3. The new Export tab sets the default preset's format (Passthrough when available, otherwise
+  H.264; or H.264; or HEVC) and container; re-encodes start at the source's resolution and frame
+  rate with constant quality 65. The preset applies to sources without saved choices; each
+  source then keeps its own. The Tools and Updates tabs keep their M0 and Release behaviour.
+
+### yt-dlp version (SPEC §3)
+- Settings → Tools → yt-dlp version takes a release name (`2026.11.23` or `2026.11.23.1`). VidClipX
+  downloads that release's `SHA2-256SUMS`, takes the checksum listed for `yt-dlp_macos`, and installs
+  the asset through the normal tool manager (checksum verified, smoke-tested with `--version`) beside
+  the pinned version. On success the resolved spec (version, URL, checksum) is saved in user
+  defaults and replaces the pinned yt-dlp in the manifest at every launch, without fetching the
+  checksums again; downloads started afterwards use it. A failed check or install keeps the version
+  that was in use and shows why.
+- Restore Default (or entering the bundled version) removes the saved spec and switches back to the
+  pinned yt-dlp, reinstalling it if it was removed. Installed versions are never deleted, so a
+  running download keeps its executable.
 

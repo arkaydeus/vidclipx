@@ -15,7 +15,7 @@ mise install        # XcodeGen 2.46.0
 make project        # generate VidClipX.xcodeproj using mise's pinned XcodeGen
 make run            # build and launch
 make test           # VidClipXCore unit and media integration tests
-make test-app       # app tests: tools, downloads, editor, editing and export
+make test-app       # app tests: tools, downloads, editor, editing, export and projects
 make test-network   # download the real pinned tools into a temp dir and run them
 ```
 
@@ -48,6 +48,21 @@ fades applied.
 
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.
+
+Edits save themselves: each source's ranges, audio settings and export choices autosave to
+`~/Library/Application Support/VidClipX/Autosave` and come back whenever that file is opened
+again, from the Library, File → Open… or Open Recent. To share or archive an edit, File → Save
+(⌘S) or Save As… (⇧⌘S) writes a `.vidclipx` project: versioned JSON that refers to the source file
+(bookmark and path) rather than copying it. Projects open from File → Open…, Open Recent, the
+Library sidebar's Recent Projects, a drop on the window or a double-click in Finder. If a
+project's source has moved and can't be found, VidClipX asks you to locate it and updates the
+project.
+
+Settings holds the library folder and default download quality (Downloads), the default fade
+length (Editing), the default export preset for new sources (Export: Passthrough when the source
+allows it, otherwise H.264), the managed tools' versions (Tools), where you can also install a
+newer yt-dlp release, verified against its `SHA2-256SUMS`, or go back to the bundled one, and
+automatic updates (Updates).
 
 ## Releases
 

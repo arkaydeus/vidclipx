@@ -256,3 +256,74 @@ HEVC video from an iPhone.
       export with cuts away from keyframes also stays portrait at every join.
 - [ ] Scrubbing the passthrough MP4 in Safari before it has fully loaded works (faststart).
 
+## M6 — Projects, autosave and settings
+
+`make test` covers the project format (round trip, schema version, damaged files), finding a
+moved source and the autosave store. `make test-app` covers Save/Save As/Open, relinking, autosave
+across a simulated relaunch, recent projects, the default export preset and the yt-dlp version
+override with a stand-in download server. These checks use the real app, Finder and network.
+
+### End-to-end pass (download → edit → export → save project → reopen)
+- [ ] Settings → Downloads: choose a new library folder and set Default quality to 720p. Settings →
+      Editing: set Fade length to 50 ms. Settings → Export: set Default format to Passthrough and
+      Container to MP4. Quit and relaunch: every value is kept.
+- [ ] Paste a YouTube URL. The Download sheet starts on 720p (or the closest lower height). Download
+      it: the file appears in the new library folder and opens in the editor.
+- [ ] Mark three ranges (I/O), give one +4 dB and another −∞, set master gain to −2 dB, and give one
+      range a 500 ms custom fade-in. The inspector shows "Edge fades 50 ms".
+- [ ] Export… opens with Passthrough selected (H.264 source). Switch to HEVC + MOV, export, and play
+      the result in QuickTime Player: only the kept ranges, with the gains and fades.
+- [ ] File → Save (⌘S): the save panel suggests `<title>.vidclipx` in `<library>/Projects`. Save it.
+      The window title shows the project's name, and the Library sidebar shows it under Recent
+      Projects. Open the file in a text editor: it's JSON with `schemaVersion`, `source` (`path` and
+      `bookmark`), `edit` and `export`.
+- [ ] Change master gain, then File → Save again: no panel appears and the file's `masterGain`
+      changes. File → Save As… (⇧⌘S) saves a second copy and the title follows it.
+- [ ] Open another video from the Library, then click the project under Recent Projects. The first
+      video opens with exactly the same ranges, gains, fades and master gain, and Export… opens with
+      HEVC + MOV.
+- [ ] Quit VidClipX. In Finder, double-click the `.vidclipx` file: VidClipX launches and opens the
+      project. Finder's Get Info shows "VidClipX Project" as the kind and VidClipX as "Open with".
+- [ ] With the project open, delete a range, then double-click the project in Finder again: the
+      saved ranges come back without reopening the video, and Edit → Undo Open Project returns to
+      the edit with the range deleted.
+
+### Autosave
+- [ ] Open a video (not a project), add two ranges and change the Export sheet's format, then
+      quit with ⌘Q immediately. Relaunch and open the same video from the Library: the ranges and
+      export choices are back, with nothing to undo. Repeat opening it from File → Open… and from
+      File → Open Recent.
+- [ ] `ls ~/Library/Application\ Support/VidClipX/Autosave` shows one `.vidclipx` per edited source.
+- [ ] Open a video you have never edited: it starts with no ranges and the Settings export preset.
+- [ ] Replace an edited video with a different file of the same name (or re-encode it in place) and
+      open it: it starts with no ranges, not the old edit.
+
+### Relink
+- [ ] Rename the project's source in Finder (same disk) and open the project: it opens without
+      asking, and the project's `path` now names the renamed file.
+- [ ] Copy the source to another disk (or another folder, then delete the original) and open the
+      project from Recent Projects. An alert names the missing file and offers Locate… and Cancel.
+      Cancel leaves the editor as it was. Locate… opens a panel in the original folder (if it still
+      exists); choose the copy: the edit is restored, and reopening the project doesn't ask again.
+- [ ] Make the project's folder read-only (`chmod a-w <folder>`), move its source away again and
+      relink: the edit opens and an alert says the project couldn't be updated and suggests Save As….
+      Restore the folder's permissions afterwards.
+- [ ] Delete a project file in Finder, then click it under Recent Projects: an error explains it
+      can't be opened and it disappears from the list. Right-click a recent project → Show in Finder
+      and Remove from Recent Projects work.
+- [ ] Open a project saved by a newer VidClipX (edit `schemaVersion` to 99): an alert says it
+      needs a newer version.
+
+### Settings → Tools: yt-dlp version
+- [ ] Settings → Tools shows each tool's installed version, and "Using the bundled yt-dlp
+      2026.11.23."
+- [ ] Enter the newest release from github.com/yt-dlp/yt-dlp/releases and click Install. It shows
+      "Checking … SHA2-256SUMS…", then the yt-dlp row downloads, verifies and becomes Ready with the
+      new version, and the summary says it's used instead of the bundled one. A new download works.
+      In Activity Monitor (or `ps`), the running `yt-dlp` is under
+      `~/Library/Application Support/VidClipX/tools/yt-dlp/<new version>/`.
+- [ ] Quit and relaunch: Settings → Tools still shows the custom version.
+- [ ] Enter `9999.01.01`: an error says the release wasn't found, and the version in use is unchanged.
+      Enter `latest`: an error says it isn't a yt-dlp version.
+- [ ] Click Restore Default: the row goes back to 2026.11.23 and downloads use it again.
+
