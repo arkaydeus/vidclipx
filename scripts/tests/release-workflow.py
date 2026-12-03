@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -54,13 +55,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.command("git", "commit", "-qm", "Initial release")
         self.initial = self.commit()
 
-    def command(self, *args, error=None, env=None):
+    def command(self, *args, error=None, env=None, stdin=None, exit_code=None):
         result = subprocess.run(args, cwd=self.checkout, env=self.env | (env or {}),
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
-        if error is None:
-            self.assertEqual(result.returncode, 0, result.stdout)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                input=stdin, text=True, timeout=30)
+        if exit_code is not None or error is None:
+            self.assertEqual(result.returncode, 0 if exit_code is None else exit_code, result.stdout)
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout)
+        if error is not None:
             self.assertIn(error, result.stdout)
         return result.stdout.strip()
 
@@ -71,6 +74,30 @@ class ReleaseWorkflowTests(unittest.TestCase):
         path = (directory or self.bin) / name
         path.write_text("#!/bin/bash\nset -euo pipefail\n" + script + "\n")
         path.chmod(0o755)
+
+    def mise_tasks(self):
+        mise = shutil.which("mise")
+        self.assertIsNotNone(mise, "mise is required for the task integration tests")
+        config = self.checkout / "mise.toml"
+        shutil.copy2(ROOT / config.name, config)
+        self.command("git", "add", config.name)
+        self.command("git", "commit", "-qm", "Use project mise tasks")
+
+        # Load the real tasks with fixture executables and no user or system mise config.
+        self.env = {key: value for key, value in self.env.items() if not key.startswith("MISE_")}
+        tools = tomllib.loads(config.read_text())["tools"]
+        self.env.update(
+            PATH=f"{self.bin}:/usr/bin:/bin",
+            MISE_TRUSTED_CONFIG_PATHS=str(self.checkout),
+            MISE_CONFIG_DIR=str(self.fixture / "mise/config"),
+            MISE_SYSTEM_CONFIG_DIR=str(self.fixture / "mise/system"),
+            MISE_DATA_DIR=str(self.fixture / "mise/data"),
+            MISE_CACHE_DIR=str(self.fixture / "mise/cache"),
+            MISE_STATE_DIR=str(self.fixture / "mise/state"),
+            MISE_DISABLE_TOOLS=",".join(tools),
+            MISE_OFFLINE="1",
+        )
+        return (mise, "run")
 
     def fixture_app(self, version, build):
         app = self.fixture / f"app-{version}" / "VidClipX.app"
@@ -179,6 +206,26 @@ fi
         self.command(*bump, "0.2.0")
         self.assertIn('CURRENT_PROJECT_VERSION: "11"', project.read_text())
 
+    def test_bump_task_usage_and_argument_forwarding(self):
+        self.mock("bump-version.sh", 'printf "%s\\n" "$@" > "$FIXTURE/bump-args"',
+                  directory=self.checkout / "scripts")
+        bump = (*self.mise_tasks(), "bump")
+        args_file = self.fixture / "bump-args"
+        self.command(*bump, error="usage: mise run bump <x.y.z> [build]", exit_code=64)
+        self.assertFalse(args_file.exists())
+        for args in [("1.2.3",), ("1.2.3", "5")]:
+            with self.subTest(args=args):
+                self.command(*bump, *args)
+                self.assertEqual(args_file.read_text().splitlines(), list(args))
+
+    def test_network_task_passes_opt_in_filter_and_working_directory(self):
+        package = self.checkout / "Packages/VidClipXCore"
+        package.mkdir(parents=True)
+        self.mock("swift", 'printf "%s\\n" "$PWD" "${VIDCLIPX_NETWORK_TESTS:-}" "$@" > "$FIXTURE/swift-args"')
+        self.command(*self.mise_tasks(), "test-network", env={"VIDCLIPX_NETWORK_TESTS": "0"})
+        self.assertEqual((self.fixture / "swift-args").read_text().splitlines(),
+                         [str(package.resolve()), "1", "test", "--filter", "PinnedToolsNetworkTests"])
+
     def remote(self, name):
         remote = self.fixture / f"{name}.git"
         self.command("git", "init", "--bare", "-q", str(remote))
@@ -193,20 +240,24 @@ fi
             manifest += f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n"
         (self.output / "manifest.txt").write_text(manifest)
 
-    def test_publish_preflight_against_local_git_remotes(self):
+    def publish_remote(self):
         upstream = self.remote("upstream")
-        self.remote("other")
         self.command("git", "config", f"url.{upstream}.insteadOf", REPO + ".git")
         self.command("git", "push", "-q", "upstream", "main")
         self.mock("xcrun", "true")
         self.mock("gh", r'''
 case "$1 $2" in
-    'auth status') exit 0 ;;
+    'auth status') exit "${FIXTURE_GH_AUTH_EXIT:-0}" ;;
     'release view') exit 1 ;;
     'release create') printf '%s\n' "$*" > "$FIXTURE/upload" ;;
     *) exit 2 ;;
 esac
 ''')
+        return upstream
+
+    def test_publish_preflight_against_local_git_remotes(self):
+        upstream = self.publish_remote()
+        self.remote("other")
         publish = ("scripts/publish.sh",)
         self.command(*publish, error="no verified release manifest")
         self.verified_output(self.initial)
@@ -214,6 +265,8 @@ esac
         appcast.write_text("tampered")
         self.command(*publish, error="do not match")
         self.verified_output(self.initial)
+        self.command(*publish, env={"FIXTURE_GH_AUTH_EXIT": "1"},
+                     error="run 'mise exec -- gh auth login' first")
 
         self.command("git", "commit", "--allow-empty", "-qm", "Second commit, same versions")
         current = self.commit()
@@ -239,6 +292,35 @@ esac
         self.command("git", "tag", "-fam", "matching annotated tag", "v0.1.0", current)
         self.command("git", "push", "-q", "upstream", "v0.1.0")
         self.command(*publish)
+
+    def assert_publish_confirmation(self, env=None):
+        publish = (*self.mise_tasks(), "publish")
+        self.env.pop("YES")
+        upstream = self.publish_remote()
+        commit = self.commit()
+        self.verified_output(commit)
+        upload = self.fixture / "upload"
+
+        self.command(*publish, env=env, stdin="n\n", error="error: cancelled")
+        self.assertEqual(self.command("git", "--git-dir", str(upstream), "tag", "--list"), "")
+        self.assertFalse(upload.exists())
+
+        self.command(*publish, env=env, stdin="y\n")
+        self.assertEqual(self.command("git", "--git-dir", str(upstream), "rev-parse", "refs/tags/v0.1.0"), commit)
+        self.assertIn("release create v0.1.0 --repo arkaydeus/vidclipx --verify-tag --latest", upload.read_text())
+
+    def test_publish_task_confirmation(self):
+        self.assert_publish_confirmation()
+
+    def test_publish_task_confirmation_with_prefix_output(self):
+        self.assert_publish_confirmation(env={"MISE_TASK_OUTPUT": "prefix"})
+
+    def test_release_requires_xcodegen_before_creating_build_directory(self):
+        for tool in ("security", "xcrun", "xcodebuild"):
+            self.mock(tool, "exit 99")
+        self.command("scripts/release.sh", env={"PATH": f"{self.bin}:/usr/bin:/bin"},
+                     error="XcodeGen not found; run 'mise run release'", exit_code=1)
+        self.assertFalse((self.checkout / "build").exists())
 
     def test_late_release_failure_and_concurrent_release_and_publish(self):
         self.sparkle_fixture_tools()

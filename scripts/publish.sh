@@ -31,7 +31,7 @@ expected_manifest="$(release_manifest "$OUT" "$COMMIT" "$VERSION" "$BUILD")" ||
 xcrun stapler validate "$DMG" >/dev/null || fail "$DMG is not stapled"
 
 command -v gh >/dev/null || fail "GitHub CLI (gh) not found"
-gh auth status --hostname github.com >/dev/null 2>&1 || fail "run 'gh auth login' first"
+gh auth status --hostname github.com >/dev/null 2>&1 || fail "run 'mise exec -- gh auth login' first"
 
 # Fetch fresh main from the repository that will receive the assets.
 REMOTE="$REPO_URL.git"

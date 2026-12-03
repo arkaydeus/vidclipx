@@ -47,9 +47,10 @@ need none of the credentials below. Only `mise run release` needs them.
    **Do not lose the private key.** Installed copies use it to verify the appcast and update ZIPs.
    Keep an exported copy in a password manager.
 4. **GitHub CLI and Git credentials.** `gh` is pinned in `mise.toml` (`mise install`).
-   Check `mise exec -- gh auth status`. The publish script pushes
-   the tag over HTTPS. Run `gh auth setup-git` if Git does not already have credentials
-   for GitHub.
+   Check `mise exec -- gh auth status`. If needed, sign in with `mise exec -- gh auth login`.
+   The publish script pushes the tag over HTTPS. Run `mise exec -- gh auth setup-git` if Git
+   does not already have credentials for GitHub. If you use the GitHub CLI credential helper,
+   rerun that setup command after changing the `gh` pin so Git uses the new executable path.
 
 ## Releasing a version
 
@@ -63,8 +64,9 @@ need none of the credentials below. Only `mise run release` needs them.
 
    Choose a new `MARKETING_VERSION` for every published release because it defines the
    Git tag (`v<version>`) and download URLs. Also increase `CURRENT_PROJECT_VERSION`
-   (`CFBundleVersion`), which Sparkle compares. Pass `BUILD=n` to set it explicitly
-   as an unpadded decimal integer.
+   (`CFBundleVersion`), which Sparkle compares. To set it explicitly, pass the build number
+   as the second argument, for example `mise run bump 0.2.0 10`. Use an unpadded decimal
+   integer greater than the current build number.
 
 2. **Optional release notes.**
    - `docs/release-notes/<version>.html` is embedded in the appcast and shown in Sparkle's
@@ -135,7 +137,8 @@ need none of the credentials below. Only `mise run release` needs them.
 After resolving the pinned Sparkle tools with `mise run build` or `mise run test-app`, run
 `mise exec -- python scripts/tests/release-workflow.py -v` (the Python pinned in `mise.toml`).
 The tests use a disposable signing key, local Git repositories, and simulated Apple and GitHub
-commands.
+commands. They also exercise the mise task arguments, publish confirmation, and the network
+test task's Swift invocation in disposable checkouts.
 `mise run test-app` covers the app's signed-feed policy, preference synchronization, and
 manual update actions using the Sparkle client and hosted SwiftUI buttons.
 
