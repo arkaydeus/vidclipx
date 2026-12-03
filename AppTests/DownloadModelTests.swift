@@ -69,7 +69,10 @@ import VidClipXCore
         let selection = try #require(fixture.library.selection)
         fixture.library.openSelection(selection, in: editor.model)
         try await #require(editor.eventually { editor.model.isReady })
-        if hasRange { editor.model.addRange(frames: 3, through: 20) }
+        if hasRange {
+            editor.model.seek(toEditedFrame: 3)
+            editor.model.splitAtPlayhead()
+        }
         editor.model.setMasterGain(Decibels(9))
         editor.model.undoManager.undo()
         let edit = editor.model.edit

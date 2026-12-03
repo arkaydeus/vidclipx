@@ -118,7 +118,7 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
     public var description: String {
         switch self {
         case .nothingToExport:
-            "There is nothing to export. Add a keep-range (I, then O) first."
+            "There is nothing to export. Every section was deleted: undo to restore one."
         case let .modeUnavailable(reason):
             reason
         case .destinationIsSource:

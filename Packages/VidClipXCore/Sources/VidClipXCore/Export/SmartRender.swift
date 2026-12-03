@@ -245,7 +245,7 @@ public enum SmartRenderPlanner {
 
     /// The edit as a passthrough exports it (spec §12): the default fade length counts as 0, so
     /// only adjustments the user added (non-zero gains, per-range fade overrides) change the
-    /// audio. Re-encode exports and the Edited preview keep the default fades.
+    /// audio. Re-encode exports and editor playback keep the default fades.
     public static func passthroughEdit(_ edit: EditModel) -> EditModel {
         var edit = edit
         edit.setDefaultFade(.zero)

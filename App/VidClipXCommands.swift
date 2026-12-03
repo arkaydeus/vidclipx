@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// File → Open / Open Recent / Save / Save As / Export, the View menu's timeline zoom and the
-/// Clip menu (spec §4.5, §4.8). Edit → Undo/Redo come from the window's undo manager, which the
-/// editor records its edits on.
+/// Clip menu (spec §4.5, §4.8): marks, Split at Playhead (⌘B) and Delete Section. Edit → Undo/Redo
+/// come from the window's undo manager, which the editor records its edits on.
 struct VidClipXCommands: Commands {
     let editor: EditorModel
     let export: ExportModel
@@ -43,9 +43,9 @@ struct VidClipXCommands: Commands {
             // I, O, Escape and Delete work while the editor has focus; they have no menu
             // equivalents so typing in text fields isn't affected.
             Button("Mark In (I)") { editor.markInAtPlayhead() }
-                .disabled(!editor.isReady)
+                .disabled(!editor.isReady || editor.edit.isEmpty)
             Button("Mark Out (O)") { editor.markOutAtPlayhead() }
-                .disabled(!editor.isReady)
+                .disabled(!editor.isReady || editor.edit.isEmpty)
             Button("Clear In and Out (Esc)") { editor.clearMarks() }
                 .disabled(editor.markIn == nil && editor.markOut == nil)
             Divider()
@@ -53,19 +53,8 @@ struct VidClipXCommands: Commands {
                 .keyboardShortcut("b")
                 .disabled(!editor.canSplitAtPlayhead)
             // No ⌘⌫ equivalent: in the URL field it means "delete to the start of the line".
-            Button("Delete Range (Delete)") { editor.deleteSelectedRange() }
+            Button("Delete Section (Delete)") { editor.deleteSelectedRange() }
                 .disabled(!editor.canDeleteRange)
-            Divider()
-            Picker("Preview", selection: Binding(get: { editor.previewMode }, set: { editor.setPreviewMode($0) })) {
-                Text("Source").tag(EditorModel.PreviewMode.source)
-                Text("Edited").tag(EditorModel.PreviewMode.edited)
-                    .disabled(!editor.canPreviewEdited)
-            }
-            .pickerStyle(.inline)
-            .disabled(!editor.isReady)
-            Button("Toggle Source/Edited Preview") { editor.togglePreviewMode() }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(!editor.canPreviewEdited && editor.previewMode == .source)
         }
     }
 }

@@ -274,9 +274,12 @@ import VidClipXCore
     @Test func corruptOrCancelledReplacementPreservesTheEditAndHistory() async throws {
         let fixture = try EditorFixture()
         let editor = fixture.model
+        // The player stays on the source preview throughout.
+        editor.buildEditedPreview = EditorFixture.neverBuild
         editor.open(try fixture.file("original.mov"))
         try await #require(fixture.eventually { editor.isReady })
-        editor.addRange(frames: 6, through: 33)
+        editor.seek(toEditedFrame: 6)
+        editor.splitAtPlayhead()
         editor.setMasterGain(Decibels(6))
         editor.undoManager.undo()
         let edit = editor.edit
@@ -314,9 +317,12 @@ import VidClipXCore
     @Test func sourcePlaybackFailureRetainsTheEditAndUndoAcrossRetry() async throws {
         let fixture = try EditorFixture()
         let editor = fixture.model
+        // The player stays on the source preview, whose failure closes the source.
+        editor.buildEditedPreview = EditorFixture.neverBuild
         editor.open(try fixture.file("original.mov"))
         try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
-        editor.addRange(frames: 4, through: 30)
+        editor.seek(toEditedFrame: 4)
+        editor.splitAtPlayhead()
         let id = try #require(editor.selectedRangeID)
         editor.setGain(Decibels(6), ofRange: id)
         editor.setFade(.end, ofRange: id, to: RationalTime(value: 1, timescale: 10))
@@ -595,8 +601,12 @@ struct PlayerControllerTests {
         let canvas = TimelineCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 158))
         canvas.content = content
         canvas.pointsPerSecond = 200
-        let x = (CGFloat(player.grid.time(ofFrame: 0).seconds) * canvas.pointsPerSecond).rounded() + 0.5
-        #expect(canvas.keyframePositions(in: canvas.bounds).first == x)
+        // The whole-source section starts at the first frame, which the edited timeline puts at 0.
+        canvas.editState = TimelineEditState(layout: EditedLayout(
+            edit: .wholeSource(in: content.editBounds), bounds: content.editBounds
+        ))
+        #expect(content.editBounds.boundary(ofFrame: 0) == player.grid.time(ofFrame: 0))
+        #expect(canvas.keyframePositions(in: canvas.bounds).first == 0.5)
         player.step(frames: 1)
         try await fixture.settle(on: 1)
         player.goToEnd()
@@ -657,6 +667,7 @@ struct PlayerControllerTests {
         let content = try #require(fixture.model.timelineContent)
         let canvas = TimelineCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 158))
         canvas.content = content
+        canvas.editState = TimelineEditState(layout: fixture.model.layout)
         canvas.pointsPerSecond = 200
         let step = TimelineCanvas.rulerStep(pointsPerSecond: 200, frameDuration: 1 / 24)
         #expect(abs(step.seconds - 10.0 / 24) < 0.000_001)
@@ -774,8 +785,10 @@ final class EditorFixture {
     let ingest = FakeIngest()
     let model: EditorModel
 
+    /// `startsEmpty`: a source opens with no sections instead of one covering it (for tests
+    /// that build their own sections with `addRange`).
     init(
-        toolsReady: Bool = true, playablePreview: Bool = true,
+        toolsReady: Bool = true, playablePreview: Bool = true, startsEmpty: Bool = false,
         loadWaveform: @escaping @Sendable (IngestedMedia) async throws -> WaveformPeaks? = { _ in
             WaveformPeaks(sampleRate: 100, samplesPerPeak: 1, peaks: [1, 2, 3])
         },
@@ -796,7 +809,14 @@ final class EditorFixture {
                 return { url, progress in try await ingest.run(url, root: root, progress: progress) }
             }
         )
+        if startsEmpty { model.makeInitialEdit = { _, fade in EditModel(defaultFade: fade) } }
         if playablePreview { try writePreview() }
+    }
+
+    /// Keeps the player on the source: the edited clip's composition is never built.
+    static let neverBuild: (EditedPreviewBuilder, EditedTimeline) async throws -> EditedPreviewBuilder.Preview = { _, _ in
+        try await Task.sleep(for: .seconds(3600))
+        throw CancellationError()
     }
 
     func writePreview() throws {

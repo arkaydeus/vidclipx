@@ -14,13 +14,14 @@ enum TransportCommand: Equatable {
     case goToEnd
     case zoomIn
     case zoomOut
-    /// I and O: together they add a keep-range.
+    /// I and O: together they cut out a section and select it.
     case markIn
     case markOut
     /// Escape: forget a pending in or out point.
     case clearMarks
+    /// ⌘B (a menu shortcut) and the Scissors button.
     case splitAtPlayhead
-    /// Delete or forward delete: the selected range (or the one under the playhead).
+    /// Delete or forward delete: the selected sections (or the one under the playhead).
     case deleteRange
 
     static func command(key: KeyEquivalent, characters: String, modifiers: EventModifiers) -> TransportCommand? {
@@ -142,7 +143,7 @@ private struct ReadyEditorView: View {
             .frame(minHeight: 200)
             .contentShape(Rectangle())
             .onTapGesture { editor.requestFocus() }
-            .overlay(alignment: .top) { PreviewModeBanner() }
+            .overlay(alignment: .top) { PreviewStatusBanner() }
             Divider()
             TransportBar(media: media)
             Divider()
@@ -160,17 +161,19 @@ private struct TimelinePane: View {
 
     var body: some View {
         let player = editor.player
+        let layout = editor.layout
         TimelineView(
             content: content,
             thumbnails: editor.thumbnails,
             waveform: editor.waveform,
             waveformLoaded: editor.waveformLoaded,
-            playheadFrame: editor.playheadSourceFrame,
+            playheadFrame: editor.playheadFrame,
             isPlaying: player.isPlaying,
             zoomRequest: editor.zoomRequest,
             editState: TimelineEditState(
-                ranges: EditorModel.layout(of: editor.edit), selectedRangeID: editor.selectedRangeID,
-                markIn: editor.markIn, markOut: editor.markOut
+                layout: layout, selectedRangeIDs: editor.selectedRangeIDs,
+                markIn: editor.markIn.flatMap { layout?.editedFrame(forSourceFrame: $0) },
+                markOut: editor.markOut.flatMap { layout?.editedFrame(forSourceFrame: $0) }
             ),
             onCommand: { editor.perform($0) },
             onSelectRange: { editor.selectRange($0) },
@@ -179,8 +182,8 @@ private struct TimelinePane: View {
                 case let .began(id, edge):
                     editor.selectRange(id)
                     editor.beginRangeDrag(edge, ofRange: id)
-                case let .moved(time):
-                    editor.dragRangeEdge(to: time)
+                case let .moved(delta):
+                    editor.dragRangeEdge(by: delta)
                 case .ended:
                     editor.endRangeDrag()
                 }
@@ -190,7 +193,7 @@ private struct TimelinePane: View {
             case .began:
                 player.beginScrubbing()
             case let .moved(frame):
-                editor.scrub(toSourceFrame: frame)
+                editor.scrub(toEditedFrame: frame)
             case .ended:
                 player.endScrubbing()
             }
@@ -204,28 +207,30 @@ private struct TransportBar: View {
 
     var body: some View {
         let player = editor.player
-        let rate = player.grid.rate
+        let rate = editor.editBounds?.grid.rate ?? player.grid.rate
+        let layout = editor.layout
+        let isEmpty = editor.edit.isEmpty
+        let editedFrame = editor.playheadFrame
         let sourceFrame = editor.playheadSourceFrame
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(MediaFormatting.timecode(frame: sourceFrame, rate: rate))
+                    Text(isEmpty ? "--:--:--:--" : MediaFormatting.timecode(frame: editedFrame, rate: rate))
                         .font(.system(.body, design: .monospaced))
                         .accessibilityLabel("Playhead")
-                        .accessibilityValue(MediaFormatting.timecode(frame: sourceFrame, rate: rate))
-                        .help("Playhead in the source (hours:minutes:seconds:frames)")
-                    Text("/ " + MediaFormatting.timecode(frame: editor.editBounds?.lastFrame ?? player.lastFrame, rate: rate))
+                        .accessibilityValue(MediaFormatting.timecode(frame: editedFrame, rate: rate))
+                        .help("Playhead in the edited clip (hours:minutes:seconds:frames)")
+                    Text("/ " + MediaFormatting.timecode(frame: layout?.lastFrame ?? 0, rate: rate))
                         .font(.system(.callout, design: .monospaced))
                         .foregroundStyle(.secondary)
-                        .help("Last frame")
+                        .help("Last frame of the edited clip")
                 }
-                if editor.activeTimeline != nil {
-                    Text("Edited " + MediaFormatting.timecode(frame: player.currentFrame, rate: rate)
-                        + " / " + MediaFormatting.timecode(frame: player.lastFrame, rate: rate))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .help("Position in the edited clip (kept ranges joined)")
-                }
+                Text(isEmpty ? "No sections" : "Source " + MediaFormatting.timecode(frame: sourceFrame, rate: rate))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Source timecode")
+                    .accessibilityValue(MediaFormatting.timecode(frame: sourceFrame, rate: rate))
+                    .help("The same frame in the original video")
             }
             .lineLimit(1)
             .fixedSize()
@@ -246,6 +251,19 @@ private struct TransportBar: View {
                     .help("Forward one frame (→); ⇧→ goes forward one second")
                 Button("Go to End", systemImage: "forward.end.fill") { player.goToEnd() }
                     .help("Go to end (End)")
+            }
+            .disabled(isEmpty)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .focusable(false)
+
+            HStack(spacing: 10) {
+                Button("Split at Playhead", systemImage: "scissors") { editor.splitAtPlayhead() }
+                    .help("Split at Playhead (⌘B)")
+                    .disabled(!editor.canSplitAtPlayhead)
+                Button("Delete Section", systemImage: "trash") { editor.deleteSelectedRange() }
+                    .help("Delete Section (⌫ Delete)")
+                    .disabled(!editor.canDeleteRange)
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)

@@ -1,8 +1,8 @@
 import SwiftUI
 import VidClipXCore
 
-/// Inspector sections for the edit (spec §7): master gain and meter, the keep-range list,
-/// and the selected range's gain and fades.
+/// Inspector sections for the edit (spec §7): master gain and meter, the section list, and the
+/// selected section's gain and fades.
 struct EditInspectorSections: View {
     let media: IngestedMedia
     @Environment(EditorModel.self) private var editor
@@ -11,6 +11,10 @@ struct EditInspectorSections: View {
         RangesSection()
         if let range = editor.selectedRange, let index = editor.edit.ranges.firstIndex(where: { $0.id == range.id }) {
             RangeDetailSection(range: range, number: index + 1, hasAudio: media.info.audio != nil)
+        } else if editor.selectedRangeIDs.count > 1 {
+            Section("\(editor.selectedRangeIDs.count) Sections Selected") {
+                Button("Delete Sections", systemImage: "trash", role: .destructive) { editor.deleteSelectedRange() }
+            }
         }
         if media.info.audio != nil {
             AudioSection()
@@ -25,43 +29,45 @@ private struct RangesSection: View {
         Section {
             HStack(spacing: 6) {
                 Button("Mark In", systemImage: "chevron.left.to.line") { editor.markInAtPlayhead() }
-                    .help("Set the in point at the playhead (I). With an out point, adds a range.")
+                    .help("Set the in point at the playhead (I). With an out point, cuts there and selects the section between.")
+                    .disabled(editor.edit.isEmpty)
                 Button("Mark Out", systemImage: "chevron.right.to.line") { editor.markOutAtPlayhead() }
-                    .help("Set the out point at the playhead (O). With an in point, adds a range.")
+                    .help("Set the out point at the playhead (O). With an in point, cuts there and selects the section between.")
+                    .disabled(editor.edit.isEmpty)
                 Button("Split", systemImage: "scissors") { editor.splitAtPlayhead() }
-                    .help("Split the range at the playhead (⌘B)")
+                    .help("Split at Playhead (⌘B)")
                     .disabled(!editor.canSplitAtPlayhead)
                 Button("Delete", systemImage: "trash") { editor.deleteSelectedRange() }
-                    .help("Delete the selected range (Delete)")
+                    .help("Delete Section (⌫ Delete)")
                     .disabled(!editor.canDeleteRange)
             }
             .labelStyle(.iconOnly)
             .controlSize(.small)
 
             if let markIn = editor.markIn {
-                MarkHint(text: "In at \(timecode(markIn)) — press O at the last frame to keep")
+                MarkHint(text: "In at \(timecode(markIn)) — press O at the section’s last frame")
             } else if let markOut = editor.markOut {
-                MarkHint(text: "Out at \(timecode(markOut)) — press I at the first frame to keep")
+                MarkHint(text: "Out at \(timecode(markOut)) — press I at the section’s first frame")
             }
 
             if editor.edit.ranges.isEmpty {
-                Text("Press I at the first frame to keep and O at the last. Each pair adds a range; Export joins them in order.")
+                Text("All sections deleted. Undo (⌘Z) to restore them.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(Array(editor.edit.ranges.enumerated()), id: \.element.id) { index, range in
-                    RangeRow(number: index + 1, range: range, isSelected: range.id == editor.selectedRangeID)
+                    RangeRow(number: index + 1, range: range, isSelected: editor.selectedRangeIDs.contains(range.id))
                         .contentShape(Rectangle())
                         .onTapGesture { editor.showRange(range.id) }
                         .contextMenu {
-                            Button("Delete Range", role: .destructive) { editor.deleteRange(id: range.id) }
+                            Button("Delete Section", role: .destructive) { editor.deleteRange(id: range.id) }
                         }
                 }
             }
         } header: {
             HStack {
-                Text("Keep-Ranges")
+                Text("Sections")
                 Spacer()
                 if let bounds = editor.editBounds, !editor.edit.isEmpty {
                     Text("Total " + MediaFormatting.timecode(frame: totalFrames(bounds), rate: bounds.grid.rate))
@@ -138,7 +144,7 @@ private struct RangeDetailSection: View {
     @Environment(EditorModel.self) private var editor
 
     var body: some View {
-        Section("Range \(number)") {
+        Section("Section \(number)") {
             if hasAudio {
                 GainControl(title: "Gain", gain: range.gain, floor: -40) { gain in
                     editor.setGain(gain, ofRange: range.id)
@@ -146,7 +152,7 @@ private struct RangeDetailSection: View {
                 FadeControl(title: "Fade in", edge: .start, range: range)
                 FadeControl(title: "Fade out", edge: .end, range: range)
             }
-            Button("Delete Range", systemImage: "trash", role: .destructive) { editor.deleteRange(id: range.id) }
+            Button("Delete Section", systemImage: "trash", role: .destructive) { editor.deleteRange(id: range.id) }
         }
     }
 }
@@ -175,7 +181,7 @@ private struct AudioSection: View {
                     .controlSize(.small)
                 }
             }
-            Text("Gain and fades apply in the Edited preview.")
+            Text("Gain and fades apply to playback and export.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -242,7 +248,7 @@ struct GainControl: View {
     }
 }
 
-/// A fade length: the Settings default, or this range's own length in milliseconds.
+/// A fade length: the Settings default, or this section's own length in milliseconds.
 struct FadeControl: View {
     let title: String
     let edge: EditModel.Edge
@@ -289,7 +295,7 @@ struct FadeControl: View {
             }
         }
         .help(effective < (override ?? editor.edit.defaultFade)
-            ? "Limited to \(Self.milliseconds(effective)) ms: a fade can use at most half the range."
+            ? "Limited to \(Self.milliseconds(effective)) ms: a fade can use at most half the section."
             : "")
     }
 

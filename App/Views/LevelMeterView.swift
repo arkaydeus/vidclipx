@@ -71,23 +71,18 @@ struct LevelMeterView: View {
     }
 }
 
-/// Above the picture: which preview is playing, and why the Edited preview fell back.
-struct PreviewModeBanner: View {
+/// Above the picture: why the edited clip fell back to the source, or that every section was
+/// deleted.
+struct PreviewStatusBanner: View {
     @Environment(EditorModel.self) private var editor
 
     var body: some View {
         Group {
             if let error = editor.editedPreviewError {
-                Label("Edited preview unavailable: \(error)", systemImage: "exclamationmark.triangle")
+                Label("Playing the source: the edited clip is unavailable. \(error)", systemImage: "exclamationmark.triangle")
                     .lineLimit(2)
-            } else if editor.previewMode == .edited {
-                if let timeline = editor.activeTimeline {
-                    let count = timeline.segments.count
-                    let length = MediaFormatting.timecode(frame: timeline.frameCount, rate: timeline.grid.rate)
-                    Label("Edited preview · \(count) \(count == 1 ? "range" : "ranges") · \(length)", systemImage: "scissors")
-                } else {
-                    Label("Building edited preview…", systemImage: "hourglass")
-                }
+            } else if editor.edit.isEmpty {
+                Label("All sections deleted. Undo (⌘Z) to restore them.", systemImage: "scissors")
             }
         }
         .font(.callout)
@@ -97,6 +92,6 @@ struct PreviewModeBanner: View {
         .padding(8)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
-        .opacity(editor.previewMode == .edited || editor.editedPreviewError != nil ? 1 : 0)
+        .opacity(editor.editedPreviewError != nil || editor.edit.isEmpty ? 1 : 0)
     }
 }

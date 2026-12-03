@@ -119,23 +119,39 @@ What was checked for each pin:
 - AVPlayer-based preview with frame-accurate seeking while paused and coalesced seeks
   while dragging.
 - Transport: play/pause (space), J/K/L shuttle (repeat to go faster), ←/→ to step one
-  frame, ⇧←/⇧→ to step one second, Home/End.
-- Timeline contents:
-  - a filmstrip of thumbnails (`AVAssetImageGenerator`, cached),
+  frame, ⇧←/⇧→ to step one second, Home/End, and **Scissors** (split at the playhead, ⌘B) and
+  **Delete** (delete the selected section, ⌫) buttons next to them. The timecode is the
+  playhead's position in the edited clip, with the source timecode of the same frame below it.
+- **Ripple timeline** (2026-12-03): the timeline shows the edited clip, the kept sections end to
+  end in source order with no gaps and a divider at each cut. Deleting a section closes the gap.
+  - a filmstrip of thumbnails (`AVAssetImageGenerator`, cached), tiled per section,
   - an audio waveform (peaks from `AVAssetReader`, cached to disk per source),
   - keyframe tick marks (from the ffprobe index),
-  - keep-ranges drawn as handles you can drag, which snap to frames,
-  - zoom (pinch, ⌘+/⌘−) and scroll.
-- Two preview modes: **Source**, which plays the whole file, and **Edited**, which plays
-  only the kept ranges with the audio adjustments, built from an `AVMutableComposition`
-  plus an `AVAudioMix`.
+  - the source caches mapped section by section into edited time (`EditedLayout`),
+  - sections as numbered bars; clicking a section selects and highlights it and moves the
+    playhead there; dragging a section edge trims it and snaps to frames,
+  - zoom (pinch, ⌘+/⌘−) and scroll over the edited clip's length,
+  - with every section deleted, an empty state that suggests Undo.
+- The player always plays the **edited clip**: the kept sections with the audio adjustments,
+  built from an `AVMutableComposition` plus an `AVAudioMix`. Playback, stepping, J/K/L and
+  Home/End move through the edited clip only. There is no Source/Edited toggle (2026-12-03).
 
 ### 4.5 Cutting
-- Mark **one or more keep-ranges**. Export joins them in timeline order into one file.
-- I sets the in point and O sets the out point; together they add a range. You can also
-  split at the playhead, delete a range, and drag range edges.
-- Ranges may not overlap, and the edit model normalizes them.
-- Undo/redo for every edit through `UndoManager`.
+- The edit is **one or more sections** (keep-ranges in source time). Export joins them in
+  source order into one file. The interface calls them sections (2026-12-03).
+- A newly opened video with no saved edit starts as **one section covering the whole video**,
+  so Export works straight away. A restored autosave or project keeps exactly what was saved,
+  including no sections at all.
+- **Scissors** (⌘B) splits the section under the playhead at the frame boundary there and
+  selects the right-hand part. **Delete** (the Delete or Forward Delete key while the editor has
+  focus, or the transport button) removes the selected section, or the one under the playhead.
+- **I/O mark a section**: I sets an in point and O an out point at the playhead. Once both are
+  set, the timeline is cut at both points and the section between them is selected, so Delete
+  removes it. Marks across a cut select every section between them. Escape clears the marks.
+- Dragging a section edge inward trims it; dragging it outward recovers deleted source frames,
+  up to the neighbouring section. Sections stay in source order and never overlap; the edit
+  model normalizes them.
+- Undo/redo for every edit through `UndoManager`; each split, delete, mark and drag is one step.
 
 ### 4.6 Audio
 - **Master gain**, from −∞ to +12 dB, with a level meter during playback.
@@ -235,8 +251,9 @@ This is the riskiest component. It gets its own milestone and test corpus.
 ## 7. UI outline
 
 - **Window:** a sidebar (Library: downloads and recent projects) next to the editor
-  (player, transport and timeline) and an inspector (range list, gains, fades).
-- **Toolbar:** a URL field + Download, Source/Edited toggle, and Export.
+  (player, transport and timeline) and an inspector (section list, gains, fades).
+- **Toolbar:** a URL field + Download, and Export. (The Source/Edited toggle was removed on
+  2026-12-03: the player always plays the edited clip.)
 - **Sheets:** Download (metadata + quality picker), Export (mode, codec, resolution,
   quality, destination), Tools (first-run install / status).
 - **Settings:** library folder, default quality, default export preset, fade length,
@@ -329,7 +346,7 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
 - **No default fades in Passthrough (2026-12-03):** a Passthrough export treats the edit's
   default fade length as 0. Explicit per-range fade overrides above 0 and non-zero master or
   range gains still count as adjustments: the audio is then encoded once to AAC with them
-  applied. H.264/HEVC re-encodes and the Edited preview keep the default fades. For copy-eligible
+  applied. H.264/HEVC re-encodes and editor playback keep the default fades. For copy-eligible
   audio, the Export sheet says "Audio is copied unchanged when packet timing allows. Passthrough
   skips default fades." It names the adjustments or incompatible codec when AAC is required
   up front.
@@ -345,6 +362,27 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
   re-encode rule, so default fades apply. The post-export fallback dialog stays for failures found
   only after encoding: validation failures (for example open-GOP sources) and segment or join
   errors.
+
+### Editing model (2026-12-03)
+- **Whole-video start:** opening a source with no autosave or project state creates one section
+  covering the whole source. This is the initial state, not an undo step. A restored autosave
+  or project keeps exactly what was saved, including an empty edit.
+- **Transport:** Scissors (split at playhead, ⌘B) and Delete (⌫) buttons sit next to the
+  play/rewind controls, with tooltips naming their shortcuts. Delete and Forward Delete delete
+  the selected section (or the one under the playhead) while the editor has focus; the URL field
+  keeps its normal text behaviour.
+- **Selection:** clicking a section on the timeline selects and highlights it.
+- **Ripple timeline and player:** the timeline shows only the kept sections, end to end in
+  source order; the player always plays the edited clip; the Source/Edited toggle is removed;
+  the transport also shows the source timecode of the current frame. Deleted material comes back
+  with Undo or by dragging a section edge outward, up to the neighbouring section. With no
+  sections left the timeline shows an empty state and Export is disabled.
+- **I/O:** I then O cut at both points and select the section between, as one undo step
+  ("Mark Section").
+- **Wording:** user-facing "range" became "section". Code names (`KeepRange`, `EditModel`)
+  stay as they were.
+- **Unchanged:** the `EditModel` JSON, the project and autosave schema, export, passthrough and
+  the audio rules. Export still reads the keep-ranges.
 
 ### Process
 - **Blocker policy:** if a technical wall is hit, ship the spec's fallback, record it in
