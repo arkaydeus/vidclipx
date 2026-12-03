@@ -3,5 +3,5 @@ xcuserdata/
 .swiftpm/
 .build/
 /build/
-# Generated from project.yml by XcodeGen (`make project`).
+# Generated from project.yml by XcodeGen (`mise run project`).
 /VidClipX.xcodeproj/

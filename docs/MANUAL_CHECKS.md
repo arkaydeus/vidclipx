@@ -5,7 +5,7 @@ automated tests (see SPEC §9 and §12). Run them before a release and after cha
 area they cover. Record anything that fails in an issue, or in
 [DECISIONS.md](DECISIONS.md) if a fallback is shipped.
 
-Start the app with `make run`. Tools must be ready (first-run Tools sheet).
+Start the app with `mise run run`. Tools must be ready (first-run Tools sheet).
 
 ## Automated live check (optional)
 
@@ -84,7 +84,7 @@ to check format selection, merge progress and audio extraction using local fixtu
 
 ## M2 — Ingest and preview
 
-Real-world files and interactive checks. `make test` and `make test-app` cover synthetic
+Real-world files and interactive checks. `mise run test` and `mise run test-app` cover synthetic
 H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftover `ffmpeg` processes.
 
 ### Opening files
@@ -135,7 +135,7 @@ H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftov
 
 ## M3 — Editing
 
-`make test` and `make test-app` cover normalization, undo, composition timing and the gain tap
+`mise run test` and `mise run test-app` cover normalization, undo, composition timing and the gain tap
 (including +12 dB boosts and fades rendered offline and metered in a real AVPlayer). These checks
 are about hearing and seeing the result. Use a file with speech or music, and headphones.
 
@@ -176,7 +176,7 @@ are about hearing and seeing the result. Use a file with speech or music, and he
 
 ## M4 — Export (re-encode)
 
-`make test` covers the ffmpeg arguments for every option and runs real H.264 and HEVC exports of
+`mise run test` covers the ffmpeg arguments for every option and runs real H.264 and HEVC exports of
 synthetic sources (frame order, gains, fades, durations, `avc1`/`hvc1` tags, VP9 and AV1 originals).
 These checks are about playback in real players. Use a downloaded video with speech or music.
 
@@ -216,7 +216,7 @@ These checks are about playback in real players. Use a downloaded video with spe
 
 ## M5 — Export (passthrough / smart render)
 
-`make test` runs the passthrough corpus: synthetic H.264 (Constrained Baseline, Main, High; MP4,
+`mise run test` runs the passthrough corpus: synthetic H.264 (Constrained Baseline, Main, High; MP4,
 MOV and MKV with Opus) and HEVC (Main, Main 10; MP4) sources whose frames carry their own number.
 It checks every frame on both sides of every cut, bit-exact copied frames, frame count, duration,
 `avc1`/`hvc1` tags and A/V sync, and decodes each output with AVFoundation as well as ffmpeg.
@@ -274,8 +274,8 @@ HEVC video from an iPhone.
 
 ## M6 — Projects, autosave and settings
 
-`make test` covers the project format (round trip, schema version, damaged files), finding a
-moved source and the autosave store. `make test-app` covers Save/Save As/Open, relinking, autosave
+`mise run test` covers the project format (round trip, schema version, damaged files), finding a
+moved source and the autosave store. `mise run test-app` covers Save/Save As/Open, relinking, autosave
 across a simulated relaunch, recent projects, the default export preset and the yt-dlp version
 override with a stand-in download server. The app tests also exercise the two Finder delivery
 handlers with a tool-readiness change and the empty editor's Open action with a stand-in picker.

@@ -19,8 +19,8 @@ appcast hosted on GitHub Releases.
 copies them into `SUFeedURL` and `SUPublicEDKey`. Sparkle requires an EdDSA-signed feed
 and verifies update archives before extracting them.
 
-Debug builds (`make build`, `make run`, `make test-app`) are ad-hoc signed and need none of
-the credentials below. Only `make release` needs them.
+Debug builds (`mise run build`, `mise run run`, `mise run test-app`) are ad-hoc signed and
+need none of the credentials below. Only `mise run release` needs them.
 
 ## One-time setup (per Mac)
 
@@ -32,38 +32,41 @@ the credentials below. Only `make release` needs them.
    app-specific password from account.apple.com):
    `xcrun notarytool store-credentials orkestrator-notary --apple-id <apple-id> --team-id QWD87G9T3P`
 3. **Sparkle EdDSA key** in the login keychain. Sparkle's tools are downloaded with the
-   package, so run `make build` once, then:
+   package, so run `mise run build` once, then:
 
    ```sh
    build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_keys -p
    ```
 
    It prints the public key; it must equal `SPARKLE_PUBLIC_ED_KEY` in `project.yml`
-   (`make release` checks this). If there is no key yet, run `generate_keys` without `-p`
+   (`mise run release` checks this). If there is no key yet, run `generate_keys` without `-p`
    to create one and put the printed public key in `project.yml`. Never commit the private
    key. To move it to another Mac, `generate_keys -x private-key-file` exports it and
    `generate_keys -f private-key-file` imports it; delete the file afterwards.
 
    **Do not lose the private key.** Installed copies use it to verify the appcast and update ZIPs.
    Keep an exported copy in a password manager.
-4. **GitHub CLI and Git credentials.** Check `gh auth status`. The publish script pushes
-   the tag over HTTPS. Run `gh auth setup-git` if Git does not already have credentials
-   for GitHub.
+4. **GitHub CLI and Git credentials.** `gh` is pinned in `mise.toml` (`mise install`).
+   Check `mise exec -- gh auth status`. If needed, sign in with `mise exec -- gh auth login`.
+   The publish script pushes the tag over HTTPS. Run `mise exec -- gh auth setup-git` if Git
+   does not already have credentials for GitHub. If you use the GitHub CLI credential helper,
+   rerun that setup command after changing the `gh` pin so Git uses the new executable path.
 
 ## Releasing a version
 
 1. **Bump the version** on `main` (or a release branch that you merge first):
 
    ```sh
-   make bump VERSION=0.2.0        # sets MARKETING_VERSION, increments CURRENT_PROJECT_VERSION
+   mise run bump 0.2.0            # sets MARKETING_VERSION, increments CURRENT_PROJECT_VERSION
    git commit -am "chore: release 0.2.0"
    git push
    ```
 
    Choose a new `MARKETING_VERSION` for every published release because it defines the
    Git tag (`v<version>`) and download URLs. Also increase `CURRENT_PROJECT_VERSION`
-   (`CFBundleVersion`), which Sparkle compares. Pass `BUILD=n` to set it explicitly
-   as an unpadded decimal integer.
+   (`CFBundleVersion`), which Sparkle compares. To set it explicitly, pass the build number
+   as the second argument, for example `mise run bump 0.2.0 10`. Use an unpadded decimal
+   integer greater than the current build number.
 
 2. **Optional release notes.**
    - `docs/release-notes/<version>.html` is embedded in the appcast and shown in Sparkle's
@@ -74,7 +77,7 @@ the credentials below. Only `make release` needs them.
 3. **Build the release:**
 
    ```sh
-   make release
+   mise run release
    ```
 
    Start from a clean checkout with the version bump and any release notes committed.
@@ -113,7 +116,7 @@ the credentials below. Only `make release` needs them.
 5. **Publish** (you run this; the build never does):
 
    ```sh
-   make publish
+   mise run publish
    ```
 
    Publish verifies the manifest and all three asset digests against the clean checkout
@@ -131,10 +134,12 @@ the credentials below. Only `make release` needs them.
 
 ## Release workflow tests
 
-After resolving the pinned Sparkle tools with `make build` or `make test-app`, run
-`/usr/bin/python3 scripts/tests/release-workflow.py -v`. The tests use a disposable
-signing key, local Git repositories, and simulated Apple and GitHub commands.
-`make test-app` covers the app's signed-feed policy, preference synchronization, and
+After resolving the pinned Sparkle tools with `mise run build` or `mise run test-app`, run
+`mise exec -- python scripts/tests/release-workflow.py -v` (the Python pinned in `mise.toml`).
+The tests use a disposable signing key, local Git repositories, and simulated Apple and GitHub
+commands. They also exercise the mise task arguments, publish confirmation, and the network
+test task's Swift invocation in disposable checkouts.
+`mise run test-app` covers the app's signed-feed policy, preference synchronization, and
 manual update actions using the Sparkle client and hosted SwiftUI buttons.
 
 ## In the app
@@ -148,7 +153,7 @@ manual update actions using the Sparkle client and hosted SwiftUI buttons.
 
 ## Changing things
 
-- **Sparkle version:** change `exactVersion` in `project.yml`, run `make build`, and check
+- **Sparkle version:** change `exactVersion` in `project.yml`, run `mise run build`, and check
   the [release notes](https://github.com/sparkle-project/Sparkle/releases).
 - **Feed URL** (for example a custom domain): change `SPARKLE_FEED_URL`. Copies already
   installed keep using the old URL, so keep serving an appcast there.
@@ -167,4 +172,4 @@ manual update actions using the Sparkle client and hosted SwiftUI buttons.
   `SUSignedFeedFailureExpirationInterval` if recovery from key loss is required.
 - **App icon:** the icon is a placeholder drawn by `scripts/make-icon.swift`. Replace
   `App/Resources/Assets.xcassets/AppIcon.appiconset` with designed artwork, or edit the
-  script and run `make icon`.
+  script and run `mise run icon`.
