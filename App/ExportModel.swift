@@ -7,7 +7,8 @@ import VidClipXCore
 ///
 /// One export runs at a time. It works on a snapshot of the open source and its edit, so the
 /// editor stays usable (and can even open another file) while ffmpeg runs. Progress shows in
-/// the toolbar; cancelling stops ffmpeg and removes the partial file.
+/// the toolbar; cancelling stops ffmpeg and removes the partial file. When a passthrough export
+/// can't be made accurately, the user is offered Snap to keyframes or a full re-encode (§6).
 @MainActor
 @Observable
 final class ExportModel {
@@ -32,6 +33,22 @@ final class ExportModel {
         var details: String?
     }
 
+    /// A passthrough export that needs a fallback: why, and the job to retry.
+    struct Fallback: Identifiable, Equatable {
+        let id = UUID()
+        let reason: String
+        let job: ExportEngine.Job
+        var triedSnap = false
+
+        /// Snapping moves at least one cut; when every cut is already on a keyframe it can't help.
+        var canSnap: Bool { !triedSnap && snappedEdit != job.edit }
+
+        var snappedEdit: EditModel { SmartRenderPlanner.snappedToKeyframes(job.edit, source: job.source) }
+
+        /// The full re-encode keeps the source's codec: HEVC for HEVC, H.264 otherwise.
+        var reencodeMode: ExportMode { job.source.info.video?.codec == "hevc" ? .hevc : .h264 }
+    }
+
     /// What the sheet describes: the open source, its edit and a title for the file name.
     struct Request: Equatable {
         var source: ExportSource
@@ -46,10 +63,17 @@ final class ExportModel {
     ) -> ExportEngine.Destination?
 
     private(set) var phase: Phase = .idle
-    /// The sheet's choices. They persist while the app runs and start at the default preset.
-    var options = ExportOptions.default
+    /// The sheet's choices. They persist while the app runs and start at the default preset
+    /// (Passthrough, or H.264 for sources that can't use it).
+    var options = ExportOptions.default {
+        didSet { if options.mode != oldValue.mode { preferredMode = options.mode } }
+    }
+    /// The last mode chosen, kept while a source that can't use it shows another.
+    private var preferredMode = ExportOptions.default.mode
     private(set) var request: Request?
     var failure: Failure?
+    /// Shown when a passthrough export can't be made accurately.
+    private(set) var fallback: Fallback?
 
     private let editor: EditorModel
     private let library: LibraryModel
@@ -74,8 +98,8 @@ final class ExportModel {
     /// Export with the managed ffmpeg, once tools are ready.
     static func managedRun(_ tools: ToolsModel) -> @MainActor () -> Run? {
         { [weak tools] in
-            guard let ffmpeg = tools?.paths?.ffmpeg else { return nil }
-            let engine = ExportEngine(ffmpeg: ffmpeg)
+            guard let paths = tools?.paths else { return nil }
+            let engine = ExportEngine(ffmpeg: paths.ffmpeg, ffprobe: paths.ffprobe)
             return { job, progress in try await engine.run(job, progress: progress) }
         }
     }
@@ -100,6 +124,9 @@ final class ExportModel {
     /// An open source with at least one keep-range, and no export already running.
     var canExport: Bool { editor.media != nil && !editor.edit.isEmpty && !isExporting && !isTerminating }
 
+    /// The running passthrough export is decoding its result to check it.
+    var isValidating: Bool { running?.progress.stage == .validating }
+
     var running: Running? {
         switch phase {
         case let .running(running), let .cancelling(running): running
@@ -117,8 +144,19 @@ final class ExportModel {
     func showSheet() {
         guard canExport, let media = editor.media else { return }
         let title = library.item(for: media.source)?.title ?? media.source.deletingPathExtension().lastPathComponent
-        request = Request(source: ExportSource(media: media), edit: editor.edit, title: title)
-        options = options.adjusted(for: media.info)
+        present(Request(source: ExportSource(media: media), edit: editor.edit, title: title))
+    }
+
+    /// Opens the sheet for `request` with the last chosen mode, or the default (H.264) when the
+    /// source can't use it. The choice is remembered for the next source that can.
+    func present(_ request: Request) {
+        let preferred = preferredMode
+        var adjusted = options
+        adjusted.mode = preferred
+        options = adjusted.adjusted(for: request.source.info)
+        preferredMode = preferred
+        fallback = nil
+        self.request = request
     }
 
     func dismissSheet() { request = nil }
@@ -150,14 +188,21 @@ final class ExportModel {
     // MARK: Running
 
     func start(_ job: ExportEngine.Job) {
+        start(job, snappedEdit: nil)
+    }
+
+    private func start(_ originalJob: ExportEngine.Job, snappedEdit: EditModel?) {
         guard !isExporting, !isTerminating else { return }
+        fallback = nil
         guard let run = makeRun() else {
             failure = Failure(message: "VidClipX needs its managed ffmpeg to export. Install it in Settings → Tools.")
             return
         }
         failure = nil
+        var job = originalJob
+        if let snappedEdit { job.edit = snappedEdit }
         phase = .running(Running(destination: job.destination, progress: .starting))
-        task = Task { await perform(run, job) }
+        task = Task { await perform(run, job, originalJob: originalJob, triedSnap: snappedEdit != nil) }
     }
 
     /// SIGTERM, then SIGKILL after the grace period; back to idle once the partial file is gone.
@@ -166,6 +211,23 @@ final class ExportModel {
         phase = .cancelling(running)
         task?.cancel()
     }
+
+    // MARK: Passthrough fallbacks
+
+    /// Exports again with every cut moved to a keyframe, so the whole clip is copied losslessly.
+    func snapToKeyframes(_ fallback: Fallback) {
+        guard fallback.canSnap else { return }
+        start(fallback.job, snappedEdit: fallback.snappedEdit)
+    }
+
+    /// Exports again as a full re-encode (the H.264 or HEVC preset) to the same destination.
+    func fullReencode(_ fallback: Fallback) {
+        var job = fallback.job
+        job.options = ExportOptions(mode: fallback.reencodeMode, container: job.options.container)
+        start(job)
+    }
+
+    func dismissFallback() { fallback = nil }
 
     func revealInFinder() {
         if let finishedURL { reveal(finishedURL) }
@@ -176,7 +238,7 @@ final class ExportModel {
         if case .finished = phase { phase = .idle }
     }
 
-    private func perform(_ run: Run, _ job: ExportEngine.Job) async {
+    private func perform(_ run: Run, _ job: ExportEngine.Job, originalJob: ExportEngine.Job, triedSnap: Bool) async {
         let (updates, continuation) = AsyncStream.makeStream(of: ExportProgress.self, bufferingPolicy: .bufferingNewest(1))
         async let observing: Void = observe(updates)
         let outcome: Result<URL, any Error>
@@ -193,6 +255,9 @@ final class ExportModel {
             phase = isTerminating ? .idle : .finished(url)
         case .failure(is CancellationError):
             phase = .idle
+        case let .failure(ExportError.passthroughNeedsFallback(reason)):
+            phase = .idle
+            if !isTerminating { fallback = Fallback(reason: reason, job: originalJob, triedSnap: triedSnap) }
         case let .failure(error):
             phase = .idle
             if !isTerminating { failure = Self.failure(for: error) }
@@ -219,6 +284,7 @@ final class ExportModel {
     func beginTermination() {
         isTerminating = true
         request = nil
+        fallback = nil
         cancel()
         task?.cancel()
     }

@@ -183,9 +183,10 @@ These checks are about playback in real players. Use a downloaded video with spe
 ### Export sheet
 - [ ] With no range, the toolbar's Export button and File → Export… (⌘E) are disabled. Add a range:
       both enable.
-- [ ] Open the sheet. Format is H.264, Resolution is "Source (W×H)", Quality is Constant quality 65,
-      Frame rate is Source, Container is MP4. Passthrough is greyed out with a reason under it
-      ("available in a later update" for H.264/HEVC, "needs H.264 or HEVC video" for VP9/AV1).
+- [ ] Open the sheet on a VP9 or AV1 source. Format is H.264, Resolution is "Source (W×H)", Quality is
+      Constant quality 65, Frame rate is Source, Container is MP4. Passthrough is greyed out with
+      "needs H.264 or HEVC video" under it. (Since M5, H.264/HEVC sources default to Passthrough;
+      choose H.264 to check the re-encode options.)
 - [ ] On a 1080p source, 1440p and 2160p are disabled; on a 30 fps source, 50 and 60 fps are disabled.
 - [ ] Click Export…: the save panel opens in `<library>/Exports` (created if it didn't exist) with
       "<title> (clip).mp4". Switch Container to MOV first: the name ends in `.mov`.
@@ -212,3 +213,46 @@ These checks are about playback in real players. Use a downloaded video with spe
 - [ ] Export from a VP9 or AV1 download (one that used a preview proxy) at 1080p: the picture is
       sharper than the proxy preview, because export reads the original.
 - [ ] Export a portrait (phone) video at 720p: the result is 720 wide and upright.
+
+## M5 — Export (passthrough / smart render)
+
+`make test` runs the passthrough corpus: synthetic H.264 (Constrained Baseline, Main, High; MP4,
+MOV and MKV with Opus) and HEVC (Main, Main 10; MP4) sources whose frames carry their own number.
+It checks every frame on both sides of every cut, bit-exact copied frames, frame count, duration,
+`avc1`/`hvc1` tags and A/V sync, and decodes each output with AVFoundation as well as ffmpeg.
+These checks are about real sources and real players. Use an H.264 YouTube download (1080p) and an
+HEVC video from an iPhone.
+
+### Export sheet
+- [ ] On an H.264 or HEVC source, the sheet opens with Passthrough selected. Resolution, Quality and
+      Frame rate are hidden; the note says the video is copied and only frames near cuts re-encoded.
+- [ ] With a range that has gains or fades, the note says the audio is encoded to AAC; set the range
+      and default fades to 0 ms and gains to 0 dB, and it says audio is copied when packet timing
+      allows it. For a video-only source, the note omits audio.
+- [ ] Open a VP9 or AV1 source: Passthrough is disabled with its reason and H.264 is selected. Open the
+      H.264 source again: Passthrough is selected again.
+
+### Running a passthrough export
+- [ ] Export 3–4 ranges of a long (10+ minute) H.264 video with cuts away from keyframes. It finishes
+      much faster than an H.264 re-encode of the same ranges, the toolbar shows "Checking…" near the
+      end, and Reveal in Finder shows the file.
+- [ ] Cancel a passthrough export of a long video halfway: no file and no hidden `.vidclipx-partial`
+      directory remains in the Exports folder (`ls -a`).
+- [ ] Export the iPhone HEVC video with cuts away from keyframes: a dialog explains that Apple players
+      can't play HEVC that mixes copied and re-encoded video, and offers Snap to Keyframes, Full
+      Re-encode (HEVC) and Cancel. Snap to Keyframes exports a slightly longer clip; Full Re-encode
+      exports the exact cuts as HEVC.
+
+### Playback of passthrough outputs
+- [ ] The H.264 passthrough MP4 plays in QuickTime Player, Safari and Chrome without a glitch, freeze
+      or green frame at any cut, and the picture at each cut matches the Edited preview frame for frame
+      (step with ←/→ in QuickTime around each join).
+- [ ] The same export as MOV plays in QuickTime Player.
+- [ ] The re-encoded frames next to each cut look the same as the copied ones (no visible quality jump).
+- [ ] With no gains or fades, the sound stays in sync at the start and end of every range (watch
+      lips at the last range), and Get Info shows the source's audio codec (AAC).
+- [ ] The snapped HEVC export plays in QuickTime Player and Safari, starting and ending on keyframes.
+- [ ] For a portrait source with display rotation, the snapped export stays portrait. An H.264
+      export with cuts away from keyframes also stays portrait at every join.
+- [ ] Scrubbing the passthrough MP4 in Safari before it has fully loaded works (faststart).
+

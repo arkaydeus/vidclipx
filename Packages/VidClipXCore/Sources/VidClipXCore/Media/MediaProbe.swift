@@ -10,6 +10,9 @@ public struct MediaProbe: Sendable, Hashable, Codable {
         public var codecName: String?
         public var codecTagString: String?
         public var profile: String?
+        /// The codec level as ffprobe reports it: `level_idc` for H.264 (`40` is 4.0),
+        /// 30 × the level for HEVC (`120` is 4.0).
+        public var level: Int?
         public var width: Int?
         public var height: Int?
         public var pixelFormat: String?
@@ -42,7 +45,7 @@ public struct MediaProbe: Sendable, Hashable, Codable {
         }
 
         enum CodingKeys: String, CodingKey {
-            case index, id, profile, width, height, duration, channels, disposition
+            case index, id, profile, level, width, height, duration, channels, disposition
             case codecType = "codec_type"
             case codecName = "codec_name"
             case codecTagString = "codec_tag_string"

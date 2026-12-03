@@ -20,6 +20,19 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
         } detail: {
             EditorView()
+                .alert(
+                    "Passthrough can’t export this clip accurately",
+                    isPresented: Binding(get: { export.fallback != nil }, set: { if !$0 { export.dismissFallback() } }),
+                    presenting: export.fallback
+                ) { fallback in
+                    if fallback.canSnap {
+                        Button("Snap to Keyframes") { export.snapToKeyframes(fallback) }
+                    }
+                    Button("Full Re-encode (\(fallback.reencodeMode.title))") { export.fullReencode(fallback) }
+                    Button("Cancel", role: .cancel) { export.dismissFallback() }
+                } message: { fallback in
+                    Text(fallbackMessage(fallback))
+                }
                 .navigationTitle(editor.sourceURL?.lastPathComponent ?? "VidClipX")
                 .inspector(isPresented: $showsInspector) {
                     InspectorView()
@@ -102,6 +115,17 @@ struct MainWindowView: View {
     private func syncLibrarySelection(to source: URL?) {
         let id = source.flatMap { library.item(for: $0)?.id }
         if library.selection != id { library.selection = id }
+    }
+
+    private func fallbackMessage(_ fallback: ExportModel.Fallback) -> String {
+        var options: [String] = []
+        if fallback.canSnap {
+            options.append("Snap to Keyframes moves each cut to the nearest keyframe outside it and copies the video losslessly.")
+        } else if !fallback.triedSnap {
+            options.append("Every cut is already on a keyframe, so snapping can’t help.")
+        }
+        options.append("Full Re-encode uses your original cut points and the Mac’s hardware encoder.")
+        return ([fallback.reason] + options).joined(separator: "\n\n")
     }
 
     private func submit() {

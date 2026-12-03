@@ -295,7 +295,8 @@ encoders as the spec intended. The choices below were made during the build.
 ### App
 - The toolbar has an Export button (and File → Export…, ⌘E) once a source has at least one range.
   The sheet offers Format (H.264, HEVC, Passthrough), Resolution, Quality, Frame rate and Container.
-  **Passthrough is listed but disabled with a reason** until M5: "Passthrough (smart render) is
+  **Passthrough is listed but disabled with a reason** until M5 (superseded in M5: Passthrough is
+  now available for H.264/HEVC sources and is their default): "Passthrough (smart render) is
   available in a later update" for H.264/HEVC sources, and "Passthrough needs H.264 or HEVC video.
   This source is VP9." for others. So the default preset in M4 is H.264, Source resolution, constant
   quality, MP4, rather than the Passthrough default in SPEC §12, which M5 brings in.
@@ -311,3 +312,134 @@ encoders as the spec intended. The choices below were made during the build.
   Failures show an alert with ffmpeg's error output.
 - Exports go to `<library>/Exports`, a subfolder, so they don't appear in the Library sidebar, which
   scans only the top level.
+
+## M5 — Export, passthrough / smart render (2026-12-03)
+
+Passthrough follows SPEC §6. Two blocker-policy fallbacks were shipped; both are listed first.
+
+### Blocker-policy fallbacks shipped
+- **HEVC with cuts away from keyframes.** An HEVC export can't mix copied video with video
+  re-encoded at the cuts. The `hvc1` tag that Apple players require keeps parameter sets
+  (VPS/SPS/PPS) only in the sample description: ffmpeg's MP4/MOV muxer strips the in-band copies
+  for `hvc1`, and Apple's decoder ignores them anyway. AVAssetReader stops with "Cannot Decode" at
+  the first copied frame, even when the copied segments keep their own parameter sets in-band. The
+  `hev1` tag keeps them, but AVFoundation doesn't play `hev1` at all. VideoToolbox can't be told to
+  emit the source's parameter sets or different IDs. So an HEVC passthrough whose plan has both
+  copied and re-encoded segments stops before encoding and shows the fallback dialog: **Snap to
+  Keyframes** or **Full Re-encode (HEVC)**. HEVC exports whose cuts are all on keyframes (or end at
+  the end of the file) are copied losslessly and pass the corpus, Main and Main 10.
+- **Profiles VideoToolbox can't encode.** Re-encoded cuts must match the source, and VideoToolbox
+  encodes H.264 only in Baseline, Main, High and Extended profiles with 8-bit 4:2:0, and HEVC in
+  Main (4:2:0) and Main 10 (4:2:0). Other sources (H.264 High 10, High 4:2:2, High 4:4:4, 4:2:2/4:4:4
+  pixel formats, HEVC Range Extensions) get the same dialog when a cut needs re-encoding. Cuts on
+  keyframes still copy losslessly.
+- **Open-GOP sources** (for example x265's default `open-gop=1`) aren't a blocker for the corpus, but
+  they fail validation: a copied run of GOPs loses the leading pictures that belong to the next
+  keyframe. Validation reports the missing frames and shows the dialog. Snapping hits the same
+  problem, so a full re-encode is the reliable choice for such sources.
+
+### Corpus results
+Synthetic CFR sources (`testsrc2` with the frame number drawn as a 10-bit pattern, 440 Hz sine),
+four ranges each: head + copied GOP + tail, a range with no keyframe, a range starting on a keyframe,
+and a range running to the end of the file. All checks run in `make test`
+(`SmartRenderIntegrationTests`).
+
+| Source | Result |
+| --- | --- |
+| H.264 Constrained Baseline, 24 fps, GOP 12, MP4 + AAC | Passes: frames at every cut, copied frames bit-exact, 1 frame duration, frame count, `avc1`, A/V sync, AVFoundation decode; audio copied |
+| H.264 Main, 25 fps, GOP 10, 2 B-frames, MP4 + AAC | Passes as above; with −6 dB and fades the audio is encoded once to AAC |
+| H.264 High, 29.97 fps, GOP 15, 3 B-frames, BT.709, MP4 + AAC | Passes as above; keyframe-aligned ranges into MOV copy losslessly |
+| H.264 High, 24 fps, GOP 12, MKV + Opus | Passes; Opus is encoded to AAC |
+| HEVC Main, 24 fps, GOP 12 (closed), MP4 + AAC | Cuts off keyframes: fallback dialog (above). Snapped: passes, all frames bit-exact, `hvc1`, AVFoundation decode |
+| HEVC Main 10, 24 fps, GOP 12 (closed), MP4 + AAC | Same as HEVC Main; output stays `yuv420p10le` |
+| HEVC Main, open GOP | Validation fails (frames lost) and the fallback is offered |
+
+### Segment planning
+- `SmartRenderPlanner` works on the source's raw presentation timestamps (the keyframe index from
+  M2) and maps them to the edit timeline with the same packet map M4 uses. Per range `[first, limit)`:
+  `K1` is the first keyframe at or after `first`, `Kn` the last keyframe at or before `limit`. The
+  head `[first, K1)` and tail `[Kn, limit)` are re-encoded and `[K1, Kn)` copied.
+- The end of the stream counts as a keyframe boundary, as does a range end that falls exactly on a
+  keyframe: nothing after it depends on the frames before it, so there is no tail. This is the
+  end-of-range counterpart of "no head when `a` is a keyframe".
+- A range with no keyframe is re-encoded whole. A range with exactly one keyframe and no later
+  boundary has nothing to copy; its head and tail are one re-encoded segment.
+
+### Re-encoded cuts
+- VideoToolbox (`h264_videotoolbox`/`hevc_videotoolbox`) with the source's profile, its level (H.264;
+  the next level VideoToolbox offers when it has no exact match, for example 3.0 for a High 1.3
+  source), the source's pixel format (`yuv420p` or `p010le`), its colour primaries, transfer, matrix and
+  range when ffprobe reports them (set on the frames with `setparams`, because this ffmpeg takes the
+  encoder's colour tags from the frames and ignores `-color_primaries` and the like), no scaling, and the source's own frame timestamps
+  (`-fps_mode passthrough`). Autorotation is disabled to keep the cuts in the same coded orientation
+  as the copied frames. Constant quality 80 keeps the re-encoded frames close to the copied ones.
+- The cuts are encoded without B-frames. Their decode timestamps are moved back by the copied
+  segments' decode delay (`setts=dts=DTS-…`), measured from the first packet of each copied
+  MPEG-TS segment. Decode timestamps then keep increasing across every join. Measuring the copies,
+  rather than the source, also works for Matroska, which reports no decode timestamp after a seek.
+
+### Copying and joining
+- Copied segments are read with `-copyts` and a `noise` bitstream filter that drops every packet
+  presented outside `[K1, Kn)` and every packet decoded after the keyframe at `Kn` (its decode
+  timestamp comes from ffprobe at that keyframe). Thresholds sit half a timebase tick before each
+  timestamp, so floating-point packet times can't land on them.
+- Every segment is an MPEG-TS file, so each carries its parameter sets in-band from
+  `h264_mp4toannexb`/`hevc_mp4toannexb` or the encoder. An ffconcat list gives each file its exact
+  length, and the concat demuxer joins them with `-c copy` into MP4 (with `+faststart`) or MOV,
+  tagged `avc1` or `hvc1`. ffprobe reads the original track's display matrix before rendering, and
+  the remux restores its rotation on the joined video track. The source input supplies global
+  metadata, and chapters are dropped as in M4.
+- For H.264 with `avc1`, the MP4 muxer keeps the in-band SPS/PPS. Apple's decoder honours them, so
+  the copied middle decodes with its own parameter sets. The corpus checks this with AVAssetReader.
+
+### Audio
+- Copied (spec §12) when no gain or fade applies (master and range gains at 0 dB and every effective
+  fade 0 ms) and the codec is AAC, ALAC, MP3, AC-3 or E-AC-3. With the default 20 ms fades the audio
+  is therefore encoded unless the fades are set to 0.
+- Copying uses whole packets. ffprobe lists the packets around each range. Each range starts at the
+  packet nearest its start and takes packets until one more would overshoot the joined video by
+  more than half a packet. The joins therefore stay within half a packet (10.7 ms for 48 kHz AAC)
+  of the video, with no drift across ranges. Each range's packets are copied into a QuickTime file
+  (which keeps the stream's timebase and takes every copyable codec), and those files are joined by
+  a second ffconcat list.
+- If any range isn't covered by contiguous packets, the audio is encoded instead. That happens
+  when it starts late, has a gap, or ends early anywhere except at the end of the source's audio,
+  where up to two packets of shortfall are accepted because encoders often end the audio a few
+  milliseconds before the video.
+- Otherwise the audio is encoded once to AAC over the joined timeline by the M4 planner without
+  video: the same gains, linear fades, silence padding and `aac_at` bitrates.
+
+### Validation and fallbacks
+- Every passthrough output is decoded with `ffprobe -count_frames` before publication. It must
+  decode without errors, with exactly the planned number of frames (or within one frame of the
+  duration when the source has no frame index). Its video duration must be within one frame of the
+  edit, and it must keep the source codec with the `avc1`/`hvc1` tag, source dimensions and exact
+  display matrix. Transforms that cannot be restored by setting rotation alone, such as a mirrored
+  matrix, fail validation and offer Full Re-encode. Its audio must start and end with the video,
+  within one frame (encoded audio) or two audio packets (copied audio).
+- A failed check, a blocker found while planning, or a segment or join failure throws
+  `passthroughNeedsFallback` with the reason and available tool diagnostics. Cancellation and
+  destination or filesystem errors follow their usual handling. The staged
+  file is removed and the app shows "Passthrough can't export this clip accurately" with the reason
+  and three choices.
+  - **Snap to Keyframes** widens each range to the keyframe at or before its start and the keyframe
+    at or after its end (or the end of the video), merging ranges that come to overlap. It retries
+    passthrough, which then copies everything. It only changes the export; the editor's ranges stay
+    as they are. The button is hidden when every cut is already on a keyframe.
+  - **Full Re-encode** retries the same destination with the M4 preset in the source's codec
+    (HEVC for HEVC, H.264 otherwise), the original cut points and the selected container.
+  - **Cancel**.
+- Progress: copying, audio, re-encoding and joining fill the bar to 90%, weighted by media length
+  (copies count 5%, audio copies 2%, the AAC encode 10%, the join 5%). The toolbar then shows
+  "Checking…" while ffprobe decodes the result. Intermediate files live in a `work` folder inside
+  the export's private staging directory. It is removed with the staging directory, including by
+  the abandoned-export cleanup.
+
+### App
+- The default preset is Passthrough for H.264/HEVC sources and H.264 otherwise (SPEC §12). The sheet
+  remembers the last mode chosen. A VP9 source shows H.264 without forgetting a Passthrough
+  preference, and the next H.264 source opens with Passthrough again.
+- With Passthrough selected, the sheet hides Resolution, Quality and Frame rate, which only apply to
+  re-encodes. Its note gives the AAC or conditional audio-copy behaviour and omits audio for
+  video-only sources.
+

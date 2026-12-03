@@ -38,10 +38,13 @@ In the editor, I and O mark keep-ranges. Ranges can be split (⌘B), deleted and
 timeline, with master and per-range gain and edge fades. Every edit can be undone. The toolbar's
 Source/Edited toggle previews the whole file or only the kept ranges joined.
 
-Export (toolbar, or File → Export…, ⌘E) joins the kept ranges into one H.264 or HEVC file with
-the Mac's hardware encoder, with the gains and fades applied. It always reads the original file
-(never the preview proxy) and saves to `<library>/Exports` by default. Passthrough (smart render)
-is listed but arrives in a later update.
+Export (toolbar, or File → Export…, ⌘E) joins the kept ranges into one file and always reads the
+original (never the preview proxy), saving to `<library>/Exports` by default. For H.264 and HEVC
+sources the default is Passthrough (smart render): the video between keyframes is copied and only
+the frames near each cut are re-encoded, and every result is checked with ffprobe before it is
+saved; if it can't be made accurately, the app offers Snap to keyframes or a full re-encode. The
+H.264 and HEVC modes re-encode everything with the Mac's hardware encoder, with the gains and
+fades applied.
 
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.

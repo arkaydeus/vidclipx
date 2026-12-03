@@ -1,7 +1,7 @@
 import Foundation
 
 /// What an export produces (spec §4.7). H.264 and HEVC re-encode with VideoToolbox;
-/// passthrough (smart render) arrives in M5 and is listed so the Export sheet can show it.
+/// passthrough (smart render) copies the source's video and re-encodes only near the cuts (§6).
 public enum ExportMode: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
     case h264
     case hevc
@@ -33,7 +33,7 @@ public enum ExportMode: String, Sendable, Hashable, Codable, CaseIterable, Ident
                     "Passthrough needs H.264 or HEVC video. This source is \(ExportMode.displayName(ofCodec: video.codec))."
                 )
             }
-            return .unavailable("Passthrough (smart render) is available in a later update.")
+            return .available
         }
     }
 
@@ -186,8 +186,9 @@ public enum ExportContainer: String, Sendable, Hashable, Codable, CaseIterable, 
     var muxer: String { rawValue }
 }
 
-/// The Export sheet's choices. The default preset is H.264 at the source resolution and frame
-/// rate, constant quality, in an MP4 (spec §12; Passthrough becomes the default in M5).
+/// The Export sheet's choices. The default preset is Passthrough (smart render) in an MP4; for
+/// sources that can't use it, an H.264 re-encode at the source resolution and frame rate with
+/// constant quality (spec §12). Resolution, quality and frame rate apply only to re-encodes.
 public struct ExportOptions: Sendable, Hashable, Codable {
     public var mode: ExportMode
     public var resolution: ExportResolution
@@ -196,7 +197,7 @@ public struct ExportOptions: Sendable, Hashable, Codable {
     public var container: ExportContainer
 
     public init(
-        mode: ExportMode = .h264, resolution: ExportResolution = .source, quality: ExportQuality = .default,
+        mode: ExportMode = .passthrough, resolution: ExportResolution = .source, quality: ExportQuality = .default,
         frameRate: ExportFrameRate = .source, container: ExportContainer = .mp4
     ) {
         self.mode = mode
@@ -208,8 +209,8 @@ public struct ExportOptions: Sendable, Hashable, Codable {
 
     public static let `default` = ExportOptions()
 
-    /// The options with anything `info` can't use replaced by the default: an unavailable mode,
-    /// a resolution or frame rate above the source's.
+    /// The options with anything `info` can't use replaced by the default: an unavailable mode
+    /// (H.264 instead), a resolution or frame rate above the source's.
     public func adjusted(for info: MediaInfo) -> ExportOptions {
         var options = self
         if !mode.availability(for: info).isAvailable { options.mode = .h264 }

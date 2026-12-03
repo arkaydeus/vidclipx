@@ -10,17 +10,29 @@ public struct ExportProgress: Sendable, Hashable {
     /// Seconds of encoding left at the current speed.
     public var secondsRemaining: Double?
 
-    public init(fraction: Double? = nil, speed: Double? = nil, secondsRemaining: Double? = nil) {
+    /// What the export is doing.
+    public var stage: Stage
+
+    public enum Stage: Sendable, Hashable {
+        /// Encoding, copying and joining.
+        case exporting
+        /// Decoding the passthrough result with ffprobe to check it.
+        case validating
+    }
+
+    public init(fraction: Double? = nil, speed: Double? = nil, secondsRemaining: Double? = nil, stage: Stage = .exporting) {
         self.fraction = fraction
         self.speed = speed
         self.secondsRemaining = secondsRemaining
+        self.stage = stage
     }
 
     public static let starting = ExportProgress()
 }
 
-/// Runs exports (spec §4.7, §5): plans the ffmpeg arguments, runs the managed ffmpeg, reports
-/// progress from `-progress pipe:1`, and publishes the result.
+/// Runs exports (spec §4.7, §5, §6): plans the ffmpeg arguments, runs the managed ffmpeg, reports
+/// progress from `-progress pipe:1`, and publishes the result. Passthrough exports run several
+/// ffmpeg steps and are checked with ffprobe before publication.
 ///
 /// ffmpeg writes into a private staging directory beside the destination. Publication starts
 /// after ffmpeg succeeds. Cancelling the task stops ffmpeg (SIGTERM, then SIGKILL) and removes
@@ -57,13 +69,23 @@ public struct ExportEngine: Sendable {
     }
 
     public var ffmpeg: URL
+    /// Passthrough needs ffprobe to plan and validate; re-encode exports don't use it.
+    public var ffprobe: URL?
 
-    public init(ffmpeg: URL) {
+    public init(ffmpeg: URL, ffprobe: URL? = nil) {
         self.ffmpeg = ffmpeg
+        self.ffprobe = ffprobe
     }
 
     /// Exports `job` and returns the published file (the destination).
     public func run(_ job: Job, progress: @escaping @Sendable (ExportProgress) -> Void = { _ in }) async throws -> URL {
+        try await run(job, stagingCreated: nil, progress: progress)
+    }
+
+    func run(
+        _ job: Job, stagingCreated: (@Sendable (URL) async throws -> Void)?,
+        progress: @escaping @Sendable (ExportProgress) -> Void = { _ in }
+    ) async throws -> URL {
         try Task.checkCancellation()
         let destination = job.destination
         try Self.checkSource(job)
@@ -86,15 +108,32 @@ public struct ExportEngine: Sendable {
             throw ExportError.cannotCreateFolder(path: directory.path, reason: error.localizedDescription)
         }
 
+        do {
+            try await stagingCreated?(directory)
+        } catch {
+            _ = rmdir(directory.path)
+            throw error
+        }
         let lock = Self.lockDirectory(directory)
         guard lock >= 0 else { throw Self.saveError(destination) }
+        let work = directory.appending(path: Self.workFolder, directoryHint: .isDirectory)
         defer {
             _ = unlink(staging.path)
+            try? FileManager.default.removeItem(at: work)
             _ = rmdir(directory.path)
             close(lock)
         }
-        let plan = try ExportPlanner.plan(source: job.source, edit: job.edit, options: job.options, output: staging)
-        try await encode(plan, progress: progress)
+        if job.options.mode == .passthrough {
+            try await runPassthrough(job, output: staging, work: work, progress: progress)
+        } else {
+            let plan = try ExportPlanner.plan(source: job.source, edit: job.edit, options: job.options, output: staging)
+            progress(.starting)
+            try await runFFmpeg(plan.arguments, duration: plan.duration) { fraction, speed in
+                var remaining: Double?
+                if let speed, speed > 0 { remaining = max(0, plan.duration.seconds * (1 - fraction)) / speed }
+                progress(ExportProgress(fraction: min(0.99, fraction), speed: speed, secondsRemaining: remaining))
+            }
+        }
         try Task.checkCancellation()
         try Self.checkSource(job)
         try Self.publish(staging, for: job)
@@ -112,6 +151,8 @@ public struct ExportEngine: Sendable {
     private static let stagingPrefix = ".vidclipx-"
     private static let stagingSuffix = ".vidclipx-partial"
     private static let stagingFile = "output"
+    /// Passthrough's intermediate segments, beside the staged output.
+    private static let workFolder = "work"
 
     private static func lockDirectory(_ directory: URL) -> Int32 {
         let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -128,23 +169,34 @@ public struct ExportEngine: Sendable {
         return descriptor
     }
 
-    private static func removeAbandonedExports(in folder: URL) {
+    static func removeAbandonedExports(in folder: URL, lockDirectory: (URL) -> Int32 = Self.lockDirectory) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
         for name in names where name.hasPrefix(stagingPrefix) && name.hasSuffix(stagingSuffix) {
             let token = name.dropFirst(stagingPrefix.count).dropLast(stagingSuffix.count)
             guard UUID(uuidString: String(token)) != nil else { continue }
             let directory = folder.appending(path: name, directoryHint: .isDirectory)
+            // No files exist until the creator has the lock. Skip fresh empty directories
+            // before flock so cleanup cannot contend with their initial lock attempt.
+            var metadata = stat()
+            guard lstat(directory.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFDIR,
+                  cleanupEligible(directory, metadata: metadata) else { continue }
             let lock = lockDirectory(directory)
             guard lock >= 0 else { continue }
+            defer { close(lock) }
+            guard fstat(lock, &metadata) == 0, cleanupEligible(directory, metadata: metadata) else { continue }
             // Only the encoder output is disposable. A displaced destination, if any,
             // stays in the directory for recovery.
-            let removedOutput = unlink(directory.appending(path: stagingFile).path) == 0
-            var metadata = stat()
-            let oldEnough = fstat(lock, &metadata) == 0 && time(nil) - metadata.st_mtimespec.tv_sec > 60
-            // Fresh empty directories may be waiting for their initial lock.
-            if removedOutput || oldEnough { _ = rmdir(directory.path) }
-            close(lock)
+            _ = unlink(directory.appending(path: stagingFile).path)
+            try? FileManager.default.removeItem(at: directory.appending(path: workFolder, directoryHint: .isDirectory))
+            _ = rmdir(directory.path)
         }
+    }
+
+    private static func cleanupEligible(_ directory: URL, metadata: stat) -> Bool {
+        if time(nil) - metadata.st_mtimespec.tv_sec > 60 { return true }
+        var entry = stat()
+        return lstat(directory.appending(path: stagingFile).path, &entry) == 0
+            || lstat(directory.appending(path: workFolder).path, &entry) == 0
     }
 
     private static func checkSource(_ job: Job) throws {
@@ -162,34 +214,45 @@ public struct ExportEngine: Sendable {
         }
     }
 
-    private func encode(_ plan: ExportPlan, progress: @escaping @Sendable (ExportProgress) -> Void) async throws {
+    /// Runs ffmpeg with `-progress pipe:1`, reporting the fraction of `duration` done (at most
+    /// every half percent) and the speed. Waits for ffmpeg to exit, also when cancelled.
+    func runFFmpeg(
+        _ arguments: [String], duration: RationalTime, passthroughFailure: String? = nil, progress: (Double, Double?) -> Void
+    ) async throws {
         var parser = FFmpegProgress()
         var reported = -1.0
-        progress(.starting)
         do {
-            // Waits for ffmpeg to exit (also when cancelled) before returning or throwing.
-            try await MediaIngestor.run(Command(ffmpeg, plan.arguments)) { line in
+            try await MediaIngestor.run(Command(ffmpeg, arguments)) { line in
                 // Each report ends with `progress=continue` (or `end`), after its time and speed.
                 parser.feed(line)
                 guard line.hasPrefix("progress="), !parser.isFinished,
-                      let fraction = parser.fraction(of: plan.duration) else { return }
-                // The final step (publishing) reports 1.
-                let shown = min(0.99, fraction)
-                guard shown - reported >= 0.005 else { return }
-                reported = shown
-                var remaining: Double?
-                if let speed = parser.speed, let encoded = parser.outTimeMicroseconds {
-                    remaining = max(0, plan.duration.seconds - Double(encoded) / 1_000_000) / speed
-                }
-                progress(ExportProgress(fraction: shown, speed: parser.speed, secondsRemaining: remaining))
+                      let fraction = parser.fraction(of: duration) else { return }
+                guard fraction - reported >= 0.005 else { return }
+                reported = fraction
+                progress(fraction, parser.speed)
             }
         } catch let error as ProcessRunnerError {
+            try Task.checkCancellation()
             switch error {
             case let .nonZeroExit(_, tail), let .killedBySignal(_, tail):
-                throw ExportError.ffmpegFailed(tail.joined(separator: "\n"))
+                let diagnostics = tail.joined(separator: "\n")
+                if let passthroughFailure, !Self.hasFileSystemError(tail) {
+                    throw ExportError.passthroughNeedsFallback("\(passthroughFailure)\n\n\(error.description)")
+                }
+                throw ExportError.ffmpegFailed(diagnostics)
             default:
                 throw ExportError.ffmpegFailed(error.description)
             }
+        }
+    }
+
+    private static func hasFileSystemError(_ diagnostics: [String]) -> Bool {
+        // ffmpeg reports POSIX file I/O errors in stderr alongside codec and muxer errors.
+        let fileErrors = [EACCES, EPERM, ENOSPC, EDQUOT, EROFS, EIO, EFBIG, EMFILE, ENFILE, ENOENT, ENOTDIR, EISDIR]
+            .map { String(cString: strerror($0)) }
+        return diagnostics.contains { line in
+            let message = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return fileErrors.contains { message.hasSuffix($0) }
         }
     }
 
