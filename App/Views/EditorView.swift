@@ -80,13 +80,14 @@ enum TransportCommand: Equatable {
 /// The editor area: empty state, ingest progress, a failure, or the player, transport and timeline.
 struct EditorView: View {
     @Environment(EditorModel.self) private var editor
+    @Environment(ProjectModel.self) private var projects
     @FocusState private var isFocused: Bool
 
     var body: some View {
         Group {
             switch editor.state {
             case .empty:
-                EmptyEditorView { editor.showOpenPanel() }
+                EmptyEditorView(projects: projects)
             case let .opening(opening):
                 IngestProgressView(opening: opening) { editor.cancelOpening() }
             case let .failed(failure):
@@ -298,14 +299,18 @@ private struct TransportBar: View {
     }
 }
 
-private struct EmptyEditorView: View {
+struct EmptyEditorView: View {
     let open: () -> Void
+
+    init(projects: ProjectModel) {
+        open = projects.showOpenPanel
+    }
 
     var body: some View {
         ContentUnavailableView {
-            Label("No Video Open", systemImage: "film")
+            Label("Nothing Open", systemImage: "film")
         } description: {
-            Text("Open a video with File → Open (⌘O), drop one on the window, or pick a download in the Library. Paste a URL above to download one.")
+            Text("Open a media file or project, drop it on the window, or choose one from the Library. Paste a URL above to download a video.")
         } actions: {
             Button("Open…", action: open)
         }

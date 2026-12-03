@@ -3,7 +3,7 @@ import VidClipXCore
 
 struct SettingsView: View {
     enum Tab: String {
-        case downloads, editing, tools, updates
+        case downloads, editing, export, tools, updates
     }
 
     /// Lets other windows open Settings on a particular tab (e.g. the yt-dlp update hint).
@@ -18,6 +18,9 @@ struct SettingsView: View {
             EditingSettingsView()
                 .tabItem { Label("Editing", systemImage: "scissors") }
                 .tag(Tab.editing)
+            ExportSettingsView()
+                .tabItem { Label("Export", systemImage: "square.and.arrow.up") }
+                .tag(Tab.export)
             ToolsSettingsView()
                 .tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }
                 .tag(Tab.tools)
@@ -108,6 +111,42 @@ private struct EditingSettingsView: View {
     }
 }
 
+private struct ExportSettingsView: View {
+    @Environment(ExportSettingsModel.self) private var settings
+
+    var body: some View {
+        @Bindable var settings = settings
+
+        Form {
+            Picker("Default format", selection: $settings.defaultMode) {
+                ForEach(ExportMode.allCases) { mode in
+                    Text(ExportSettingsModel.title(of: mode)).tag(mode)
+                }
+            }
+            Picker("Container", selection: $settings.defaultContainer) {
+                ForEach(ExportContainer.allCases) { container in
+                    Text(container.title).tag(container)
+                }
+            }
+            if !settings.isDefault {
+                LabeledContent("") {
+                    Button("Use Default") { settings.useDefault() }
+                }
+            }
+            Text("""
+                The Export sheet starts with this preset for a source you haven’t exported before. \
+                Passthrough copies H.264 and HEVC video and re-encodes only near the cuts; other \
+                sources use H.264. Re-encodes start at the source’s resolution and frame rate with \
+                constant quality. Each source remembers the choices you make in its Export sheet.
+                """)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20)
+    }
+}
+
 private struct ToolsSettingsView: View {
     @Environment(ToolsModel.self) private var tools
 
@@ -123,6 +162,10 @@ private struct ToolsSettingsView: View {
                     if row.id != tools.rows.last?.id { Divider() }
                 }
             }
+
+            Divider()
+            YtDlpVersionView()
+            Divider()
 
             HStack {
                 Button("Show Folder") { tools.revealToolsFolder() }
@@ -142,5 +185,79 @@ private struct ToolsSettingsView: View {
         }
         .padding(20)
         .task { await tools.refresh() }
+    }
+}
+
+/// Settings → Tools: use another yt-dlp release (spec §3), checked against that release's
+/// `SHA2-256SUMS`, or go back to the bundled pin.
+private struct YtDlpVersionView: View {
+    @Environment(ToolsModel.self) private var tools
+    @State private var version = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("yt-dlp version").font(.headline)
+            Text(summary)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("Version", text: $version, prompt: Text("e.g. \(tools.bundledYtDlp?.version ?? "2026.11.23")"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 180)
+                    .onSubmit(install)
+                Button("Install", action: install)
+                    .disabled(!tools.canManageTools || version.trimmingCharacters(in: .whitespaces).isEmpty)
+                Spacer()
+                if tools.customYtDlp != nil {
+                    Button("Restore Default") {
+                        Task { await tools.restoreDefaultYtDlp() }
+                    }
+                    .disabled(!tools.canManageTools)
+                    .help("Use the bundled yt-dlp \(tools.bundledYtDlp?.version ?? "") again")
+                }
+            }
+            switch tools.customVersionState {
+            case .idle:
+                EmptyView()
+            case let .resolving(version):
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking yt-dlp \(version)’s SHA2-256SUMS…").foregroundStyle(.secondary)
+                }
+                .font(.callout)
+            case let .failed(message):
+                Label(message, systemImage: "xmark.octagon.fill")
+                    .foregroundStyle(.red)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("""
+                Sites like YouTube change often and can break older yt-dlp releases. Enter a release \
+                from github.com/yt-dlp/yt-dlp/releases. Its download is checked against the release’s \
+                SHA2-256SUMS before it’s used for downloads.
+                """)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var summary: String {
+        let bundled = tools.bundledYtDlp?.version ?? "unknown"
+        if let custom = tools.customYtDlp {
+            return "Using yt-dlp \(custom.version) instead of the bundled \(bundled)."
+        }
+        return "Using the bundled yt-dlp \(bundled)."
+    }
+
+    private func install() {
+        let requested = version
+        guard !requested.trimmingCharacters(in: .whitespaces).isEmpty, tools.canManageTools else { return }
+        Task {
+            await tools.installCustomYtDlp(version: requested)
+            if tools.customVersionState == .idle { version = "" }
+        }
     }
 }

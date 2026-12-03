@@ -4,19 +4,23 @@ import Observation
 import UniformTypeIdentifiers
 import VidClipXCore
 
-/// File → Open Recent. Paths persist in user defaults, newest first.
+/// File → Open Recent (media files) and the Library's recent projects. Paths persist in user
+/// defaults, newest first.
 @MainActor
 @Observable
 final class RecentFilesModel {
     static let defaultsKey = "RecentFiles"
+    static let projectsKey = "RecentProjects"
     static let limit = 10
 
     private(set) var urls: [URL]
     private let defaults: UserDefaults
+    private let key: String
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, key: String = RecentFilesModel.defaultsKey) {
         self.defaults = defaults
-        urls = (defaults.stringArray(forKey: Self.defaultsKey) ?? []).map { URL(filePath: $0) }
+        self.key = key
+        urls = (defaults.stringArray(forKey: key) ?? []).map { URL(filePath: $0) }
     }
 
     func note(_ url: URL) {
@@ -39,8 +43,23 @@ final class RecentFilesModel {
     }
 
     private func save() {
-        defaults.set(urls.map(\.path), forKey: Self.defaultsKey)
+        defaults.set(urls.map(\.path), forKey: key)
     }
+}
+
+/// Restores and autosaves the edit of each source (spec §4.8, §12): the project model.
+@MainActor
+protocol EditorSessionDelegate: AnyObject {
+    /// The open source is about to be replaced or closed; save anything pending for it.
+    func editorCanReplaceSource(_ editor: EditorModel) -> Bool
+    /// Checks that a project still describes the candidate before replacing the current session.
+    func editor(_ editor: EditorModel, validate project: ProjectModel.OpenRequest, for media: IngestedMedia) throws
+    /// The saved edit for a source that just opened, or nil to start a new edit.
+    func editor(_ editor: EditorModel, restoredEditFor media: IngestedMedia, project: ProjectModel.OpenRequest?) -> EditModel?
+    /// A source finished opening, with its restored (or new) edit in place.
+    func editorDidOpenSource(_ editor: EditorModel)
+    /// The edit changed.
+    func editorEditDidChange(_ editor: EditorModel)
 }
 
 /// The editor's open source (spec §4.2–4.4). One source is open at a time: opening another
@@ -64,6 +83,12 @@ final class EditorModel {
     struct Failure: Equatable {
         var url: URL
         var message: String
+    }
+
+    private struct OpenRequest: Equatable {
+        let source: URL
+        var project: ProjectModel.OpenRequest?
+        var recoversPlayback = false
     }
 
     enum ZoomAction: Equatable {
@@ -132,11 +157,15 @@ final class EditorModel {
 
     let player: PlayerController
     let recents: RecentFilesModel
+    /// Restores saved edits when a source opens and autosaves changes.
+    @ObservationIgnored weak var session: (any EditorSessionDelegate)?
     private let makeIngest: @MainActor () -> Ingest?
     private let loadWaveform: @Sendable (IngestedMedia) async throws -> WaveformPeaks?
     private var task: Task<Void, Never>?
     private var auxiliaryTask: Task<Void, Never>?
     private var openID: UUID?
+    private var openingRequest: OpenRequest?
+    private var failedRequest: OpenRequest?
     private var auxiliaryID: UUID?
     private var isTerminating = false
 
@@ -166,7 +195,7 @@ final class EditorModel {
     /// Ingest with the managed ffmpeg/ffprobe, once tools are ready.
     static func managedIngest(_ tools: ToolsModel) -> @MainActor () -> Ingest? {
         { [weak tools] in
-            guard let paths = tools?.paths else { return nil }
+            guard let paths = tools?.mediaPaths else { return nil }
             let ingestor = MediaIngestor(ffmpeg: paths.ffmpeg, ffprobe: paths.ffprobe)
             return { url, progress in try await ingestor.ingest(url, progress: progress) }
         }
@@ -202,19 +231,31 @@ final class EditorModel {
 
     /// An unchanged ready source or an active open for the same file only needs focus.
     func open(_ url: URL) {
+        open(OpenRequest(source: URL(filePath: Self.canonicalPath(url))))
+    }
+
+    func openProjectSource(_ url: URL, project: ProjectModel.OpenRequest) {
+        open(OpenRequest(source: URL(filePath: Self.canonicalPath(url)), project: project))
+    }
+
+    private func open(_ request: OpenRequest) {
         guard !isTerminating else { return }
-        let path = Self.canonicalPath(url)
-        let source = URL(filePath: path)
-        if case let .opening(opening) = state, !opening.isCancelling, opening.url == source {
+        let source = request.source
+        if case let .opening(opening) = state, !opening.isCancelling, openingRequest == request {
             requestFocus()
             return
         }
-        if let media, media.source.path == path, (try? SourceFingerprint.of(source)) == media.record.fingerprint {
+        if request.project == nil, let media, media.source == source,
+           (try? SourceFingerprint.of(source)) == media.record.fingerprint {
+            dismissReplacementFailure()
             requestFocus()
             return
         }
 
+        guard session?.editorCanReplaceSource(self) != false else { return }
         replacementFailure = nil
+        failedRequest = nil
+        openingRequest = request
         if case .ready = state {
             retainedState = state
         } else if case .failed = state, playbackRecovery != nil {
@@ -226,6 +267,8 @@ final class EditorModel {
         previousAuxiliary?.cancel()
         let ingest = makeIngest()
         guard ingest != nil || previous != nil || previousAuxiliary != nil else {
+            openingRequest = nil
+            failedRequest = request
             finishOpening(failure: Self.missingTools(for: source))
             return
         }
@@ -253,7 +296,7 @@ final class EditorModel {
             do {
                 let media = try await ingest(source) { continuation.yield($0) }
                 let builder = EditedPreviewBuilder(asset: AVURLAsset(url: media.previewURL))
-                if retainedState != nil {
+                if retainedState != nil || request.project?.updatesSource == true {
                     _ = try await builder.sourceTracks()
                     try await Self.prepareReplacement(builder.asset)
                 } else {
@@ -272,14 +315,26 @@ final class EditorModel {
             }
             switch outcome {
             case let .success((media, builder)):
+                if let project = request.project {
+                    do {
+                        try session?.editor(self, validate: project, for: media)
+                    } catch {
+                        failedRequest = request
+                        finishOpening(failure: Failure(url: source, message: error.localizedDescription))
+                        return
+                    }
+                }
                 retainedState = nil
-                let recovery = playbackRecovery.flatMap { $0.source == source ? $0.frame : nil }
+                let recovery = request.recoversPlayback
+                    ? playbackRecovery.flatMap { $0.source == source ? $0.frame : nil }
+                    : nil
                 playbackRecovery = nil
                 clearPreview(preservingEdit: recovery != nil)
-                show(media, builder: builder, recoveringAt: recovery)
+                show(media, builder: builder, recoveringAt: recovery, project: request.project)
             case .failure(is CancellationError):
                 finishOpening()
             case let .failure(error):
+                failedRequest = request
                 finishOpening(failure: Failure(url: source, message: error.localizedDescription))
             }
         }
@@ -295,17 +350,22 @@ final class EditorModel {
 
     /// Opens the failed file again.
     func retry() {
-        if let replacementFailure {
-            open(replacementFailure.url)
+        if let failedRequest {
+            open(failedRequest)
         } else if case let .failed(failure) = state {
-            open(failure.url)
+            open(OpenRequest(source: failure.url, recoversPlayback: playbackRecovery?.source == failure.url))
         }
     }
 
-    func dismissReplacementFailure() { replacementFailure = nil }
+    func dismissReplacementFailure() {
+        if replacementFailure != nil { failedRequest = nil }
+        replacementFailure = nil
+    }
 
     func close() {
+        guard session?.editorCanReplaceSource(self) != false else { return }
         task?.cancel()
+        failedRequest = nil
         retainedState = nil
         replacementFailure = nil
         playbackRecovery = nil
@@ -466,6 +526,7 @@ final class EditorModel {
         if case .opening = state {
             retainedState = failed
         } else {
+            dismissReplacementFailure()
             state = failed
         }
     }
@@ -475,9 +536,16 @@ final class EditorModel {
         return media
     }
 
-    private func show(_ media: IngestedMedia, builder: EditedPreviewBuilder, recoveringAt frame: Int64?) {
+    private func show(
+        _ media: IngestedMedia, builder: EditedPreviewBuilder, recoveringAt frame: Int64?, project: ProjectModel.OpenRequest?
+    ) {
         state = .ready(media)
         prepareEditing(for: media, builder: builder, preservingEdit: frame != nil)
+        // A playback recovery keeps the edit in memory; otherwise restore the saved one.
+        if frame == nil, let editBounds, let restored = session?.editor(self, restoredEditFor: media, project: project) {
+            edit = restored.normalized(in: editBounds)
+        }
+        if frame == nil { session?.editorDidOpenSource(self) }
         loadSourcePreview(startFrame: frame, rate: 0) { [weak self] in self?.recents.note(media.source) }
         timelineContent = TimelineContent(media: media, lastFrame: player.lastFrame)
         thumbnails = ThumbnailProvider(media: media)
@@ -506,6 +574,7 @@ final class EditorModel {
     private func finish(_ id: UUID) {
         guard openID == id else { return }
         openID = nil
+        openingRequest = nil
         task = nil
     }
 

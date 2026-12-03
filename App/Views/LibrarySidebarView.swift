@@ -1,12 +1,14 @@
+import AppKit
 import SwiftUI
 import VidClipXCore
 
-/// Library sidebar: the running download (if any), then every download in the library folder.
-/// Selecting a download opens it in the editor.
+/// Library sidebar: the running download (if any), recent projects, then every download in the
+/// library folder. Selecting a download or clicking a project opens it in the editor.
 struct LibrarySidebarView: View {
     @Environment(LibraryModel.self) private var library
     @Environment(DownloadModel.self) private var downloads
     @Environment(EditorModel.self) private var editor
+    @Environment(ProjectModel.self) private var projects
 
     var body: some View {
         List(selection: Binding(get: { library.selection }, set: { selection in
@@ -21,6 +23,22 @@ struct LibrarySidebarView: View {
                         canCancel: downloads.canCancelDownload, queuedURL: downloads.queuedURL
                     ) { downloads.cancelDownload() }
                     .selectionDisabled()
+                }
+            }
+            if !projects.recents.urls.isEmpty {
+                Section("Recent Projects") {
+                    ForEach(projects.recents.urls, id: \.self) { url in
+                        ProjectRow(url: url, isOpen: projects.documentURL.map(EditorModel.canonicalPath) == EditorModel.canonicalPath(url)) {
+                            projects.openRecentProject(url)
+                        }
+                        .selectionDisabled()
+                        .contextMenu {
+                            Button("Open") { projects.openRecentProject(url) }
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                            Divider()
+                            Button("Remove from Recent Projects") { projects.recents.remove(url) }
+                        }
+                    }
                 }
             }
             Section("Library") {
@@ -38,7 +56,7 @@ struct LibrarySidebarView: View {
         }
         .listStyle(.sidebar)
         .overlay {
-            if library.items.isEmpty && downloads.activeDownload == nil {
+            if library.items.isEmpty && downloads.activeDownload == nil && projects.recents.urls.isEmpty {
                 ContentUnavailableView(
                     "No Downloads Yet", systemImage: "square.and.arrow.down",
                     description: Text("Videos you download appear here.")
@@ -56,6 +74,43 @@ struct LibrarySidebarView: View {
             .padding(10)
         }
     }
+}
+
+/// A recent `.vidclipx` project: its name and folder. Clicking opens it.
+private struct ProjectRow: View {
+    let url: URL
+    let isOpen: Bool
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text")
+                    .font(.title3)
+                    .foregroundStyle(isOpen ? Color.accentColor : .secondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(url.deletingPathExtension().lastPathComponent)
+                        .fontWeight(isOpen ? .semibold : .regular)
+                        .lineLimit(1)
+                    Text(url.deletingLastPathComponent().path(percentEncoded: false).abbreviatingWithTildeInPath)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(url.path(percentEncoded: false))
+        .accessibilityHint("Opens the project")
+    }
+}
+
+private extension String {
+    var abbreviatingWithTildeInPath: String { (self as NSString).abbreviatingWithTildeInPath }
 }
 
 private struct LibraryRow: View {

@@ -12,5 +12,42 @@
 	<true/>
 	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
+	<!-- VidClipX projects (.vidclipx, spec §4.8): an exported JSON-based type that Finder opens
+	     in VidClipX. The app isn't document-based; the app delegate opens them. -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.arktech.vidclipx.project</string>
+			<key>UTTypeDescription</key>
+			<string>VidClipX Project</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>vidclipx</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>VidClipX Project</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.arktech.vidclipx.project</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

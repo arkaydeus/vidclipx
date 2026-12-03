@@ -1,16 +1,27 @@
 import SwiftUI
 
-/// File → Open / Open Recent / Export, the View menu's timeline zoom and the Clip menu (spec §4.5).
-/// Edit → Undo/Redo come from the window's undo manager, which the editor records its edits on.
+/// File → Open / Open Recent / Save / Save As / Export, the View menu's timeline zoom and the
+/// Clip menu (spec §4.5, §4.8). Edit → Undo/Redo come from the window's undo manager, which the
+/// editor records its edits on.
 struct VidClipXCommands: Commands {
     let editor: EditorModel
     let export: ExportModel
+    let projects: ProjectModel
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("Open…") { editor.showOpenPanel() }
+            Button("Open…") { projects.showOpenPanel() }
                 .keyboardShortcut("o")
-            OpenRecentMenu(editor: editor, recents: editor.recents)
+            OpenRecentMenu(editor: editor, recents: editor.recents, projects: projects, recentProjects: projects.recents)
+        }
+        // After Close (⌘W), which the save group also holds.
+        CommandGroup(after: .saveItem) {
+            Button("Save") { projects.save() }
+                .keyboardShortcut("s")
+                .disabled(!projects.canSave)
+            Button("Save As…") { projects.saveAs() }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(!projects.canSave)
             Divider()
             Button("Export…") { export.showSheet() }
                 .keyboardShortcut("e")
@@ -59,18 +70,35 @@ struct VidClipXCommands: Commands {
     }
 }
 
+/// Recent projects, then recent media files.
 private struct OpenRecentMenu: View {
     let editor: EditorModel
     let recents: RecentFilesModel
+    let projects: ProjectModel
+    let recentProjects: RecentFilesModel
 
     var body: some View {
         Menu("Open Recent") {
-            ForEach(recents.urls, id: \.self) { url in
-                Button(url.lastPathComponent) { editor.openRecent(url) }
+            if !recentProjects.urls.isEmpty {
+                Section("Projects") {
+                    ForEach(recentProjects.urls, id: \.self) { url in
+                        Button(url.deletingPathExtension().lastPathComponent) { projects.openRecentProject(url) }
+                    }
+                }
             }
-            if !recents.urls.isEmpty { Divider() }
-            Button("Clear Menu") { recents.clear() }
-                .disabled(recents.urls.isEmpty)
+            if !recents.urls.isEmpty {
+                Section("Files") {
+                    ForEach(recents.urls, id: \.self) { url in
+                        Button(url.lastPathComponent) { editor.openRecent(url) }
+                    }
+                }
+            }
+            if !recents.urls.isEmpty || !recentProjects.urls.isEmpty { Divider() }
+            Button("Clear Menu") {
+                recents.clear()
+                recentProjects.clear()
+            }
+            .disabled(recents.urls.isEmpty && recentProjects.urls.isEmpty)
         }
     }
 }
