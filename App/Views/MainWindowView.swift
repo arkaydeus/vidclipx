@@ -2,12 +2,15 @@ import AppKit
 import SwiftUI
 import VidClipXCore
 
-/// The main window once tools are ready: Library sidebar, detail, URL field in the toolbar.
+/// The main window once tools are ready: Library sidebar, the editor (player, transport and
+/// timeline), the inspector, and the URL field in the toolbar.
 struct MainWindowView: View {
     @Environment(DownloadModel.self) private var downloads
     @Environment(LibraryModel.self) private var library
+    @Environment(EditorModel.self) private var editor
     @State private var urlText = ""
     @State private var isDropTargeted = false
+    @AppStorage("ShowsInspector") private var showsInspector = true
 
     var body: some View {
         @Bindable var library = library
@@ -17,15 +20,20 @@ struct MainWindowView: View {
             LibrarySidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
         } detail: {
-            if let item = library.selectedItem {
-                LibraryVideoDetailView(item: item)
-            } else {
-                EditorPlaceholderView()
-            }
+            EditorView()
+                .navigationTitle(editor.sourceURL?.lastPathComponent ?? "VidClipX")
+                .inspector(isPresented: $showsInspector) {
+                    InspectorView()
+                        .inspectorColumnWidth(min: 220, ideal: 260, max: 360)
+                }
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 URLField(text: $urlText) { submit() }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Inspector", systemImage: "sidebar.trailing") { showsInspector.toggle() }
+                    .help(showsInspector ? "Hide the inspector" : "Show the inspector")
             }
         }
         .overlay {
@@ -37,6 +45,8 @@ struct MainWindowView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
+            // A file opens in the editor; a web link starts a download.
+            if editor.openDroppedFile(in: urls) { return true }
             guard let url = urls.lazy.compactMap({ DownloadURL.parse($0.absoluteString) }).first else { return false }
             downloads.request(url)
             return true
@@ -60,10 +70,21 @@ struct MainWindowView: View {
         } message: { conflict in
             Text("“\(conflict.currentTitle)” is still downloading. VidClipX downloads one video at a time. Cancel it and start the new one, or wait and start the new one when it finishes?")
         }
+        .onChange(of: library.selection) { _, selection in
+            library.openSelection(selection, in: editor)
+        }
+        .onChange(of: editor.sourceURL) { _, source in syncLibrarySelection(to: source) }
+        .onChange(of: library.items) { _, _ in syncLibrarySelection(to: editor.sourceURL) }
         .task(id: library.folder) { await library.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await library.refresh() }
         }
+    }
+
+    /// Highlights the open file in the Library, or nothing when it isn't a download.
+    private func syncLibrarySelection(to source: URL?) {
+        let id = source.flatMap { library.item(for: $0)?.id }
+        if library.selection != id { library.selection = id }
     }
 
     private func submit() {
@@ -86,17 +107,6 @@ private struct URLField: View {
                 .labelStyle(.titleAndIcon)
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .help("Fetch the video’s details and choose a quality")
-        }
-    }
-}
-
-/// Shown when nothing is selected, until the editor arrives in M2.
-struct EditorPlaceholderView: View {
-    var body: some View {
-        ContentUnavailableView {
-            Label("No Video Open", systemImage: "film")
-        } description: {
-            Text("Paste a video URL above, or drop a link on the window, to download it into your library.")
         }
     }
 }

@@ -138,7 +138,11 @@ public enum DownloadURL {
             guard trimmed.split(separator: "/").first?.contains(".") == true else { return nil }
             trimmed = "https://" + trimmed
         }
-        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+        return absoluteWebURL(trimmed)
+    }
+
+    static func absoluteWebURL(_ text: String) -> URL? {
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host(), !host.isEmpty else { return nil }
         return url
     }

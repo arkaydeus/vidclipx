@@ -313,6 +313,19 @@ import Testing
 }
 
 @Suite struct LibraryScannerTests {
+    @Test func onlyAbsoluteWebLinksBecomeOriginalPageDestinations() throws {
+        let directory = try TemporaryDirectory()
+        let links = ["file:///tmp/video.mov", "vidclipx://open", "example.com", "https://example.com/video", "HTTP://example.com/video"]
+        for (index, link) in links.enumerated() {
+            try Data().write(to: directory.url.appending(path: "\(index).mp4"))
+            let sidecar = try JSONEncoder().encode(["webpage_url": link])
+            try sidecar.write(to: directory.url.appending(path: "\(index).info.json"))
+        }
+        let items = LibraryScanner.scan(directory.url)
+        #expect(items.count == links.count)
+        #expect(Set(items.compactMap { $0.webpageURL?.absoluteString }) == Set(links.suffix(2)))
+    }
+
     @Test func listsMediaWithSidecarsNewestFirst() throws {
         let directory = try TemporaryDirectory()
         let fm = FileManager.default

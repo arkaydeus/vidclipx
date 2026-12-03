@@ -47,7 +47,8 @@ final class DownloadSettingsModel {
     }
 }
 
-/// The Library sidebar: downloads found by scanning the library folder.
+/// The Library sidebar: downloads found by scanning the library folder. Selecting one opens it
+/// in the editor.
 @MainActor
 @Observable
 final class LibraryModel {
@@ -80,6 +81,16 @@ final class LibraryModel {
         guard current == generation, folder == self.folder else { return }
         items = scanned
         if let selection, !scanned.contains(where: { $0.id == selection }) { self.selection = nil }
+    }
+
+    func openSelection(_ id: LibraryVideo.ID?, in editor: EditorModel) {
+        if let item = items.first(where: { $0.id == id }) { editor.open(item.mediaURL) }
+    }
+
+    /// The library item for a file, comparing resolved paths.
+    func item(for file: URL) -> LibraryVideo? {
+        let path = EditorModel.canonicalPath(file)
+        return items.first { EditorModel.canonicalPath($0.mediaURL) == path }
     }
 
     /// Selects the item for a file in the library (paths may differ by symlinks, e.g. /private).

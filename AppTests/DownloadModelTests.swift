@@ -39,8 +39,10 @@ import VidClipXCore
         #expect(fixture.model.sheet == nil)
     }
 
-    @Test func completedDownloadAppearsSelectedInTheLibrary() async throws {
+    @Test func completedDownloadAppearsSelectedInTheLibraryAndOpensInTheEditor() async throws {
         let fixture = try Fixture(mode: "success")
+        let editor = try EditorFixture()
+        fixture.model.openFinishedDownloads(in: editor.model)
         fixture.model.request(videoURL)
         _ = try await fixture.choice()
         fixture.model.startDownload()
@@ -52,6 +54,8 @@ import VidClipXCore
         #expect(fixture.library.items.first?.duration == 212.5)
         #expect(fixture.library.selectedItem?.mediaURL.lastPathComponent == "Synthetic Test Clip [abc123XYZ_-].mp4")
         #expect(!((try fixture.recordedArguments()).contains("--paths")))
+        try await #require(editor.eventually { editor.model.isReady })
+        #expect(editor.model.media?.source.path == fixture.library.selectedItem?.mediaURL.resolvingSymlinksInPath().path)
     }
 
     @Test func failureShowsVerbatimStderrWithUpdateHint() async throws {
@@ -148,6 +152,27 @@ import VidClipXCore
         #expect(fixture.model.phase == .fetchingMetadata(third))
         await waitingFetch.release()
         try await #require(fixture.eventually { fixture.isChoosing(third) })
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func quittingDuringFinalRefreshSuppressesSelectionAndAutoOpen() async throws {
+        let refresh = TestGate()
+        let fixture = try Fixture(mode: "success", scan: { folder in
+            await refresh.pause()
+            return LibraryScanner.scan(folder)
+        })
+        var opened: URL?
+        fixture.model.onFinished = { opened = $0 }
+        fixture.model.request(videoURL)
+        _ = try await fixture.choice()
+        fixture.model.startDownload()
+        await refresh.waitUntilPaused()
+        fixture.model.beginTermination()
+        await refresh.release()
+        await fixture.model.finishForTermination()
+        #expect(fixture.model.phase == .idle)
+        #expect(fixture.library.selectedItem == nil)
+        #expect(opened == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))

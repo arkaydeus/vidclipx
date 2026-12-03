@@ -310,7 +310,8 @@ Decisions taken during the build itself are logged in [docs/DECISIONS.md](DECISI
 - **Library sidebar:** lists downloads by scanning the library folder (with their info JSON and
   thumbnail). Recent projects in the sidebar arrive in M6.
 - Opening a downloaded file in the editor arrives in M2; in M1, selecting a library item shows
-  its details and Show in Finder.
+  its details and Show in Finder. (Built in M2: selecting a library item opens it in the editor,
+  and its details are in the inspector; see [DECISIONS.md](DECISIONS.md).)
 
 ### Export
 - **Destination:** a save panel each time, prefilled with `<title> (clip).mp4` in
