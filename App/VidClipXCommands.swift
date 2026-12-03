@@ -36,8 +36,8 @@ struct VidClipXCommands: Commands {
             Button("Split at Playhead") { editor.splitAtPlayhead() }
                 .keyboardShortcut("b")
                 .disabled(!editor.canSplitAtPlayhead)
-            Button("Delete Range") { editor.deleteSelectedRange() }
-                .keyboardShortcut(.delete)
+            // No ⌘⌫ equivalent: in the URL field it means "delete to the start of the line".
+            Button("Delete Range (Delete)") { editor.deleteSelectedRange() }
                 .disabled(!editor.canDeleteRange)
             Divider()
             Picker("Preview", selection: Binding(get: { editor.previewMode }, set: { editor.setPreviewMode($0) })) {

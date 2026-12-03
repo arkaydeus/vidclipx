@@ -217,7 +217,8 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
 - I, O, Escape (clear marks) and Delete/Forward Delete (delete the selected range, or the one
   under the playhead) work while the editor has focus, through the same `TransportCommand`
   mapping as the transport keys. The Clip menu lists them without key equivalents, so typing in
-  the URL field isn't affected. Split at Playhead is ⌘B and Delete Range is ⌘⌫.
+  the URL field isn't affected. Split at Playhead is ⌘B. Delete Range has no menu key
+  equivalent, because ⌘⌫ deletes to the start of the line in the URL field.
 - I and O add a range once both are set. The out point is inclusive: the frame under the playhead
   is the last kept frame. Setting an out point before the in point (or the reverse) starts over
   with just the new mark.
