@@ -166,6 +166,7 @@ struct SmartRenderIntegrationTests {
             var codec_tag_string: String?
             var profile: String?
             var pix_fmt: String?
+            var color_space: String?
             var start_time: String?
             var duration: String?
             var nb_frames: String?
@@ -277,6 +278,8 @@ struct SmartRenderIntegrationTests {
         #expect(video.nb_read_frames == "\(expectedFrames.count)")
         #expect(abs(seconds(video.duration) - edit.duration.seconds) <= frame + 1e-6, "duration \(video.duration ?? "-")")
         if source.tenBit { #expect(video.pix_fmt == "yuv420p10le") }
+        // The re-encoded cuts carry the source's colour tags (the High source is tagged BT.709).
+        if source.name == SmartRenderCorpus.h264High.name { #expect(video.color_space == "bt709") }
 
         // Every frame, including both sides of every cut, is the intended source frame.
         let indexes = try await frameIndexes(output)

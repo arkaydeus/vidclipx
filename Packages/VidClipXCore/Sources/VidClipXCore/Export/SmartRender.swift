@@ -256,8 +256,10 @@ public struct SmartRenderEncoder: Sendable, Hashable {
     public var level: String?
     /// The pixel format fed to the encoder.
     public var pixelFormat: String
-    /// `-color_primaries`, `-color_trc`, `-colorspace` and `-color_range` as the source has them.
-    public var colorArguments: [String]
+    /// A `setparams` filter that tags the frames with the source's colour primaries, transfer,
+    /// matrix and range (nil when ffprobe reports none). The encoder takes its colour tags from the
+    /// frames, so tagging them is what reaches the re-encoded cuts' VUI.
+    public var colorFilter: String?
 
     /// VideoToolbox's H.264 levels (`level_idc`). 1.3 is only allowed with Baseline profiles.
     static let h264Levels = [13, 30, 31, 32, 40, 41, 42, 50, 51, 52]
@@ -316,16 +318,13 @@ public struct SmartRenderEncoder: Sendable, Hashable {
             guard let value, !value.isEmpty, value != "unknown", value != "reserved", value != "unspecified" else { return nil }
             return value
         }
-        if let primaries = known(stream?.colorPrimaries) { colors += ["-color_primaries", primaries] }
-        if let transfer = known(stream?.colorTransfer) { colors += ["-color_trc", transfer] }
-        if let space = known(stream?.colorSpace) { colors += ["-colorspace", space] }
-        if let range = known(stream?.colorRange) {
-            colors += ["-color_range", range]
-        } else if pixelFormat == "yuvj420p" {
-            colors += ["-color_range", "pc"]
-        }
+        if let range = known(stream?.colorRange) ?? (pixelFormat == "yuvj420p" ? "pc" : nil) { colors.append("range=\(range)") }
+        if let primaries = known(stream?.colorPrimaries) { colors.append("color_primaries=\(primaries)") }
+        if let transfer = known(stream?.colorTransfer) { colors.append("color_trc=\(transfer)") }
+        if let space = known(stream?.colorSpace) { colors.append("colorspace=\(space)") }
         return .success(SmartRenderEncoder(
-            codec: codec, profile: profile, level: level, pixelFormat: encoderFormat, colorArguments: colors
+            codec: codec, profile: profile, level: level, pixelFormat: encoderFormat,
+            colorFilter: colors.isEmpty ? nil : "setparams=" + colors.joined(separator: ":")
         ))
     }
 }

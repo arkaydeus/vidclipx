@@ -28,12 +28,13 @@ public enum PassthroughCommands {
         let start = time(segment.firstPTS, timeBase) - source.containerStart
         let end = time(segment.limitPTS, timeBase) - source.containerStart
         var arguments = header + ["-copyts"] + input(source, from: start, to: end)
-        let filter = "[0:\(video.streamIndex)]settb=\(timeBase.value)/\(timeBase.timescale),"
-            + "trim=start_pts=\(segment.firstPTS):end_pts=\(segment.limitPTS),setpts=PTS-STARTPTS,format=\(encoder.pixelFormat)[v]"
+        var filter = "[0:\(video.streamIndex)]settb=\(timeBase.value)/\(timeBase.timescale),"
+            + "trim=start_pts=\(segment.firstPTS):end_pts=\(segment.limitPTS),setpts=PTS-STARTPTS,format=\(encoder.pixelFormat)"
+        if let colors = encoder.colorFilter { filter += "," + colors }
+        filter += "[v]"
         arguments += ["-filter_complex", filter, "-map", "[v]", "-c:v", encoder.codec.encoder, "-profile:v", encoder.profile]
         if let level = encoder.level { arguments += ["-level", level] }
         arguments += ["-bf", "0", "-q:v", "\(SmartRenderEncoder.quality)", "-allow_sw", "1"]
-        arguments += encoder.colorArguments
         arguments += ["-fps_mode", "passthrough", "-enc_time_base:v", "filter"]
         if dtsShift > 0 { arguments += ["-bsf:v", "setts=dts=DTS-\(dtsShift)"] }
         return arguments + ["-an", "-sn", "-dn"] + progress + ["-f", "mpegts", output.path]

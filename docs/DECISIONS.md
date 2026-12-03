@@ -369,7 +369,8 @@ and a range running to the end of the file. All checks run in `make test`
 - VideoToolbox (`h264_videotoolbox`/`hevc_videotoolbox`) with the source's profile, its level (H.264;
   the next level VideoToolbox offers when it has no exact match, for example 3.0 for a High 1.3
   source), the source's pixel format (`yuv420p` or `p010le`), its colour primaries, transfer, matrix and
-  range when ffprobe reports them, no scaling, and the source's own frame timestamps
+  range when ffprobe reports them (set on the frames with `setparams`, because this ffmpeg takes the
+  encoder's colour tags from the frames and ignores `-color_primaries` and the like), no scaling, and the source's own frame timestamps
   (`-fps_mode passthrough`). Constant quality 80 keeps the re-encoded frames close to the copied ones.
 - The cuts are encoded without B-frames. Their decode timestamps are moved back by the copied
   segments' decode delay (`setts=dts=DTS-…`), measured from the first packet of each copied
