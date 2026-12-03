@@ -31,6 +31,27 @@ public struct RationalTime: Sendable, Hashable, Codable, Comparable, CustomStrin
 
     public static let zero = RationalTime(value: 0, timescale: 1)
 
+    private enum CodingKeys: String, CodingKey {
+        case value, timescale
+    }
+
+    /// Rejects a zero timescale and reduces to lowest terms, so decoded times compare exactly.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let value = try container.decode(Int64.self, forKey: .value)
+        let timescale = try container.decode(Int32.self, forKey: .timescale)
+        guard timescale != 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .timescale, in: container, debugDescription: "Timescale must not be zero")
+        }
+        self.init(value: value, timescale: timescale)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(value, forKey: .value)
+        try container.encode(timescale, forKey: .timescale)
+    }
+
     public var cmTime: CMTime { CMTime(value: value, timescale: timescale) }
     public var seconds: Double { Double(value) / Double(timescale) }
     public var description: String { "\(value)/\(timescale)" }
@@ -73,6 +94,39 @@ public struct RationalTime: Sendable, Hashable, Codable, Comparable, CustomStrin
         var (a, b) = (a, b)
         while b != 0 { (a, b) = (b, a % b) }
         return a
+    }
+
+    static func gcd(_ a: Int128, _ b: Int128) -> Int128 {
+        var (a, b) = (a < 0 ? -a : a, b < 0 ? -b : b)
+        while b != 0 { (a, b) = (b, a % b) }
+        return a
+    }
+
+    /// Exact when the reduced result fits `Int64 / Int32`; otherwise CoreMedia's rounding.
+    public static func + (lhs: RationalTime, rhs: RationalTime) -> RationalTime {
+        combine(lhs, rhs, sign: 1)
+    }
+
+    public static func - (lhs: RationalTime, rhs: RationalTime) -> RationalTime {
+        combine(lhs, rhs, sign: -1)
+    }
+
+    private static func combine(_ lhs: RationalTime, _ rhs: RationalTime, sign: Int128) -> RationalTime {
+        let numerator = Int128(lhs.value) * Int128(rhs.timescale) + sign * Int128(rhs.value) * Int128(lhs.timescale)
+        let denominator = Int128(lhs.timescale) * Int128(rhs.timescale)
+        let divisor = Swift.max(1, gcd(numerator, denominator))
+        let (value, scale) = (numerator / divisor, denominator / divisor)
+        if let value = Int64(exactly: value), let scale = Int32(exactly: scale) {
+            return RationalTime(value: value, timescale: scale)
+        }
+        let approximate = sign > 0 ? CMTimeAdd(lhs.cmTime, rhs.cmTime) : CMTimeSubtract(lhs.cmTime, rhs.cmTime)
+        return RationalTime(approximate) ?? lhs
+    }
+
+    /// `seconds` rounded to the nearest `1/timescale`. For durations typed by people (fades).
+    public init(seconds: Double, timescale: Int32) {
+        let value = (seconds * Double(timescale)).rounded()
+        self.init(value: value.isFinite ? Int64(clamping: Int(exactly: value) ?? (value > 0 ? .max : .min)) : 0, timescale: timescale)
     }
 }
 
