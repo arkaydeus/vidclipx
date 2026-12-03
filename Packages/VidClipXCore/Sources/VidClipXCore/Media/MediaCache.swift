@@ -49,8 +49,8 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
 /// Derived files for sources: previews (remux or proxy), the ingest record (probe and
 /// keyframe index), waveform peaks and filmstrip thumbnails, in `~/Library/Caches/VidClipX/media`.
 public struct MediaCache: Sendable, Hashable {
-    /// Bump when the layout or the contents of cached files change.
-    public static let formatVersion = 2
+    /// Bump when the layout, contents or input policy for cached files changes.
+    public static let formatVersion = 3
 
     public var root: URL
 

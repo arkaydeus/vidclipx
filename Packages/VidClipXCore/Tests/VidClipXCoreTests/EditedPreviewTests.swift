@@ -92,6 +92,32 @@ struct EditedPreviewTests {
         #expect(tap.meter.reading().left > 0)
     }
 
+    @Test func firstKeptFrameExcludesAudioLeadIn() async throws {
+        let directory = try TemporaryDirectory()
+        let tools = try #require(ManagedMediaTools.paths)
+        let file = directory.url.appending(path: "audio-leads.mov")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-itsoffset", "1",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", file.path,
+        ]), timeout: .seconds(20))
+        let media = try await MediaIngestor(
+            ffmpeg: tools.ffmpeg, ffprobe: tools.ffprobe, cache: MediaCache(root: directory.url.appending(path: "cache"))
+        ).ingest(file)
+        let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+        let firstPresentation = try #require(media.frameGrid.presentationTimes?.first)
+        try #require(firstPresentation == RationalTime(value: 1, timescale: 1))
+        #expect(bounds.nearestBoundary(to: .zero) == firstPresentation)
+        var edit = EditModel()
+        edit.addRange(frames: 0, through: bounds.lastFrame, in: bounds)
+        #expect(edit.ranges.first?.start == firstPresentation)
+        let timeline = EditedTimeline(edit: edit, bounds: bounds)
+        #expect(timeline.grid.time(ofFrame: 0) == .zero)
+        let preview = try await EditedPreviewBuilder(asset: AVURLAsset(url: file)).makePreview(for: timeline)
+        #expect(try await preview.composition.load(.duration) == CMTime(value: 1, timescale: 1))
+    }
+
     /// Decoded mono samples at 48 kHz.
     static func render(_ asset: AVAsset, mix: AVAudioMix?) async throws -> [Float] {
         let tracks = try await asset.loadTracks(withMediaType: .audio)

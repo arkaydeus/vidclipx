@@ -14,9 +14,6 @@ struct MainWindowView: View {
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
-        @Bindable var library = library
-        @Bindable var downloads = downloads
-
         NavigationSplitView {
             LibrarySidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
@@ -76,9 +73,6 @@ struct MainWindowView: View {
         }
         .onAppear { editor.attach(undoManager: undoManager) }
         .onChange(of: undoManager.map(ObjectIdentifier.init)) { editor.attach(undoManager: undoManager) }
-        .onChange(of: library.selection) { _, selection in
-            library.openSelection(selection, in: editor)
-        }
         .onChange(of: editor.sourceURL) { _, source in syncLibrarySelection(to: source) }
         .onChange(of: library.items) { _, _ in syncLibrarySelection(to: editor.sourceURL) }
         .task(id: library.folder) { await library.refresh() }

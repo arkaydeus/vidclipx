@@ -63,8 +63,12 @@ public struct WaveformPeaks: Sendable, Hashable {
 
 /// Folds interleaved float samples into peaks.
 public struct PeakAccumulator: Sendable {
+    // At 200 peaks/s this still supports more than 11 hours of audio.
+    private static let maximumBuckets = 8_388_608
+
     public let samplesPerPeak: Int
     public let channels: Int
+    public private(set) var exceededCapacity = false
     public private(set) var peaks: [UInt8] = []
     private var nextFrame = 0
 
@@ -78,9 +82,14 @@ public struct PeakAccumulator: Sendable {
         let start = start ?? nextFrame
         let frameCount = samples.count / channels
         let (end, overflow) = start.addingReportingOverflow(frameCount)
-        guard !overflow, end > 0, frameCount > 0 else { return }
+        guard !exceededCapacity, frameCount > 0 else { return }
+        let bucketCount = end > 0 ? (end - 1) / samplesPerPeak + 1 : 0
+        if overflow || bucketCount > Self.maximumBuckets {
+            exceededCapacity = true
+            return
+        }
+        guard end > 0 else { return }
         let first = max(0, start)
-        let bucketCount = (end - 1) / samplesPerPeak + 1
         if peaks.count < bucketCount {
             peaks.append(contentsOf: repeatElement(0, count: bucketCount - peaks.count))
         }
@@ -114,7 +123,7 @@ public struct PeakAccumulator: Sendable {
 /// caching them on disk (spec §4.4).
 public enum WaveformExtractor {
     /// The cached peaks at `cacheURL`, or freshly extracted ones written there.
-    /// `nil` when the file has no audio track.
+    /// `nil` when the file has no audio track or its timestamps exceed the waveform budget.
     public static func peaks(
         for media: URL, cachedAt cacheURL: URL, peaksPerSecond: Int = WaveformPeaks.defaultPeaksPerSecond
     ) async throws -> WaveformPeaks? {
@@ -153,7 +162,7 @@ public enum WaveformExtractor {
     private static func read(
         asset: AVAsset, track: AVAssetTrack, sampleRate: Int, channels: Int,
         peaksPerSecond: Int, checkCancellation: () throws -> Void
-    ) throws -> WaveformPeaks {
+    ) throws -> WaveformPeaks? {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -191,6 +200,7 @@ public enum WaveformExtractor {
             scratch.withUnsafeBufferPointer {
                 accumulator.add(UnsafeBufferPointer(rebasing: $0[0..<count]), startingAt: start)
             }
+            if accumulator.exceededCapacity { return nil }
         }
         try checkCancellation()
         if reader.status == .failed { throw reader.error ?? CocoaError(.fileReadCorruptFile) }

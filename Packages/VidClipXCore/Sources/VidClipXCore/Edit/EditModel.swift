@@ -10,7 +10,7 @@ public struct EditBounds: Sendable, Hashable {
 
     public init(grid: FrameGrid, duration: RationalTime?) {
         self.grid = grid
-        lastFrame = grid.lastFrame(duration: duration)
+        lastFrame = min(grid.lastFrame(duration: duration), .max - 1)
         let frameEnd = grid.time(ofFrame: lastFrame + 1)
         if let duration, duration > .zero {
             end = min(frameEnd, duration)
@@ -21,14 +21,13 @@ public struct EditBounds: Sendable, Hashable {
 
     /// The start of `frame`; `lastFrame + 1` (or later) is the end of the source.
     public func boundary(ofFrame frame: Int64) -> RationalTime {
-        if frame <= 0 { return .zero }
         if frame > lastFrame { return end }
-        return min(grid.time(ofFrame: frame), end)
+        return min(max(.zero, grid.time(ofFrame: max(0, frame))), end)
     }
 
     /// The index of the first frame starting at or after `time` (`lastFrame + 1` at the end).
     public func frame(atOrAfter time: RationalTime) -> Int64 {
-        if time <= .zero { return 0 }
+        if time <= boundary(ofFrame: 0) { return 0 }
         if time >= end { return lastFrame + 1 }
         let frame = grid.frame(at: time)
         return grid.time(ofFrame: frame) < time ? frame + 1 : frame
@@ -36,7 +35,8 @@ public struct EditBounds: Sendable, Hashable {
 
     /// The boundary nearest `time` (the earlier one on a tie), within the source.
     public func nearestBoundary(to time: RationalTime) -> RationalTime {
-        if time <= .zero { return .zero }
+        let first = boundary(ofFrame: 0)
+        if time <= first { return first }
         if time >= end { return end }
         let frame = min(grid.frame(at: time), lastFrame)
         let before = boundary(ofFrame: frame)
@@ -113,9 +113,20 @@ public struct EditModel: Sendable, Hashable, Codable {
                 forKey: .version, in: container, debugDescription: "Edit version \(version) is newer than this app"
             )
         }
-        ranges = try container.decode([KeepRange].self, forKey: .ranges)
-        masterGain = try container.decode(Decibels.self, forKey: .masterGain)
-        defaultFade = try container.decode(RationalTime.self, forKey: .defaultFade)
+        let decodedRanges = try container.decode([KeepRange].self, forKey: .ranges)
+        var previousEnd = RationalTime.zero
+        var ids: Set<UUID> = []
+        for range in decodedRanges {
+            guard range.start >= previousEnd, range.end > range.start, ids.insert(range.id).inserted else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .ranges, in: container, debugDescription: "Keep-ranges must be ordered, disjoint and non-empty with unique IDs"
+                )
+            }
+            previousEnd = range.end
+        }
+        ranges = decodedRanges.map(Self.clampAudio)
+        masterGain = try container.decode(Decibels.self, forKey: .masterGain).clampedToEditorRange
+        defaultFade = try Self.clampFade(container.decode(RationalTime.self, forKey: .defaultFade))
     }
 
     public var isEmpty: Bool { ranges.isEmpty }
@@ -138,10 +149,7 @@ public struct EditModel: Sendable, Hashable, Codable {
         for var range in ranges {
             range.start = bounds.nearestBoundary(to: range.start)
             range.end = bounds.nearestBoundary(to: range.end)
-            range.gain = range.gain.clampedToEditorRange
-            range.fadeIn = range.fadeIn.map(Self.clampFade)
-            range.fadeOut = range.fadeOut.map(Self.clampFade)
-            if range.end > range.start { snapped.append(range) }
+            if range.end > range.start { snapped.append(Self.clampAudio(range)) }
         }
         snapped.sort { ($0.start, $0.end) < ($1.start, $1.end) }
         var merged: [KeepRange] = []
@@ -157,6 +165,14 @@ public struct EditModel: Sendable, Hashable, Codable {
             }
         }
         ranges = merged
+    }
+
+    private static func clampAudio(_ range: KeepRange) -> KeepRange {
+        var range = range
+        range.gain = range.gain.clampedToEditorRange
+        range.fadeIn = range.fadeIn.map(Self.clampFade)
+        range.fadeOut = range.fadeOut.map(Self.clampFade)
+        return range
     }
 
     public func normalized(in bounds: EditBounds) -> EditModel {

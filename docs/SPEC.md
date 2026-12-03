@@ -108,10 +108,12 @@ What was checked for each pin:
 ### 4.3 Media ingest & preview proxy
 - Files AVFoundation can play (H.264/HEVC in MP4 or MOV) are previewed directly.
 - H.264/HEVC inside MKV or WebM is losslessly **remuxed** to MP4.
-- Anything else (VP9, AV1 and so on) gets a **hardware-encoded H.264 preview proxy**
+- Other supported media (VP9, AV1 and so on) gets a **hardware-encoded H.264 preview proxy**
   (`h264_videotoolbox`). The original is always kept, and export always reads from it.
 - Ingest also probes the original with ffprobe: streams, frame rate, duration and the
-  **keyframe index**, which the timeline and smart render use.
+  **keyframe index**, which the timeline and smart render use. Local ingest accepts standalone
+  video and audio files such as MP4, MOV, MKV, WebM, MPEG-TS, WAV, MP3 and FLAC. Playlists and
+  other inputs that require opening separate media files are outside local ingest.
 
 ### 4.4 Player, scrubbing & timeline
 - AVPlayer-based preview with frame-accurate seeking while paused and coalesced seeks
@@ -237,7 +239,7 @@ This is the riskiest component. It gets its own milestone and test corpus.
 | --- | --- | --- |
 | M0 | Scaffold: Xcode app + `VidClipXCore`, ProcessRunner, ToolManager (yt-dlp, ffmpeg/ffprobe, deno) with checksum-verified installs | A clean machine reaches "tools ready" from first launch |
 | M1 | Download: metadata, quality picker, progress, cancel | A YouTube URL downloads at the chosen quality into the library |
-| M2 | Ingest + preview: open local files, remux/proxy, player, scrubbing, filmstrip, waveform, keyframe index | Any downloaded or local file previews and scrubs smoothly |
+| M2 | Ingest + preview: open local files, remux/proxy, player, scrubbing, filmstrip, waveform, keyframe index | Downloaded and supported local files preview and scrub smoothly |
 | M3 | Editing: ranges, I/O, split, undo, Edited preview, master/per-range gain, fades | The edited preview matches the intended output |
 | M4 | Export (re-encode): H.264/HEVC with VideoToolbox, presets, progress | A multi-range export plays correctly in QuickTime and the browser |
 | M5 | Export (smart render): planner, segment render, concat, validation, fallbacks | Frame-accurate passthrough passes the test corpus |

@@ -146,8 +146,9 @@ ffprobe's container (`format_name`), stream codecs, and AVFoundation playability
 - Selecting a Library item opens it in the editor. The M1 detail view's information (title,
   uploader, original page, Show in Finder) moved to the inspector and the row's context menu.
   The Library selection follows the open file.
-- A finished download opens in the editor. Quitting during an ingest waits for ffmpeg/ffprobe to
-  stop and for partial files to be removed, the same as a download.
+- A finished download opens in the editor when there is no pending open or edit history to
+  preserve. Otherwise it appears in the Library for the user to open. Quitting during an ingest
+  waits for ffmpeg/ffprobe to stop and for partial files to be removed, the same as a download.
 
 ## M3 — Editing (2026-12-03)
 
@@ -202,7 +203,8 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   range, and is not limited to `AVAudioMix` volume's 0–1 range. Changing a gain or fade updates
   the tap at once. Changing range timing rebuilds the composition, after a drag ends, keeping the
   playhead and playback.
-- The Source preview plays the file unchanged. Its audio also goes through the tap, at unity, so
+- The Source preview plays the full file without gain or fades. Both modes use the same audio
+  track, preferring the first track enabled by the container. The Source tap runs at unity, so
   the level meter works in both modes.
 - The toolbar toggle (and Clip → Preview, ⇧⌘E) needs at least one range. Deleting the last range
   returns to Source. If the composition can't be built or played, the editor falls back to Source

@@ -159,7 +159,7 @@ extension EditorModel {
     func defaultFadeChanged() {
         edit.setDefaultFade(editingSettings.defaultFade)
         continuousEditSnapshot?.setDefaultFade(editingSettings.defaultFade)
-        editDidChange(from: edit)
+        editDidChange()
     }
 
     // MARK: Undo
@@ -180,7 +180,7 @@ extension EditorModel {
         guard let snapshot = continuousEditSnapshot else { return }
         continuousEditSnapshot = nil
         if snapshot != edit { registerUndo(restoring: snapshot, actionName: actionName) }
-        editDidChange(from: snapshot)
+        editDidChange()
     }
 
     /// Applies one change to the edit and records it for undo (once per gesture when continuous).
@@ -192,12 +192,13 @@ extension EditorModel {
         guard updated != previous else { return }
         edit = updated
         if continuousEditSnapshot == nil { registerUndo(restoring: previous, actionName: actionName) }
-        editDidChange(from: previous)
+        editDidChange()
     }
 
     /// Each edit is its own undo group, so it undoes alone even when several happen in one
     /// event (a window's manager also groups by event; the nested group changes nothing there).
     private func registerUndo(restoring snapshot: EditModel, actionName: String) {
+        hasEditHistory = true
         let manager = undoManager
         let grouped = !manager.isUndoing && !manager.isRedoing
         if grouped { manager.beginUndoGrouping() }
@@ -210,16 +211,16 @@ extension EditorModel {
 
     /// Undo and redo: swaps in the snapshot and registers the opposite step.
     private func restore(_ snapshot: EditModel, actionName: String) {
-        guard isReady else { return }
+        guard let editBounds else { return }
         continuousEditSnapshot = nil
         let previous = edit
-        var restored = snapshot
+        var restored = snapshot.normalized(in: editBounds)
         // The default fade follows Settings, not the undo history.
         restored.setDefaultFade(editingSettings.defaultFade)
         edit = restored
         registerUndo(restoring: previous, actionName: actionName)
         if let id = selectedRangeID, edit.range(id: id) == nil { selectedRangeID = nil }
-        editDidChange(from: previous)
+        editDidChange()
     }
 
     // MARK: Preview mode
@@ -239,7 +240,8 @@ extension EditorModel {
 
     /// Keeps the Edited preview in step with the edit: new gains and fades reach the tap at
     /// once; new range timing rebuilds the composition (after a drag ends).
-    func editDidChange(from previous: EditModel) {
+    func editDidChange() {
+        guard isReady else { return }
         if previewMode == .edited, edit.isEmpty {
             previewMode = .source
             reloadPreview()
@@ -275,94 +277,124 @@ extension EditorModel {
     /// Loads the preview for the current mode, keeping the playhead's source frame and playback.
     func reloadPreview() {
         guard isReady, let editBounds, let previewBuilder else { return }
-        let sourceFrame = playheadSourceFrame
-        let rate: Float = player.rate > 0 ? 1 : 0
         previewGeneration += 1
         let generation = previewGeneration
         previewTask?.cancel()
         previewTask = nil
         guard previewMode == .edited else {
-            loadSourcePreview(startFrame: sourceFrame, rate: rate)
+            guard activeTimeline != nil else { return }
+            loadSourcePreview(startFrame: liveSourceFrame, rate: player.rate, preservingScrub: true)
             return
         }
         let timeline = EditedTimeline(edit: edit, bounds: editBounds)
+        let layout = Self.layout(of: edit)
         previewTask = Task {
             do {
-                let preview = try await previewBuilder.makePreview(for: timeline)
+                let preview = try await buildEditedPreview(previewBuilder, timeline)
                 guard generation == previewGeneration, !Task.isCancelled else { return }
                 previewTask = nil
-                // Ranges may have changed while building; the next rebuild picks them up.
+                guard Self.layout(of: edit) == layout else {
+                    editDidChange()
+                    return
+                }
+                let sourceFrame = liveSourceFrame
+                let rate = player.rate
                 gainTap.update(timeline.envelope(for: edit))
                 let item = AVPlayerItem(asset: preview.composition)
                 if let trackID = preview.audioTrackID { item.audioMix = gainTap.audioMix(trackID: trackID) }
                 activeTimeline = timeline
                 player.load(
                     item, grid: timeline.grid, duration: timeline.duration,
-                    startFrame: timeline.compositionFrame(forSourceFrame: sourceFrame)
+                    startFrame: timeline.compositionFrame(forSourceFrame: sourceFrame), preservingScrub: true
                 )
-                if rate != 0 { player.play(rate: rate) }
-                if Self.layout(of: edit) != timeline.segments.map(Span.init) { editDidChange(from: edit) }
+                if rate != 0 { player.resume(rate: rate) }
             } catch {
                 guard generation == previewGeneration, !Task.isCancelled else { return }
                 previewTask = nil
-                editedPreviewFailed(error.localizedDescription)
+                guard Self.layout(of: edit) == layout else {
+                    editDidChange()
+                    return
+                }
+                editedPreviewFailed(error.localizedDescription, at: liveSourceFrame)
             }
         }
     }
 
-    /// The Edited preview couldn't be built or played: back to the source, with the reason.
-    func editedPreviewFailed(_ message: String) {
-        let sourceFrame = activeTimeline.map { $0.sourceFrame(forCompositionFrame: player.currentFrame) }
-        previewMode = .source
-        editedPreviewError = message
-        previewGeneration += 1
-        loadSourcePreview(startFrame: sourceFrame ?? 0, rate: 0)
+    private var liveSourceFrame: Int64 {
+        activeTimeline?.sourceFrame(forCompositionFrame: player.liveFrame) ?? player.liveFrame
     }
 
-    /// The preview file, with the meter tap on its audio.
-    func loadSourcePreview(startFrame: Int64, rate: Float, onReady: (() -> Void)? = nil) {
-        guard let media, let previewBuilder else { return }
+    /// The Edited preview couldn't be built or played: back to the source, with the reason.
+    func editedPreviewFailed(_ message: String, at sourceFrame: Int64) {
+        previewMode = .source
+        editedPreviewError = message
+        previewTask?.cancel()
+        previewTask = nil
+        previewGeneration += 1
+        loadSourcePreview(startFrame: sourceFrame, rate: 0)
+    }
+
+    /// The preview file, with the meter tap on the same audio track used by Edited playback.
+    func loadSourcePreview(
+        startFrame: Int64?, rate: Float, preservingScrub: Bool = false, onReady: (() -> Void)? = nil
+    ) {
+        guard let media = playbackMedia, let previewBuilder else { return }
         activeTimeline = nil
         gainTap.update(.passThrough)
         let item = AVPlayerItem(asset: previewBuilder.asset)
-        player.load(item, grid: media.frameGrid, duration: media.duration, startFrame: startFrame, onReady: onReady)
-        if rate != 0 { player.play(rate: rate) }
-        meterTask?.cancel()
-        let tap = gainTap
-        meterTask = Task {
-            guard let audio = try? await previewBuilder.sourceTracks().audio, !Task.isCancelled,
-                  player.player.currentItem === item else { return }
-            item.audioMix = tap.audioMix(for: audio)
+        let audioID = previewBuilder.sourceAudioTrackID
+        if let audioID { item.audioMix = gainTap.audioMix(trackID: audioID) }
+        player.load(
+            item, grid: media.frameGrid, duration: media.duration, startFrame: startFrame, preservingScrub: preservingScrub
+        ) { [weak item] in
+            if let item, let audioID {
+                for track in item.tracks where track.assetTrack?.mediaType == .audio {
+                    track.isEnabled = track.assetTrack?.trackID == audioID
+                }
+            }
+            onReady?()
         }
+        if rate != 0 { player.resume(rate: rate) }
     }
 
     // MARK: Lifecycle
 
-    func prepareEditing(for media: IngestedMedia) {
-        resetEditing()
-        editBounds = EditBounds(grid: media.frameGrid, duration: media.duration)
-        previewBuilder = EditedPreviewBuilder(asset: AVURLAsset(url: media.previewURL))
-        edit = EditModel(defaultFade: editingSettings.defaultFade)
+    func prepareEditing(for media: IngestedMedia, builder: EditedPreviewBuilder, preservingEdit: Bool) {
+        let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+        if preservingEdit {
+            edit.normalize(in: bounds)
+            if let selectedRangeID, edit.range(id: selectedRangeID) == nil { self.selectedRangeID = nil }
+            markIn = markIn.map { min($0, bounds.lastFrame) }
+            markOut = markOut.map { min($0, bounds.lastFrame) }
+        }
+        editBounds = bounds
+        previewBuilder = builder
     }
 
-    func resetEditing() {
+    func clearPreviewPlayback() {
         previewTask?.cancel()
         previewTask = nil
-        meterTask?.cancel()
-        meterTask = nil
         previewGeneration += 1
-        undoManager.removeAllActions(withTarget: self)
+        if let snapshot = continuousEditSnapshot, edit != snapshot {
+            registerUndo(restoring: snapshot, actionName: "Adjust Edit")
+        }
         continuousEditSnapshot = nil
         rangeDrag = nil
-        edit = EditModel(defaultFade: editingSettings.defaultFade)
-        selectedRangeID = nil
-        clearMarks()
         previewMode = .source
         activeTimeline = nil
         editedPreviewError = nil
-        editBounds = nil
         previewBuilder = nil
         gainTap.update(.passThrough)
         gainTap.meter.reset()
+    }
+
+    func resetEditing() {
+        clearPreviewPlayback()
+        undoManager.removeAllActions(withTarget: self)
+        hasEditHistory = false
+        edit = EditModel(defaultFade: editingSettings.defaultFade)
+        selectedRangeID = nil
+        clearMarks()
+        editBounds = nil
     }
 }

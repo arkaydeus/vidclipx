@@ -229,12 +229,40 @@ private func frame(_ n: Int64) -> RationalTime { bounds24.boundary(ofFrame: n) }
 }
 
 @Suite struct EditModelCodingTests {
+    @Test func decodingClampsGainAndFades() throws {
+        let range = KeepRange(start: .zero, end: t(1, 1), gain: Decibels(50), fadeIn: t(-1, 1), fadeOut: t(100, 1))
+        let encode = try JSONEncoder().encode(EditModel(ranges: [range]))
+        var object = try #require(JSONSerialization.jsonObject(with: encode) as? [String: Any])
+        object["masterGain"] = 50
+        object["defaultFade"] = ["value": -1, "timescale": 1]
+        let edit = try JSONDecoder().decode(EditModel.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(edit.masterGain == .maximum)
+        #expect(edit.defaultFade == .zero)
+        #expect(edit.ranges.first?.gain == .maximum)
+        #expect(edit.ranges.first?.fadeIn == RationalTime.zero)
+        #expect(edit.ranges.first?.fadeOut == EditModel.maximumFade)
+    }
+
+    @Test func decodingRejectsBackwardsUnsortedOverlappingAndDuplicateRanges() throws {
+        let first = KeepRange(start: .zero, end: t(1, 1))
+        let second = KeepRange(start: t(1, 1), end: t(2, 1))
+        for ranges in [
+            [KeepRange(start: t(2, 1), end: t(1, 1))],
+            [second, first],
+            [first, KeepRange(start: t(1, 2), end: t(2, 1))],
+            [first, KeepRange(id: first.id, start: second.start, end: second.end)],
+        ] {
+            let data = try JSONEncoder().encode(EditModel(ranges: ranges))
+            #expect(throws: DecodingError.self) { try JSONDecoder().decode(EditModel.self, from: data) }
+        }
+    }
+
     @Test func roundTripsExactly() throws {
         let edit = EditModel(
             ranges: [
                 KeepRange(start: t(1001, 30000), end: t(1001, 1000), gain: Decibels(-3.7), fadeIn: t(1, 50), fadeOut: nil),
                 KeepRange(start: t(2, 1), end: t(123_456_789, 12_288), gain: .silence, fadeIn: nil, fadeOut: t(7, 300)),
-                KeepRange(start: t(5000, 1), end: t(5001, 1), gain: Decibels(11.999999999999998)),
+                KeepRange(start: t(11_000, 1), end: t(11_001, 1), gain: Decibels(11.999999999999998)),
             ],
             masterGain: .silence, defaultFade: t(3, 125)
         )

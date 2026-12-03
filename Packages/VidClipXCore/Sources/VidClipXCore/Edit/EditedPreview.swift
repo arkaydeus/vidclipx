@@ -18,14 +18,23 @@ public final class EditedPreviewBuilder {
         public let audioTrackID: CMPersistentTrackID?
     }
 
-    /// The preview file's first video and audio tracks, loaded once.
+    /// The video and the first enabled audio track from the container's defaults.
+    /// If there is no enabled audio track, use the first track in the file.
     public func sourceTracks() async throws -> (video: AVAssetTrack?, audio: AVAssetTrack?) {
         if let tracks { return tracks }
         let video = try await asset.loadTracks(withMediaType: .video).first
-        let audio = try await asset.loadTracks(withMediaType: .audio).first
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        var audio = audioTracks.first
+        for track in audioTracks where try await track.load(.isEnabled) {
+            audio = track
+            break
+        }
         tracks = (video, audio)
         return (video, audio)
     }
+
+    /// The same audio track feeds Source playback, the meter, and the Edited composition.
+    public var sourceAudioTrackID: CMPersistentTrackID? { tracks?.audio?.trackID }
 
     public func makePreview(for timeline: EditedTimeline) async throws -> Preview {
         let (video, audio) = try await sourceTracks()

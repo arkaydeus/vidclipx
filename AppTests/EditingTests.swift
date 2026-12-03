@@ -186,6 +186,108 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(model.gainTap.currentEnvelope.isPassThrough)
     }
 
+    @Test func pendingBuildUsesTheLatestTransportAndRejectsAnObsoleteLayoutDuringDrag() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        model.buildEditedPreview = gate.build
+        model.addRange(frames: 2, through: 40)
+        let original = model.player.player.currentItem
+        model.player.togglePlayPause()
+        model.setPreviewMode(.edited)
+        try await #require(fixture.eventually { gate.count == 1 })
+
+        model.player.stop()
+        model.seek(toSourceFrame: 26)
+        model.beginContinuousEdit()
+        model.addRange(frames: 43, through: 45)
+        gate.release(1)
+        try await #require(fixture.eventually { model.previewTask == nil })
+        #expect(model.player.player.currentItem === original)
+        #expect(model.activeTimeline == nil)
+        #expect(model.gainTap.currentEnvelope.isPassThrough)
+        #expect(gate.count == 1)
+
+        model.player.shuttleForward()
+        #expect(model.player.rate == 1)
+        model.endContinuousEdit("Adjust Ranges")
+        try await #require(fixture.eventually { gate.count == 2 })
+        model.player.stop()
+        model.seek(toSourceFrame: 44)
+        gate.release(2)
+        try await #require(fixture.eventually { model.activeTimeline != nil })
+        #expect(model.activeTimeline?.segments.map(\.sourceStart) == [t(2, 24), t(43, 24)])
+        #expect(model.gainTap.currentEnvelope.segments.count == 2)
+        #expect(model.playheadSourceFrame == 44)
+        #expect(model.player.rate == 0)
+    }
+
+    @Test func buildFailureAndPlaybackFailureFallBackAtTheCurrentSourceFrame() async throws {
+        let fixture = try await openFixture()
+        let model = fixture.model
+        let gate = PreviewBuildGate()
+        model.buildEditedPreview = gate.build
+        model.addRange(frames: 6, through: 11)
+        model.addRange(frames: 24, through: 40)
+        model.seek(toSourceFrame: 8)
+        model.setPreviewMode(.edited)
+        try await #require(fixture.eventually { gate.count == 1 })
+        model.seek(toSourceFrame: 28)
+        gate.release(1, failing: true)
+        try await #require(fixture.eventually { model.editedPreviewError != nil })
+        #expect(model.previewMode == .source)
+        #expect(model.playheadSourceFrame == 28)
+        #expect(model.player.rate == 0)
+
+        model.setPreviewMode(.edited)
+        try await #require(fixture.eventually { gate.count == 2 })
+        gate.release(2)
+        try await #require(fixture.eventually { model.activeTimeline != nil })
+        model.seek(toSourceFrame: 35)
+        model.addRange(frames: 43, through: 45)
+        try await #require(fixture.eventually { gate.count == 3 })
+        let task = try #require(model.previewTask)
+        let item = try #require(model.player.player.currentItem)
+        NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
+        #expect(model.previewMode == .source)
+        #expect(model.activeTimeline == nil)
+        #expect(model.playheadSourceFrame == 35)
+        #expect(model.player.rate == 0)
+        #expect(model.editedPreviewError != nil)
+        gate.release(3)
+        await task.value
+        #expect(model.activeTimeline == nil)
+        #expect(model.playheadSourceFrame == 35)
+    }
+
+    @Test func gainControlsClampAndFadeToggleUsesTheSettingsDefault() async throws {
+        for floor in [-60.0, -24.0] {
+            let mutedPosition = GainControl.sliderPosition(for: .silence, floor: floor)
+            #expect(GainControl.sliderGain(at: mutedPosition, floor: floor) == .silence)
+            #expect(GainControl.sliderGain(at: floor - 0.5, floor: floor) == Decibels(floor))
+            #expect(GainControl.sliderGain(at: 3.24, floor: floor) == Decibels(3))
+            #expect(GainControl.sliderGain(at: 3.26, floor: floor) == Decibels(3.5))
+            #expect(GainControl.steppedGain(from: .silence, by: -0.5, floor: floor) == .silence)
+            #expect(GainControl.steppedGain(from: .silence, by: 0.5, floor: floor) == Decibels(floor))
+            #expect(GainControl.steppedGain(from: Decibels(floor), by: -0.5, floor: floor) == .silence)
+            #expect(GainControl.steppedGain(from: .maximum, by: 0.5, floor: floor) == .maximum)
+        }
+
+        let fixture = try await openFixture()
+        let model = fixture.model
+        model.addRange(frames: 0, through: 30)
+        let id = try #require(model.selectedRangeID)
+        fixture.editingSettings.defaultFadeMilliseconds = 50
+        model.setFade(.start, ofRange: id, to: FadeControl.customLength(enabled: true, defaultFade: model.edit.defaultFade))
+        #expect(model.edit.range(id: id)?.fadeIn == t(1, 20))
+        fixture.editingSettings.defaultFadeMilliseconds = 100
+        #expect(model.edit.range(id: id)?.fadeIn == t(1, 20))
+        model.setFade(.start, ofRange: id, to: FadeControl.customLength(enabled: false, defaultFade: model.edit.defaultFade))
+        let range = try #require(model.edit.range(id: id))
+        #expect(range.fadeIn == nil)
+        #expect(model.edit.effectiveFadeIn(of: range) == t(1, 10))
+    }
+
     @Test func deletingTheLastRangeReturnsToSource() async throws {
         let fixture = try await openFixture()
         let model = fixture.model
@@ -230,6 +332,27 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(window.canUndo)
         window.undo()
         #expect(model.edit.ranges.count == 1)
+    }
+}
+
+@MainActor
+private final class PreviewBuildGate {
+    private(set) var count = 0
+    private var waiting: [Int: CheckedContinuation<Void, any Error>] = [:]
+
+    func build(_ builder: EditedPreviewBuilder, _ timeline: EditedTimeline) async throws -> EditedPreviewBuilder.Preview {
+        count += 1
+        try await withCheckedThrowingContinuation { waiting[count] = $0 }
+        return try await builder.makePreview(for: timeline)
+    }
+
+    func release(_ index: Int, failing: Bool = false) {
+        guard let continuation = waiting.removeValue(forKey: index) else { return }
+        if failing {
+            continuation.resume(throwing: CocoaError(.fileReadCorruptFile))
+        } else {
+            continuation.resume()
+        }
     }
 }
 
@@ -284,6 +407,56 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(canvas.rangeHit(at: NSPoint(x: 75, y: 5)) == nil)
     }
 
+    @Test func clickKeepsTheEdgeAndAnOffCentreDragUsesThePointerDelta() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("trim.mov"))
+        try await #require(fixture.eventually { editor.isReady })
+        editor.addRange(frames: 12, through: 23)
+        let canvas = canvas()
+        canvas.pointsPerSecond = 96
+        canvas.content = editor.timelineContent
+        canvas.editState.ranges = EditorModel.layout(of: editor.edit)
+        canvas.onSelectRange = { editor.selectRange($0) }
+        canvas.onRangeDrag = { event in
+            switch event {
+            case let .began(id, edge): editor.beginRangeDrag(edge, ofRange: id)
+            case let .moved(time): editor.dragRangeEdge(to: time)
+            case .ended: editor.endRangeDrag()
+            }
+        }
+        let window = NSWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.contentView = canvas
+        func event(_ type: NSEvent.EventType, at x: CGFloat) throws -> NSEvent {
+            let point = canvas.convert(NSPoint(x: x, y: TimelineCanvas.Layout.rangeTop + 3), to: nil)
+            return try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 0
+            ))
+        }
+
+        canvas.mouseDown(with: try event(.leftMouseDown, at: 51))
+        canvas.mouseUp(with: try event(.leftMouseUp, at: 51))
+        #expect(editor.edit.ranges.first?.start == t(12, 24))
+        #expect(editor.undoManager.undoActionName == "Add Range")
+
+        canvas.mouseDown(with: try event(.leftMouseDown, at: 51))
+        canvas.mouseDragged(with: try event(.leftMouseDragged, at: 63))
+        canvas.mouseUp(with: try event(.leftMouseUp, at: 63))
+        #expect(editor.edit.ranges.first?.start == t(15, 24))
+        #expect(editor.undoManager.undoActionName == "Adjust Range")
+        editor.undoManager.undo()
+        #expect(editor.edit.ranges.first?.start == t(12, 24))
+    }
+
+    @Test func outMarkUsesThePartialLastAudioFrameBoundary() throws {
+        let media = try EditorFixtureMedia.make(duration: "1.99")
+        let content = TimelineContent(media: media, lastFrame: media.frameGrid.lastFrame(duration: media.duration))
+        #expect(content.grid.time(ofFrame: content.lastFrame + 1) == t(2, 1))
+        #expect(content.editBounds.boundary(ofFrame: content.lastFrame + 1) == t(199, 100))
+        #expect(content.duration == 1.99)
+    }
+
     @Test func drawsRangesAndMarks() throws {
         let fixtureMedia = try EditorFixtureMedia.make()
         let canvas = canvas()
@@ -307,12 +480,12 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
 
 /// Media shaped like the editor fixture's, for drawing tests.
 private enum EditorFixtureMedia {
-    static func make() throws -> IngestedMedia {
+    static func make(duration: String = "2.000000") throws -> IngestedMedia {
         let probe = MediaProbe(
             streams: [
                 MediaProbe.Stream(index: 0, codecType: "audio", codecName: "aac", sampleRate: "48000", channels: 2),
             ],
-            format: MediaProbe.Format(formatName: "mov,mp4,m4a,3gp,3g2,mj2", duration: "2.000000")
+            format: MediaProbe.Format(formatName: "mov,mp4,m4a,3gp,3g2,mj2", duration: duration)
         )
         let record = IngestRecord(
             fingerprint: SourceFingerprint(path: "/tmp/x.m4a", size: 1, modifiedSeconds: 0, modifiedNanoseconds: 0),
@@ -330,6 +503,60 @@ private enum EditorFixtureMedia {
 @MainActor
 @Suite(.enabled(if: AppMediaTools.paths != nil, "Managed ffmpeg/ffprobe are not installed"))
 struct EditedPlaybackTests {
+    @Test func sourceAndEditedPlayAndMeterTheSameDefaultAudioTrack() async throws {
+        let tools = try #require(AppMediaTools.paths)
+        let fixture = try EditorFixture()
+        let source = fixture.root.appending(path: "alternate-audio.mov")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000",
+            "-t", "5", "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le",
+            "-disposition:a:0", "0", "-disposition:a:1", "default", source.path,
+        ]), timeout: .seconds(30))
+        let ingestor = MediaIngestor(
+            ffmpeg: tools.ffmpeg, ffprobe: tools.ffprobe, cache: MediaCache(root: fixture.root.appending(path: "cache"))
+        )
+        let model = EditorModel(
+            recents: fixture.recents, editingSettings: fixture.editingSettings, loadWaveform: { _ in nil },
+            makeIngest: { { url, progress in try await ingestor.ingest(url, progress: progress) } }
+        )
+        defer { model.close() }
+        model.player.player.volume = 0.05
+        model.open(source)
+        try await #require(fixture.eventually { fixture.recents.urls.count == 1 })
+        let item = try #require(model.player.player.currentItem)
+        let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+        try #require(tracks.count == 2)
+        #expect(item.audioMix?.inputParameters.first?.trackID == tracks[1].trackID)
+        #expect(item.tracks.filter { $0.assetTrack?.mediaType == .audio && $0.isEnabled }.map {
+            $0.assetTrack?.trackID
+        } == [tracks[1].trackID])
+        model.addRange(frames: 1, through: 110)
+        model.seek(toSourceFrame: 50)
+        model.player.shuttleForward()
+        try await #require(fixture.eventually { model.gainTap.meter.reading().left > 0.05 })
+
+        model.player.shuttleForward()
+        #expect(model.player.rate == 2)
+        model.gainTap.meter.reset()
+        model.setPreviewMode(.edited)
+        try await #require(fixture.eventually { model.activeTimeline != nil && model.player.player.rate == 2 })
+        try await #require(fixture.eventually { model.gainTap.meter.reading().left > 0.05 })
+        model.player.stop()
+
+        model.seek(toSourceFrame: 70)
+        try #require(model.player.player.currentItem?.canPlayReverse == true)
+        model.player.shuttleReverse()
+        #expect(model.player.rate == -1)
+        model.setPreviewMode(.source)
+        try await #require(fixture.eventually { model.player.player.currentItem?.status == .readyToPlay })
+        try #require(model.player.player.currentItem?.canPlayReverse == true)
+        try await #require(fixture.eventually { model.player.player.rate == -1 })
+    }
+
     @Test func editedPlaybackMetersBoostedOutput() async throws {
         let tools = try #require(AppMediaTools.paths)
         let root = FileManager.default.temporaryDirectory.appending(path: "vidclipx-edited-\(UUID().uuidString)", directoryHint: .isDirectory)

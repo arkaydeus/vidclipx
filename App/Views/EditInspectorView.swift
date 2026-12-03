@@ -154,6 +154,8 @@ private struct RangeDetailSection: View {
 private struct AudioSection: View {
     @Environment(EditorModel.self) private var editor
     @Environment(EditingSettingsModel.self) private var settings
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage(SettingsView.tabKey) private var settingsTab = SettingsView.Tab.downloads
 
     var body: some View {
         Section("Audio") {
@@ -166,11 +168,14 @@ private struct AudioSection: View {
                 HStack {
                     Text("\(settings.defaultFadeMilliseconds) ms")
                         .monospacedDigit()
-                    SettingsLink { Text("Change…") }
-                        .controlSize(.small)
+                    Button("Change…") {
+                        settingsTab = .editing
+                        openSettings()
+                    }
+                    .controlSize(.small)
                 }
             }
-            Text("Gain and fades play in the Edited preview. The Source preview plays the file unchanged.")
+            Text("Gain and fades apply in the Edited preview.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -179,7 +184,7 @@ private struct AudioSection: View {
 }
 
 /// A gain slider in dB up to +12; the far left is −∞ (mute). A drag is one undo step.
-private struct GainControl: View {
+struct GainControl: View {
     let title: String
     let gain: Decibels
     /// The lowest finite value; the slider's far left below it is −∞.
@@ -192,8 +197,8 @@ private struct GainControl: View {
             HStack(spacing: 6) {
                 Slider(
                     value: Binding(
-                        get: { gain.isSilence ? floor - 1 : max(floor, gain.value) },
-                        set: { value in onChange(value < floor - 0.5 ? .silence : Decibels(((value * 2).rounded()) / 2)) }
+                        get: { Self.sliderPosition(for: gain, floor: floor) },
+                        set: { onChange(Self.sliderGain(at: $0, floor: floor)) }
                     ),
                     in: (floor - 1)...Decibels.maximum.value
                 ) { editing in
@@ -219,18 +224,34 @@ private struct GainControl: View {
     }
 
     private func step(by amount: Double) {
-        let current = gain.isSilence ? floor - amount : gain.value
-        let next = current + amount
-        onChange(next < floor ? .silence : Decibels(min(Decibels.maximum.value, next)))
+        onChange(Self.steppedGain(from: gain, by: amount, floor: floor))
+    }
+
+    static func sliderPosition(for gain: Decibels, floor: Double) -> Double {
+        gain.isSilence ? floor - 1 : max(floor, gain.value)
+    }
+
+    static func sliderGain(at position: Double, floor: Double) -> Decibels {
+        position < floor - 0.5 ? .silence : Decibels(max(floor, (position * 2).rounded() / 2)).clampedToEditorRange
+    }
+
+    static func steppedGain(from gain: Decibels, by amount: Double, floor: Double) -> Decibels {
+        if gain.isSilence { return amount > 0 ? Decibels(floor) : .silence }
+        let next = gain.value + amount
+        return next < floor ? .silence : Decibels(next).clampedToEditorRange
     }
 }
 
 /// A fade length: the Settings default, or this range's own length in milliseconds.
-private struct FadeControl: View {
+struct FadeControl: View {
     let title: String
     let edge: EditModel.Edge
     let range: KeepRange
     @Environment(EditorModel.self) private var editor
+
+    static func customLength(enabled: Bool, defaultFade: RationalTime) -> RationalTime? {
+        enabled ? defaultFade : nil
+    }
 
     var body: some View {
         let override = edge == .start ? range.fadeIn : range.fadeOut
@@ -239,7 +260,11 @@ private struct FadeControl: View {
             HStack(spacing: 6) {
                 Toggle("Custom", isOn: Binding(
                     get: { override != nil },
-                    set: { editor.setFade(edge, ofRange: range.id, to: $0 ? editor.edit.defaultFade : nil) }
+                    set: { enabled in
+                        editor.setFade(edge, ofRange: range.id, to: Self.customLength(
+                            enabled: enabled, defaultFade: editor.edit.defaultFade
+                        ))
+                    }
                 ))
                 .toggleStyle(.checkbox)
                 .help("Use a fade length for this edge instead of the default from Settings")

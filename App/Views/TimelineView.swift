@@ -32,6 +32,7 @@ final class TimelineContent {
     let grid: FrameGrid
     var rate: FrameRate { grid.rate }
     let lastFrame: Int64
+    let editBounds: EditBounds
     /// Keyframe times in seconds (drawing positions only).
     let keyframes: [Double]
     let hasVideo: Bool
@@ -39,8 +40,8 @@ final class TimelineContent {
 
     init(media: IngestedMedia, lastFrame: Int64) {
         grid = media.frameGrid
-        let end = grid.time(ofFrame: lastFrame + 1).seconds
-        duration = max(media.duration?.seconds ?? end, 0.001)
+        editBounds = EditBounds(grid: grid, duration: media.duration)
+        duration = max(media.duration?.seconds ?? editBounds.end.seconds, 0.001)
         self.lastFrame = lastFrame
         keyframes = media.previewKeyframeTimes.map(\.seconds)
         hasVideo = media.info.video != nil
@@ -236,7 +237,7 @@ final class TimelineCanvas: NSView {
         }
     }
     private(set) var isScrubbing = false
-    private var isDraggingEdge = false
+    private var edgeGrab: (id: UUID, edge: EditModel.Edge, offset: CGFloat, originalX: CGFloat, started: Bool)?
     private var waveform: WaveformPeaks?
     private var waveformLoaded = false
 
@@ -538,9 +539,7 @@ final class TimelineCanvas: NSView {
             editState.markIn.map { ($0, true) }, editState.markOut.map { ($0 + 1, false) },
         ].compactMap { $0 }
         for mark in marks {
-            let time = mark.frame > content.lastFrame
-                ? content.grid.time(ofFrame: content.lastFrame + 1) : content.grid.time(ofFrame: mark.frame)
-            let markX = x(of: time)
+            let markX = x(of: content.editBounds.boundary(ofFrame: mark.frame))
             NSColor.systemYellow.setFill()
             NSRect(x: markX - 0.5, y: Layout.rangeTop, width: 1.5, height: bounds.height - Layout.rangeTop).fill()
             let bracket = NSBezierPath()
@@ -625,9 +624,10 @@ final class TimelineCanvas: NSView {
         let point = convert(event.locationInWindow, from: nil)
         switch rangeHit(at: point) {
         case let .edge(id, edge):
-            isDraggingEdge = true
-            onRangeDrag(.began(id, edge))
-            onRangeDrag(.moved(to: time(atX: point.x)))
+            guard let range = editState.ranges.first(where: { $0.id == id }) else { return }
+            let edgeX = x(of: edge == .start ? range.start : range.end)
+            edgeGrab = (id, edge, point.x - edgeX, point.x, false)
+            onSelectRange(id)
             return
         case let .range(id):
             onSelectRange(id)
@@ -641,9 +641,16 @@ final class TimelineCanvas: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if isDraggingEdge {
+        if var grab = edgeGrab {
             autoscroll(with: event)
-            onRangeDrag(.moved(to: time(atX: convert(event.locationInWindow, from: nil).x)))
+            let x = convert(event.locationInWindow, from: nil).x
+            if !grab.started {
+                guard x != grab.originalX else { return }
+                grab.started = true
+                edgeGrab = grab
+                onRangeDrag(.began(grab.id, grab.edge))
+            }
+            onRangeDrag(.moved(to: time(atX: x - grab.offset)))
             return
         }
         guard isScrubbing else { return }
@@ -652,10 +659,13 @@ final class TimelineCanvas: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if isDraggingEdge {
-            onRangeDrag(.moved(to: time(atX: convert(event.locationInWindow, from: nil).x)))
-            isDraggingEdge = false
-            onRangeDrag(.ended)
+        if let grab = edgeGrab {
+            edgeGrab = nil
+            if grab.started {
+                let x = convert(event.locationInWindow, from: nil).x
+                onRangeDrag(.moved(to: time(atX: x - grab.offset)))
+                onRangeDrag(.ended)
+            }
             return
         }
         guard isScrubbing else { return }

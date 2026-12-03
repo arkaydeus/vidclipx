@@ -34,8 +34,8 @@ private struct SourceSection: View {
             }
             LabeledContent("File") { Text(media.source.lastPathComponent).textSelection(.enabled) }
             LabeledContent("Size", value: media.record.fingerprint.size.formatted(.byteCount(style: .file)))
-            if let duration = media.duration {
-                LabeledContent("Duration", value: MediaFormatting.timecode(frame: media.frameGrid.frame(at: duration), rate: media.frameGrid.rate))
+            if let duration = MediaFormatting.clock(media.duration?.seconds, includesMilliseconds: true) {
+                LabeledContent("Duration", value: duration)
             }
             LabeledContent("Preview", value: media.plan.displayName)
             HStack {

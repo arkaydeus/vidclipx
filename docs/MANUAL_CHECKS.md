@@ -91,7 +91,7 @@ H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftov
 - [ ] File → Open… (⌘O) an H.264 MP4 from YouTube. The inspector says "Preview: Original file".
 - [ ] Open an HEVC `.mov` from an iPhone. It previews directly, and the picture is the right way up.
 - [ ] Download a video whose best formats are VP9 or AV1 (pick "2160p · VP9 (needs preview proxy)"
-      or Best). When the download finishes, it opens in the editor with "Creating preview proxy…",
+      or Best). With the editor empty, the finished download opens with "Creating preview proxy…",
       a progress bar and a percentage.
 - [ ] While a proxy is being made, click Cancel. The editor returns to "No Video Open", no `ffmpeg`
       is left running, and `~/Library/Caches/VidClipX/media/<key>/` has no `.partial` file.

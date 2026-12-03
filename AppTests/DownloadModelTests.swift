@@ -58,6 +58,38 @@ import VidClipXCore
         #expect(editor.model.media?.source.path == fixture.library.selectedItem?.mediaURL.resolvingSymlinksInPath().path)
     }
 
+    @Test(arguments: [false, true])
+    func completedDownloadPreservesUndoAndRedoHistory(hasRange: Bool) async throws {
+        let fixture = try Fixture(mode: "success")
+        let editor = try EditorFixture()
+        let existing = fixture.libraryFolder.appending(path: "Original.mp4")
+        try Data("existing download".utf8).write(to: existing)
+        await fixture.library.refresh()
+        fixture.library.select(fileNamed: existing.lastPathComponent)
+        let selection = try #require(fixture.library.selection)
+        fixture.library.openSelection(selection, in: editor.model)
+        try await #require(editor.eventually { editor.model.isReady })
+        if hasRange { editor.model.addRange(frames: 3, through: 20) }
+        editor.model.setMasterGain(Decibels(9))
+        editor.model.undoManager.undo()
+        let edit = editor.model.edit
+        fixture.model.openFinishedDownloads(in: editor.model)
+
+        fixture.model.request(videoURL)
+        _ = try await fixture.choice()
+        fixture.model.startDownload()
+        try await #require(fixture.eventually { fixture.model.phase == .idle })
+
+        #expect(fixture.library.items.count == 2)
+        #expect(fixture.library.selection == selection)
+        #expect(editor.model.sourceURL?.lastPathComponent == existing.lastPathComponent)
+        #expect(editor.model.edit == edit)
+        #expect(editor.model.undoManager.canUndo == hasRange)
+        #expect(editor.model.undoManager.canRedo)
+        editor.model.undoManager.redo()
+        #expect(editor.model.edit.masterGain == Decibels(9))
+    }
+
     @Test func failureShowsVerbatimStderrWithUpdateHint() async throws {
         let fixture = try Fixture(mode: "fail")
         fixture.model.request(videoURL)

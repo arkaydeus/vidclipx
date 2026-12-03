@@ -105,6 +105,19 @@ struct EditorView: View {
             return editor.perform(command) ? .handled : .ignored
         }
         .onChange(of: editor.focusRequest) { isFocused = true }
+        .alert(
+            editor.replacementFailure.map { "Couldn’t Open “\($0.url.lastPathComponent)”" } ?? "",
+            isPresented: Binding(
+                get: { editor.replacementFailure != nil },
+                set: { if !$0 { editor.dismissReplacementFailure() } }
+            ),
+            presenting: editor.replacementFailure
+        ) { _ in
+            Button("Try Again") { editor.retry() }
+            Button("Keep Editing", role: .cancel) { editor.dismissReplacementFailure() }
+        } message: { failure in
+            Text(failure.message)
+        }
     }
 }
 
