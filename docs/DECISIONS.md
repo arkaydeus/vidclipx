@@ -148,3 +148,79 @@ ffprobe's container (`format_name`), stream codecs, and AVFoundation playability
   The Library selection follows the open file.
 - A finished download opens in the editor. Quitting during an ingest waits for ffmpeg/ffprobe to
   stop and for partial files to be removed, the same as a download.
+
+## M3 — Editing (2026-12-03)
+
+No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
+`MTAudioProcessingTap`, as the spec intended. The choices below were made during the build.
+
+### Edit model
+- `EditModel` (in `VidClipXCore`) is Codable, with a `version` field (currently 1) for projects
+  and autosave in M6. Times are `RationalTime` values, the package's Codable form of `CMTime`.
+  They are stored in lowest terms, so the model round-trips exactly. Gains are dB numbers;
+  −∞ (mute) is encoded as the string `"-inf"` because JSON has no infinity.
+- Keep-ranges are half-open: `start` is the first kept frame's start, and `end` is the start of
+  the frame after the last kept one (or the end of the source). Edit points are on the preview's
+  frame boundaries (its actual presentation times), so they match what the player shows.
+- Normalization snaps each edge to the nearest boundary inside the source, drops empty ranges,
+  sorts by start and merges overlapping ranges. A merged range keeps the earlier range's
+  identity, gain and fade-in, and takes the fade-out of whichever range ends last. Adjacent
+  ranges (one ends where the next starts) stay separate, which is what a split produces.
+- Adding a range that overlaps others merges them. Dragging an edge stops at the neighbouring
+  range and keeps a range at least one frame long, so drags never merge ranges.
+- Splitting keeps the gain on both halves. The left half keeps the fade-in override and the
+  right half the fade-out override.
+- Master and per-range gains are limited to +12 dB. The master slider goes down to −60 dB, then
+  −∞. The range slider goes down to −40 dB, then −∞.
+
+### Fades
+- Every range fades in at its start and out at its end, including the joins a split creates.
+  Each fade is linear, matching ffmpeg's default `afade` curve, which export uses in M4. A fade
+  is at most half its range, so fade-in and fade-out never overlap.
+- The default length (20 ms) is set in Settings → Editing (0–1000 ms) and is stored in the edit
+  so export and saved projects use the same value. It's a preference, so changing it is not an
+  undo step, and undo keeps the current Settings value. A range can override either edge
+  (0–10 s).
+
+### Undo
+- Each edit replaces the whole `EditModel` and registers the previous one on the window's
+  undo manager. The editor takes that undo manager from SwiftUI's environment, so Edit → Undo/Redo
+  and ⌘Z/⇧⌘Z work through the standard responder chain. Each edit is its own undo group. A drag
+  (a range edge, or a gain slider) is one undo step. Opening another source clears the editor's
+  undo history.
+
+### Edited preview
+- The Edited preview is an `AVMutableComposition` of the preview file (the original, remux or
+  proxy) with each kept range inserted in order. Each track covers only the part of a range it
+  has. The player gets a frame grid built from the kept frames, so stepping, J/K/L and seeks work
+  on the joined clip exactly as they do on the source.
+- The timeline keeps showing the whole source in both modes. In Edited mode the playhead shows the
+  source frame being played, and scrubbing into a gap jumps to the start of the next range. The
+  transport shows the source timecode, plus the position in the edited clip.
+- Gain and fades are applied in an `MTAudioProcessingTap` on the composition's audio track. It
+  evaluates master × range gain × the fade ramps for each sample from the tap's reported time
+  range, and is not limited to `AVAudioMix` volume's 0–1 range. Changing a gain or fade updates
+  the tap at once. Changing range timing rebuilds the composition, after a drag ends, keeping the
+  playhead and playback.
+- The Source preview plays the file unchanged. Its audio also goes through the tap, at unity, so
+  the level meter works in both modes.
+- The toolbar toggle (and Clip → Preview, ⇧⌘E) needs at least one range. Deleting the last range
+  returns to Source. If the composition can't be built or played, the editor falls back to Source
+  and shows why above the picture.
+
+### Level meter
+- The tap records each buffer's peak after gain. The meter shows left and right peaks on a
+  −60…+6 dBFS scale and falls 24 dB per second. It is red above 0 dBFS, where the output clips.
+  It appears in the transport bar and in the inspector's Audio section.
+
+### Keys and menus
+- I, O, Escape (clear marks) and Delete/Forward Delete (delete the selected range, or the one
+  under the playhead) work while the editor has focus, through the same `TransportCommand`
+  mapping as the transport keys. The Clip menu lists them without key equivalents, so typing in
+  the URL field isn't affected. Split at Playhead is ⌘B and Delete Range is ⌘⌫.
+- I and O add a range once both are set. The out point is inclusive: the frame under the playhead
+  is the last kept frame. Setting an out point before the in point (or the reverse) starts over
+  with just the new mark.
+- In the timeline's range lane, clicking a range selects it, and dragging within 5 points of an
+  edge trims that edge. When two ranges touch, the side the pointer is on wins. In the Source
+  preview the picture follows the dragged edge.

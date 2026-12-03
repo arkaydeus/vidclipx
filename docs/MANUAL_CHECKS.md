@@ -132,3 +132,43 @@ H.264, HEVC, VP9 and AV1 sources. Keep Activity Monitor open to watch for leftov
       pages to keep the playhead visible.
 - [ ] Quit (⌘Q) while a proxy is being made. VidClipX exits after stopping ffmpeg.
 
+
+## M3 — Editing
+
+`make test` and `make test-app` cover normalization, undo, composition timing and the gain tap
+(including +12 dB boosts and fades rendered offline and metered in a real AVPlayer). These checks
+are about hearing and seeing the result. Use a file with speech or music, and headphones.
+
+### Ranges
+- [ ] Open a video, click the picture, move to a frame and press I, move later and press O. A
+      blue bar appears in the timeline's range lane from the in frame to the end of the out frame,
+      and the inspector lists it as range 1 with matching timecodes.
+- [ ] Press I with no O: a yellow in mark shows on the timeline and in the inspector. Escape clears it.
+- [ ] Add a range overlapping an existing one: they merge into one.
+- [ ] Put the playhead inside a range and press ⌘B: it splits at the playhead into two ranges.
+- [ ] Select a range (click it in the lane or the list) and press Delete: it is removed.
+- [ ] Hover a range edge in the lane: the pointer becomes a resize cursor. Drag it: the edge
+      moves frame by frame, the picture follows it, and it stops at the neighbouring range.
+- [ ] Edit → Undo (⌘Z) and Redo (⇧⌘Z) step back and forth through add, split, delete, edge drags,
+      gain and fade changes. The menu names each step ("Undo Add Range", "Undo Change Gain"…).
+      A whole drag undoes in one step. Typing in the URL field still undoes typing there.
+
+### Edited preview
+- [ ] With two or more ranges, choose Edited in the toolbar. "Edited preview · N ranges" appears
+      above the picture. Playback plays only the kept ranges, in timeline order, with no gaps, and
+      the timeline playhead jumps over the removed parts.
+- [ ] → and ← step through the kept frames only. Home and End go to the first and last kept frame.
+- [ ] Choose Source: the whole file plays again from the same source frame.
+- [ ] Delete every range while in Edited: the preview switches back to Source.
+
+### Audio
+- [ ] In Edited, raise Master gain to +12 dB on quiet material. It gets clearly louder (not
+      capped at the original level), and the meter reaches the red zone if it clips.
+- [ ] Set one range to −∞ (drag its gain fully left): that range is silent, the others play.
+- [ ] Give one range +6 dB: only that range is louder.
+- [ ] Play across a join of two ranges from different parts of the file. There is no click.
+      Set Settings → Editing → Fade length to 500 ms: the join audibly fades out and in.
+      Set it back to 20 ms.
+- [ ] Turn on Custom fade-in for one range and set 1000 ms: only that range fades in slowly.
+- [ ] The meter in the transport bar moves during playback in both Source and Edited, and falls
+      back to empty a few seconds after stopping.
