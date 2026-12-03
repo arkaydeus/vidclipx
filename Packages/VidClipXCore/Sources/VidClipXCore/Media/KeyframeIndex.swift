@@ -14,13 +14,17 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
     public var packetCount: Int64
     /// The earliest presented packet, used to align source and preview video origins.
     public var firstPresentationPTS: Int64?
+    /// Ascending, unique presentation timestamps of the non-discarded video packets.
+    public var presentationPTS: [Int64]?
 
-    public init(streamIndex: Int, timeBase: RationalTime, keyframePTS: [Int64], packetCount: Int64, firstPresentationPTS: Int64? = nil) {
+    public init(streamIndex: Int, timeBase: RationalTime, keyframePTS: [Int64], packetCount: Int64,
+                firstPresentationPTS: Int64? = nil, presentationPTS: [Int64]? = nil) {
         self.streamIndex = streamIndex
         self.timeBase = timeBase
         self.keyframePTS = keyframePTS
         self.packetCount = packetCount
         self.firstPresentationPTS = firstPresentationPTS
+        self.presentationPTS = presentationPTS
     }
 
     /// An index for sources without video.
@@ -73,7 +77,7 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
         /// The highest timestamp seen, for progress.
         public private(set) var latestPTS: Int64?
         private var isSorted = true
-        private var firstPresentationPTS: Int64?
+        private var presentationPTS: [Int64] = []
 
         public init() {}
 
@@ -107,7 +111,7 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
             guard let time = pts ?? dts else { return }
             latestPTS = Swift.max(latestPTS ?? time, time)
             if let pts, !discard {
-                firstPresentationPTS = min(firstPresentationPTS ?? pts, pts)
+                presentationPTS.append(pts)
             }
             if isKey, time != keyframes.last {
                 if let last = keyframes.last, time < last { isSorted = false }
@@ -118,9 +122,18 @@ public struct KeyframeIndex: Sendable, Hashable, Codable {
         public func build(streamIndex: Int, timeBase: RationalTime) -> KeyframeIndex {
             var pts = keyframes
             if !isSorted { pts = Array(Set(pts)).sorted() }
+            var presented = presentationPTS.sorted()
+            if !presented.isEmpty {
+                var uniqueCount = 1
+                for index in presented.indices.dropFirst() where presented[index] != presented[uniqueCount - 1] {
+                    presented[uniqueCount] = presented[index]
+                    uniqueCount += 1
+                }
+                presented.removeLast(presented.count - uniqueCount)
+            }
             return KeyframeIndex(
                 streamIndex: streamIndex, timeBase: timeBase, keyframePTS: pts, packetCount: packetCount,
-                firstPresentationPTS: firstPresentationPTS
+                firstPresentationPTS: presented.first, presentationPTS: presented
             )
         }
     }

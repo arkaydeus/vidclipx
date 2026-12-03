@@ -11,6 +11,7 @@ struct VidClipXApp: App {
     @State private var downloads: DownloadModel
     @State private var editor: EditorModel
     @State private var editingSettings: EditingSettingsModel
+    @State private var export: ExportModel
     @State private var updater = AppUpdater()
 
     init() {
@@ -31,6 +32,7 @@ struct VidClipXApp: App {
         let editingSettings = EditingSettingsModel()
         let editor = EditorModel(editingSettings: editingSettings, makeIngest: EditorModel.managedIngest(tools))
         downloads.openFinishedDownloads(in: editor)
+        _export = State(initialValue: ExportModel(editor: editor, library: library, makeRun: ExportModel.managedRun(tools)))
         _downloads = State(initialValue: downloads)
         _editor = State(initialValue: editor)
         _editingSettings = State(initialValue: editingSettings)
@@ -45,9 +47,11 @@ struct VidClipXApp: App {
                 .environment(downloads)
                 .environment(editor)
                 .environment(editingSettings)
+                .environment(export)
                 .onAppear {
                     delegate.downloads = downloads
                     delegate.editor = editor
+                    delegate.export = export
                 }
                 .task {
                     let folder = settings.libraryFolder
@@ -57,7 +61,7 @@ struct VidClipXApp: App {
         .defaultSize(width: 1280, height: 800)
         .commands {
             CommandGroup(after: .appInfo) { CheckForUpdatesButton(updater: updater) }
-            VidClipXCommands(editor: editor)
+            VidClipXCommands(editor: editor, export: export)
         }
 
         Settings {
@@ -71,25 +75,30 @@ struct VidClipXApp: App {
 }
 
 
-/// Quitting waits for a running download or ingest to stop its tools and remove partial files.
+/// Quitting waits for a running download, ingest or export to stop its tools and remove partial files.
 @MainActor
 private final class DownloadTerminationDelegate: NSObject, NSApplicationDelegate {
     weak var downloads: DownloadModel?
     weak var editor: EditorModel?
+    weak var export: ExportModel?
     private var isWaiting = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isWaiting { return .terminateLater }
         let downloads = downloads
         let editor = editor
+        let export = export
         downloads?.beginTermination()
         editor?.beginTermination()
-        guard downloads?.hasPendingTask == true || editor?.hasPendingTask == true else { return .terminateNow }
+        export?.beginTermination()
+        guard downloads?.hasPendingTask == true || editor?.hasPendingTask == true || export?.hasPendingTask == true
+        else { return .terminateNow }
         isWaiting = true
         Task {
             async let download: Void? = downloads?.finishForTermination()
             async let ingest: Void? = editor?.finishForTermination()
-            _ = await (download, ingest)
+            async let exporting: Void? = export?.finishForTermination()
+            _ = await (download, ingest, exporting)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

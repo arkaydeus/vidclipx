@@ -194,7 +194,7 @@ flowchart LR
   - The re-encode path uses `filter_complex`: per-range `trim`/`atrim`, `volume` and
     `afade`, then `concat`, then the VideoToolbox encoder.
 - **Caches** (proxies, waveforms, thumbnails, keyframe indexes) live in
-  `~/Library/Caches/VidClipX`, keyed by a hash of the source file's path, size and mtime.
+  `~/Library/Caches/VidClipX`, keyed by a hash of the source file's path, identity, size and version timestamps.
 
 ## 6. Smart render (passthrough) design
 

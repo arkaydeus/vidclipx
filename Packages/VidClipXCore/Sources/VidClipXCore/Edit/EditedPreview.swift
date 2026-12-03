@@ -23,14 +23,14 @@ public final class EditedPreviewBuilder {
     public func sourceTracks() async throws -> (video: AVAssetTrack?, audio: AVAssetTrack?) {
         if let tracks { return tracks }
         let video = try await asset.loadTracks(withMediaType: .video).first
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        var audio = audioTracks.first
-        for track in audioTracks where try await track.load(.isEnabled) {
-            audio = track
-            break
-        }
+        let audio = try await Self.selectAudioTrack(from: asset.loadTracks(withMediaType: .audio))
         tracks = (video, audio)
         return (video, audio)
+    }
+
+    nonisolated static func selectAudioTrack(from tracks: [AVAssetTrack]) async throws -> AVAssetTrack? {
+        for track in tracks where try await track.load(.isEnabled) { return track }
+        return tracks.first
     }
 
     /// The same audio track feeds Source playback, the meter, and the Edited composition.

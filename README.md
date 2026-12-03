@@ -14,8 +14,8 @@ Requires Xcode 27+ (Swift 6) and [mise](https://mise.jdx.dev) (pins XcodeGen).
 mise install        # XcodeGen 2.46.0
 make project        # generate VidClipX.xcodeproj using mise's pinned XcodeGen
 make run            # build and launch
-make test           # VidClipXCore unit tests
-make test-app       # app tests: tools, downloads, editor and editing
+make test           # VidClipXCore unit and media integration tests
+make test-app       # app tests: tools, downloads, editor, editing and export
 make test-network   # download the real pinned tools into a temp dir and run them
 ```
 
@@ -37,6 +37,11 @@ ffmpeg/ffprobe installed (launch the app once), and are skipped otherwise.
 In the editor, I and O mark keep-ranges. Ranges can be split (⌘B), deleted and trimmed on the
 timeline, with master and per-range gain and edge fades. Every edit can be undone. The toolbar's
 Source/Edited toggle previews the whole file or only the kept ranges joined.
+
+Export (toolbar, or File → Export…, ⌘E) joins the kept ranges into one H.264 or HEVC file with
+the Mac's hardware encoder, with the gains and fades applied. It always reads the original file
+(never the preview proxy) and saves to `<library>/Exports` by default. Passthrough (smart render)
+is listed but arrives in a later update.
 
 Downloads go to `~/Movies/VidClipX` by default (Settings → Downloads), named
 `<title> [<id>].<ext>` with yt-dlp's info JSON and a jpg thumbnail beside each file.

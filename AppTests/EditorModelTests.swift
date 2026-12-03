@@ -253,6 +253,24 @@ import VidClipXCore
         #expect(failure.message.contains("Settings → Tools"))
     }
 
+    @Test func openingAReplacementPausesTheRetainedPlayer() async throws {
+        let fixture = try EditorFixture()
+        let editor = fixture.model
+        editor.open(try fixture.file("original.mov"))
+        try await #require(fixture.eventually { editor.isReady })
+        let item = try #require(editor.player.player.currentItem)
+        editor.player.shuttleForward()
+        #expect(editor.player.rate > 0)
+        fixture.ingest.hold = true
+        editor.open(try fixture.file("replacement.mov"))
+        try await #require(fixture.eventually { fixture.ingest.calls == 2 })
+        #expect(editor.player.player.currentItem === item)
+        #expect(editor.player.rate == 0)
+        #expect(editor.player.player.rate == 0)
+        editor.cancelOpening()
+        try await #require(fixture.eventually { editor.isReady && !editor.hasPendingTask })
+    }
+
     @Test func corruptOrCancelledReplacementPreservesTheEditAndHistory() async throws {
         let fixture = try EditorFixture()
         let editor = fixture.model

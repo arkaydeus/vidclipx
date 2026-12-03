@@ -4,6 +4,8 @@ import Foundation
 public struct MediaProbe: Sendable, Hashable, Codable {
     public struct Stream: Sendable, Hashable, Codable {
         public var index: Int
+        /// The container track ID, for matching QuickTime streams to AVFoundation tracks.
+        public var id: String?
         public var codecType: String?
         public var codecName: String?
         public var codecTagString: String?
@@ -11,6 +13,7 @@ public struct MediaProbe: Sendable, Hashable, Codable {
         public var width: Int?
         public var height: Int?
         public var pixelFormat: String?
+        public var bitsPerRawSample: String?
         public var rFrameRate: String?
         public var avgFrameRate: String?
         public var timeBase: String?
@@ -39,11 +42,12 @@ public struct MediaProbe: Sendable, Hashable, Codable {
         }
 
         enum CodingKeys: String, CodingKey {
-            case index, profile, width, height, duration, channels, disposition
+            case index, id, profile, width, height, duration, channels, disposition
             case codecType = "codec_type"
             case codecName = "codec_name"
             case codecTagString = "codec_tag_string"
             case pixelFormat = "pix_fmt"
+            case bitsPerRawSample = "bits_per_raw_sample"
             case rFrameRate = "r_frame_rate"
             case avgFrameRate = "avg_frame_rate"
             case timeBase = "time_base"
@@ -178,6 +182,14 @@ public struct MediaInfo: Sendable, Hashable, Codable {
         public var sampleRate: Int?
         public var channels: Int?
         public var channelLayout: String?
+
+        init(stream: MediaProbe.Stream) {
+            streamIndex = stream.index
+            codec = stream.codecName ?? "unknown"
+            sampleRate = stream.sampleRate.flatMap(Int.init)
+            channels = stream.channels
+            channelLayout = stream.channelLayout
+        }
     }
 
     public var probe: MediaProbe
@@ -201,13 +213,7 @@ public struct MediaInfo: Sendable, Hashable, Codable {
             )
         }
         let audioStream = probe.streams.first { $0.codecType == "audio" && $0.codecName != nil }
-        audio = audioStream.map { stream in
-            Audio(
-                streamIndex: stream.index, codec: stream.codecName ?? "unknown",
-                sampleRate: stream.sampleRate.flatMap { Int($0) }, channels: stream.channels,
-                channelLayout: stream.channelLayout
-            )
-        }
+        audio = audioStream.map(Audio.init(stream:))
         var duration = probe.format?.duration.flatMap { RationalTime(decimalSeconds: $0) }
         if duration == nil || duration == .zero, let videoStream,
            let ticks = videoStream.durationTS, let base = videoStream.timeBase.flatMap(Self.timeBase) {
