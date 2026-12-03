@@ -32,7 +32,7 @@ import Testing
         let edit = EditModel(ranges: [KeepRange(start: .zero, end: RationalTime(value: 3, timescale: 1))])
         return ExportEngine.Job(
             source: ExportSource(url: directory.url.appending(path: "source.mp4"), info: exportInfo()),
-            edit: edit, options: .default, destination: destination
+            edit: edit, options: ExportOptions(mode: .h264), destination: destination
         )
     }
 

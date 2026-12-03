@@ -11,16 +11,29 @@ public struct ExportSource: Sendable, Hashable {
     /// preview and the original place their first video frame differently.
     public var timelineOffset: RationalTime
     public var fingerprint: SourceFingerprint?
+    /// The video's keyframes as raw presentation timestamps in its stream timebase, ascending
+    /// (spec §6). Passthrough plans its segments from these.
+    public var keyframePTS: [Int64]
+    /// Every video frame's presentation timestamp in the stream timebase, ascending, when known.
+    /// Passthrough uses it to count frames and to recognise the end of the stream.
+    public var framePTS: [Int64]?
+    /// Where the video ends on the edit timeline; Snap to keyframes moves an end there when no
+    /// keyframe follows it.
+    public var videoEnd: RationalTime?
     private var originalPresentationPTS: [Int64]?
     private var previewPresentationTimes: [RationalTime]?
 
     public init(
-        url: URL, info: MediaInfo, timelineOffset: RationalTime = .zero, fingerprint: SourceFingerprint? = nil
+        url: URL, info: MediaInfo, timelineOffset: RationalTime = .zero, fingerprint: SourceFingerprint? = nil,
+        keyframePTS: [Int64] = [], framePTS: [Int64]? = nil, videoEnd: RationalTime? = nil
     ) {
         self.url = url
         self.info = info
         self.timelineOffset = timelineOffset
         self.fingerprint = fingerprint
+        self.keyframePTS = keyframePTS
+        self.framePTS = framePTS
+        self.videoEnd = videoEnd
     }
 
     /// The original behind an opened source, aligned with the preview the edit was made on.
@@ -32,6 +45,11 @@ public struct ExportSource: Sendable, Hashable {
             offset = media.keyframes.time(ofPTS: firstPTS) - containerStart - firstPreview
         }
         self.init(url: media.source, info: media.info, timelineOffset: offset, fingerprint: media.record.fingerprint)
+        if media.keyframes.timeBase == media.info.video?.timeBase {
+            keyframePTS = media.keyframes.keyframePTS
+            framePTS = media.keyframes.presentationPTS
+        }
+        videoEnd = media.record.previewTiming?.videoEnd ?? media.duration
         if let times = media.record.previewTiming?.videoFrameTimes,
            let points = media.keyframes.presentationPTS, times.count == points.count,
            media.keyframes.timeBase == media.info.video?.timeBase {
@@ -63,6 +81,24 @@ public struct ExportSource: Sendable, Hashable {
         let adjustment = numerator >= 0 ? denominator / 2 : -denominator / 2
         return Int64(clamping: (numerator + adjustment) / denominator)
     }
+
+    /// The edit-timeline time of the source frame presented at `pts` (the inverse of
+    /// `videoBoundary`): exact for frames of the preview's packet map, otherwise converted
+    /// through the timeline offset.
+    func editTime(ofPTS pts: Int64, in timeBase: RationalTime) -> RationalTime {
+        if let times = previewPresentationTimes, let points = originalPresentationPTS {
+            var low = 0
+            var high = points.count
+            while low < high {
+                let middle = low + (high - low) / 2
+                if points[middle] < pts { low = middle + 1 } else { high = middle }
+            }
+            if low < points.count, points[low] == pts { return times[low] }
+        }
+        let original = RationalTime(reducing: Int128(pts) * Int128(timeBase.value), over: Int128(timeBase.timescale))
+            ?? RationalTime(seconds: Double(pts) * timeBase.seconds, timescale: 1_000_000)
+        return original - containerStart - timelineOffset
+    }
 }
 
 public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
@@ -75,6 +111,9 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
     case ffmpegFailed(String)
     case missingOutput
     case cannotSave(path: String, reason: String)
+    /// Passthrough can't produce a file that passes its checks, or can't match the source at
+    /// the cuts. The user picks Snap to keyframes or Full re-encode instead (spec §6).
+    case passthroughNeedsFallback(String)
 
     public var description: String {
         switch self {
@@ -96,6 +135,8 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
             "ffmpeg finished without writing the clip."
         case let .cannotSave(path, reason):
             "VidClipX couldn’t save the clip to \(path): \(reason)"
+        case let .passthroughNeedsFallback(reason):
+            "Passthrough can’t export this clip accurately. \(reason)"
         }
     }
 }

@@ -45,7 +45,7 @@ func exportInfo(
     }
 
     func plan(
-        _ options: ExportOptions = .default, info: MediaInfo = exportInfo(), edit: EditModel? = nil,
+        _ options: ExportOptions = ExportOptions(mode: .h264), info: MediaInfo = exportInfo(), edit: EditModel? = nil,
         offset: RationalTime = .zero
     ) throws -> ExportPlan {
         try ExportPlanner.plan(
@@ -113,6 +113,7 @@ func exportInfo(
 
     @Test func emptyEditsAndPassthroughAreRejected() throws {
         #expect(throws: ExportError.nothingToExport) { try plan(edit: EditModel()) }
+        // Passthrough is planned by SmartRenderPlanner, not as one ffmpeg run.
         #expect(throws: ExportError.self) { try plan(ExportOptions(mode: .passthrough)) }
     }
 
@@ -130,10 +131,13 @@ func exportInfo(
 
     // MARK: Codecs and options
 
-    @Test func defaultPresetIsH264ConstantQualityAtSourceSizeInAFaststartMP4() throws {
+    @Test func defaultPresetIsPassthroughAndTheH264FallbackIsConstantQualityAtSourceSizeInAFaststartMP4() throws {
         #expect(ExportOptions.default == ExportOptions(
-            mode: .h264, resolution: .source, quality: .constantQuality(65), frameRate: .source, container: .mp4
+            mode: .passthrough, resolution: .source, quality: .constantQuality(65), frameRate: .source, container: .mp4
         ))
+        #expect(ExportOptions.default.adjusted(for: exportInfo(codec: "h264")).mode == .passthrough)
+        #expect(ExportOptions.default.adjusted(for: exportInfo(codec: "hevc")).mode == .passthrough)
+        #expect(ExportOptions.default.adjusted(for: exportInfo(codec: "vp9")) == ExportOptions(mode: .h264))
         let arguments = try plan().arguments
         #expect(value(after: "-c:v", in: arguments) == "h264_videotoolbox")
         #expect(value(after: "-q:v", in: arguments) == "65")
@@ -190,30 +194,30 @@ func exportInfo(
     @Test(arguments: [("24", "24000/1001"), ("30", "30000/1001"), ("60", "60000/1001")])
     func fractionalRateBelowTheSourceGetsAFilter(source: String, selected: String) throws {
         let rate = try #require(FrameRate(selected))
-        let options = ExportOptions(frameRate: .fixed(rate))
+        let options = ExportOptions(mode: .h264, frameRate: .fixed(rate))
         #expect(filterGraph(try plan(options, info: exportInfo(rate: source))).contains("fps=\(rate)"))
         #expect(!ExportFrameRate.fixed(FrameRate(source)!).isAvailable(sourceRate: rate))
     }
 
     @Test func bitrateQualityUsesATargetBitrate() throws {
-        let arguments = try plan(ExportOptions(quality: .bitrate(kilobits: 12_000))).arguments
+        let arguments = try plan(ExportOptions(mode: .h264, quality: .bitrate(kilobits: 12_000))).arguments
         #expect(value(after: "-b:v", in: arguments) == "12000k")
         #expect(!arguments.contains("-q:v"))
-        #expect(value(after: "-q:v", in: try plan(ExportOptions(quality: .constantQuality(250))).arguments) == "100")
+        #expect(value(after: "-q:v", in: try plan(ExportOptions(mode: .h264, quality: .constantQuality(250))).arguments) == "100")
         #expect(ExportQuality.suggestedBitrate(shortSide: 1080) == 8000)
         #expect(ExportQuality.suggestedBitrate(shortSide: 2160) == 40_000)
     }
 
     @Test func resolutionScalesDownByTheShortSideAndNeverUpscales() throws {
-        let p720 = filterGraph(try plan(ExportOptions(resolution: .p720)))
+        let p720 = filterGraph(try plan(ExportOptions(mode: .h264, resolution: .p720)))
         #expect(p720.contains("[vc]scale=w='if(gte(iw,ih),-2,min(iw,720))':h='if(gte(iw,ih),min(ih,720),-2)',format=yuv420p[vout]"))
         // Portrait 1080×1920 to 720p is 720 wide.
-        let portrait = filterGraph(try plan(ExportOptions(resolution: .p720), info: exportInfo(width: 1080, height: 1920)))
+        let portrait = filterGraph(try plan(ExportOptions(mode: .h264, resolution: .p720), info: exportInfo(width: 1080, height: 1920)))
         #expect(portrait.contains("min(iw,720)"))
 
         // 2160p and 1080p from a 1080p source keep the source size: no scale at all.
-        #expect(!filterGraph(try plan(ExportOptions(resolution: .p2160))).contains("scale="))
-        #expect(!filterGraph(try plan(ExportOptions(resolution: .p1080))).contains("scale="))
+        #expect(!filterGraph(try plan(ExportOptions(mode: .h264, resolution: .p2160))).contains("scale="))
+        #expect(!filterGraph(try plan(ExportOptions(mode: .h264, resolution: .p1080))).contains("scale="))
         #expect(!ExportResolution.p1440.isAvailable(sourceShortSide: 1080))
         #expect(ExportResolution.p1080.isAvailable(sourceShortSide: 1080))
         #expect(ExportResolution.p2160.isAvailable(sourceShortSide: nil))
@@ -226,13 +230,13 @@ func exportInfo(
 
     @Test func frameRateIsLoweredButNeverRaised() throws {
         let rate = FrameRate(numerator: 24000, denominator: 1001)!
-        let lowered = try plan(ExportOptions(frameRate: .fixed(rate)), info: exportInfo(rate: "60/1"))
+        let lowered = try plan(ExportOptions(mode: .h264, frameRate: .fixed(rate)), info: exportInfo(rate: "60/1"))
         #expect(filterGraph(lowered).contains("fps=24000/1001,format=yuv420p[vout]"))
         #expect(value(after: "-g", in: lowered.arguments) == "48")
 
-        let raised = try plan(ExportOptions(frameRate: .fixed(FrameRate(numerator: 60, denominator: 1)!)))
+        let raised = try plan(ExportOptions(mode: .h264, frameRate: .fixed(FrameRate(numerator: 60, denominator: 1)!)))
         #expect(!filterGraph(raised).contains("fps="))
-        let same = try plan(ExportOptions(frameRate: .fixed(FrameRate(numerator: 24, denominator: 1)!)))
+        let same = try plan(ExportOptions(mode: .h264, frameRate: .fixed(FrameRate(numerator: 24, denominator: 1)!)))
         #expect(!filterGraph(same).contains("fps="))
 
         let source = FrameRate(numerator: 30, denominator: 1)!
@@ -242,13 +246,13 @@ func exportInfo(
     }
 
     @Test func movOutputsUseTheQuickTimeMuxerWithoutFaststart() throws {
-        let arguments = try plan(ExportOptions(container: .mov)).arguments
+        let arguments = try plan(ExportOptions(mode: .h264, container: .mov)).arguments
         #expect(value(after: "-f", in: arguments) == "mov")
         #expect(!arguments.contains("-movflags"))
     }
 
     @Test func optionsAboveTheSourceFallBackToTheDefaults() {
-        let info = exportInfo(width: 1280, height: 720, rate: "25/1")
+        let info = exportInfo(codec: "vp9", width: 1280, height: 720, rate: "25/1")
         let adjusted = ExportOptions(
             mode: .passthrough, resolution: .p1080, quality: .bitrate(kilobits: 5000),
             frameRate: .fixed(FrameRate(numerator: 30, denominator: 1)!), container: .mov
@@ -258,14 +262,16 @@ func exportInfo(
 
     // MARK: Passthrough and naming
 
-    @Test func passthroughIsShownDisabledWithAReasonForEveryCodec() {
-        for codec in ["h264", "hevc", "vp9", "av1"] {
+    @Test func passthroughIsOfferedOnlyForH264AndHEVCVideo() {
+        #expect(ExportMode.passthrough.availability(for: exportInfo(codec: "h264")).isAvailable)
+        #expect(ExportMode.passthrough.availability(for: exportInfo(codec: "hevc")).isAvailable)
+        for codec in ["vp9", "av1", "mpeg4"] {
             let availability = ExportMode.passthrough.availability(for: exportInfo(codec: codec))
             #expect(!availability.isAvailable)
-            #expect(availability.reason?.isEmpty == false)
+            #expect(availability.reason?.contains("needs H.264 or HEVC") == true)
         }
         #expect(ExportMode.passthrough.availability(for: exportInfo(codec: "vp9")).reason?.contains("VP9") == true)
-        #expect(ExportMode.passthrough.availability(for: exportInfo(codec: "hevc")).reason?.contains("later update") == true)
+        #expect(ExportMode.passthrough.availability(for: exportInfo(video: false)).reason == "Passthrough needs a video source.")
         #expect(ExportMode.h264.availability(for: exportInfo(codec: "av1")).isAvailable)
         #expect(ExportMode.hevc.availability(for: exportInfo(codec: "vp9")).isAvailable)
     }

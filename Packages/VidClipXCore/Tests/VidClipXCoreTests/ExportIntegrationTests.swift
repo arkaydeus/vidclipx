@@ -161,7 +161,7 @@ struct ExportIntegrationTests {
 
         var before = EditModel()
         before.addRange(frames: 0, through: 1, in: bounds)
-        let beforeOutput = try await export(media, edit: before, options: .default, name: "before.mp4")
+        let beforeOutput = try await export(media, edit: before, options: .h264Reencode, name: "before.mp4")
         #expect(try await frameIndexes(beforeOutput) == [0, 1])
         let beforePTS = try await frameTimestamps(beforeOutput)
         try #require(beforePTS.count == 2)
@@ -170,7 +170,7 @@ struct ExportIntegrationTests {
 
         var after = EditModel()
         after.addRange(frames: 2, through: 3, in: bounds)
-        let afterOutput = try await export(media, edit: after, options: .default, name: "after.mp4")
+        let afterOutput = try await export(media, edit: after, options: .h264Reencode, name: "after.mp4")
         #expect(try await frameIndexes(afterOutput) == [2, 3])
         let afterPTS = try await frameTimestamps(afterOutput)
         try #require(afterPTS.count == 2)
@@ -185,7 +185,7 @@ struct ExportIntegrationTests {
         var edit = EditModel()
         let kept: [Int64] = [0, 12, 35]
         for frame in kept { edit.addRange(frames: frame, through: frame, in: bounds) }
-        let output = try await export(media, edit: edit, options: .default, name: "one-frame-ranges.mp4")
+        let output = try await export(media, edit: edit, options: .h264Reencode, name: "one-frame-ranges.mp4")
         #expect(try await frameIndexes(output) == kept.map(Int.init))
         let times = try await frameTimestamps(output)
         try #require(times.count == kept.count)
@@ -213,7 +213,7 @@ struct ExportIntegrationTests {
         let trackID = try #require(preview.audioTrackID)
         let reference = try await EditedPreviewTests.render(preview.composition, mix: tap.audioMix(trackID: trackID))
 
-        let output = try await export(media, edit: edit, options: .default, name: "late.mp4")
+        let output = try await export(media, edit: edit, options: .h264Reencode, name: "late.mp4")
         let pcm = try await samples(output)
         #expect(peak(reference, from: 0, to: 0.48) < 0.001)
         #expect(peak(pcm, from: 0, to: 0.48) < 0.001)
@@ -224,7 +224,7 @@ struct ExportIntegrationTests {
 
         var silent = EditModel()
         silent.addRange(frames: 0, through: 5, in: bounds)
-        let silentOutput = try await export(media, edit: silent, options: .default, name: "silent.mp4")
+        let silentOutput = try await export(media, edit: silent, options: .h264Reencode, name: "silent.mp4")
         let silentPCM = try await samples(silentOutput)
         #expect(silentPCM.count >= 12_000)
         #expect(peak(silentPCM, from: 0, to: 0.25) < 0.001)
@@ -254,7 +254,7 @@ struct ExportIntegrationTests {
         edit.addRange(frames: 0, through: 23, in: bounds)
         let preview = try await builder.makePreview(for: EditedTimeline(edit: edit, bounds: bounds))
         let reference = try await EditedPreviewTests.render(preview.composition, mix: nil)
-        let output = try await export(media, edit: edit, options: .default, name: "alternate.mp4")
+        let output = try await export(media, edit: edit, options: .h264Reencode, name: "alternate.mp4")
         #expect(try await probe(output).audio?.codec_name == "aac")
         let referencePeak = peak(reference, from: 0.1, to: 0.9)
         let outputPeak = peak(try await samples(output), from: 0.1, to: 0.9)
@@ -267,7 +267,7 @@ struct ExportIntegrationTests {
         var edit = EditModel()
         edit.addRange(frames: 0, through: 14, in: EditBounds(grid: media.frameGrid, duration: media.duration))
         edit.addRange(frames: 30, through: 44, in: EditBounds(grid: media.frameGrid, duration: media.duration))
-        let options = ExportOptions(frameRate: .fixed(FrameRate("30000/1001")!))
+        let options = ExportOptions(mode: .h264, frameRate: .fixed(FrameRate("30000/1001")!))
         let output = try await export(media, edit: edit, options: options, name: "fractional.mp4")
         let video = try #require(try await probe(output).video)
         #expect(video.r_frame_rate == "30000/1001")
@@ -278,7 +278,7 @@ struct ExportIntegrationTests {
         let media = try await ingestor.ingest(try await indexedSource())
         let edit = multiRangeEdit(on: media)
         #expect(edit.duration == RationalTime(value: 1, timescale: 1))
-        let output = try await export(media, edit: edit, options: .default, name: "Indexed (clip).mp4")
+        let output = try await export(media, edit: edit, options: .h264Reencode, name: "Indexed (clip).mp4")
 
         let probed = try await probe(output)
         let video = try #require(probed.video)
@@ -339,7 +339,7 @@ struct ExportIntegrationTests {
         var edit = EditModel()
         edit.addRange(frames: 0, through: 11, in: bounds)
         edit.addRange(frames: 24, through: 35, in: bounds)
-        let output = try await export(media, edit: edit, options: .default, name: "\(source.name) (clip).mp4")
+        let output = try await export(media, edit: edit, options: .h264Reencode, name: "\(source.name) (clip).mp4")
 
         let probed = try await probe(output)
         let video = try #require(probed.video)
@@ -371,4 +371,9 @@ struct ExportIntegrationTests {
         #expect(video.nb_frames == "24")
         #expect(abs(seconds(video.duration) - 2) <= 1.0 / 12)
     }
+}
+
+extension ExportOptions {
+    /// The M4 re-encode preset (H.264, source size and rate, constant quality, MP4).
+    static let h264Reencode = ExportOptions(mode: .h264)
 }
