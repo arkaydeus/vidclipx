@@ -134,6 +134,24 @@ private func frame(_ n: Int64) -> RationalTime { bounds24.boundary(ofFrame: n) }
 }
 
 @Suite struct EditModelEditingTests {
+    @Test func addingAContainedRangeWithTheSameStartPreservesItsAudioSettings() {
+        let original = KeepRange(start: frame(6), end: frame(20), gain: Decibels(-5), fadeIn: t(1, 10))
+        var edit = EditModel(ranges: [original])
+        #expect(edit.addRange(frames: 6, through: 10, in: bounds24) == original.id)
+        #expect(edit.ranges == [original])
+        #expect(edit.addRange(frames: 6, through: 24, in: bounds24) == original.id)
+        #expect(edit.ranges.first?.gain == original.gain)
+        #expect(edit.ranges.first?.fadeIn == original.fadeIn)
+        #expect(edit.ranges.first?.end == frame(25))
+    }
+
+    @Test func inclusiveFrameRangeClampsExtremeEndpointsBeforeAdvancing() {
+        var edit = EditModel()
+        edit.addRange(frames: .max, through: 6, in: bounds24)
+        #expect(edit.ranges.first?.start == frame(6))
+        #expect(edit.ranges.first?.end == bounds24.end)
+    }
+
     @Test func addsARangeFromInAndOutFrames() throws {
         var edit = EditModel()
         let idResult = edit.addRange(frames: 30, through: 12, in: bounds24)

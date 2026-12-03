@@ -41,7 +41,9 @@ final class ExportModel {
 
     typealias Run = @Sendable (ExportEngine.Job, @escaping @Sendable (ExportProgress) -> Void) async throws -> URL
     /// Asks where to save: the suggested folder and name. Nil when the user cancels.
-    typealias ChooseDestination = @MainActor (_ folder: URL, _ name: String, _ container: ExportContainer) -> URL?
+    typealias ChooseDestination = @MainActor (
+        _ folder: URL, _ name: String, _ container: ExportContainer
+    ) -> ExportEngine.Destination?
 
     private(set) var phase: Phase = .idle
     /// The sheet's choices. They persist while the app runs and start at the default preset.
@@ -121,6 +123,13 @@ final class ExportModel {
 
     func dismissSheet() { request = nil }
 
+    func setTargetBitrate(megabits: Double) {
+        guard !megabits.isNaN else { return }
+        let range = ExportQuality.bitrateRange
+        let clamped = min(max(megabits, Double(range.lowerBound) / 1000), Double(range.upperBound) / 1000)
+        options.quality = .bitrate(kilobits: Int((clamped * 1000).rounded()))
+    }
+
     func availability(of mode: ExportMode) -> ExportAvailability {
         guard let request else { return .unavailable("Open a source first.") }
         return mode.availability(for: request.source.info)
@@ -133,9 +142,9 @@ final class ExportModel {
         let folder = ExportNaming.exportsFolder(in: library.folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = ExportNaming.suggestedFileName(title: request.title, container: options.container)
-        guard let destination = chooseDestination(folder, name, options.container) else { return }
+        guard let approval = chooseDestination(folder, name, options.container) else { return }
         self.request = nil
-        start(ExportEngine.Job(source: request.source, edit: request.edit, options: options, destination: destination))
+        start(ExportEngine.Job(source: request.source, edit: request.edit, options: options, approval: approval))
     }
 
     // MARK: Running
@@ -222,8 +231,18 @@ final class ExportModel {
 
     // MARK: Save panel
 
-    static func runSavePanel(folder: URL, name: String, container: ExportContainer) -> URL? {
+    private final class SavePanelDelegate: NSObject, NSOpenSavePanelDelegate {
+        var destination: ExportEngine.Destination?
+
+        func panel(_ sender: Any, validate url: URL) throws {
+            destination = ExportEngine.Destination(url)
+        }
+    }
+
+    static func runSavePanel(folder: URL, name: String, container: ExportContainer) -> ExportEngine.Destination? {
         let panel = NSSavePanel()
+        let delegate = SavePanelDelegate()
+        panel.delegate = delegate
         panel.directoryURL = folder
         panel.nameFieldStringValue = name
         panel.allowedContentTypes = [container == .mp4 ? .mpeg4Movie : .quickTimeMovie]
@@ -231,6 +250,8 @@ final class ExportModel {
         panel.isExtensionHidden = false
         panel.prompt = "Export"
         panel.message = "Choose where to save the exported clip."
-        return panel.runModal() == .OK ? panel.url : nil
+        guard panel.runModal() == .OK, let url = panel.url, let destination = delegate.destination,
+              destination.url == url.standardizedFileURL else { return nil }
+        return destination
     }
 }

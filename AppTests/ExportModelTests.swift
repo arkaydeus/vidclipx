@@ -73,7 +73,7 @@ import VidClipXCore
                 makeRun: { toolsReady ? { @Sendable job, progress in try await run.run(job, progress: progress) } : nil },
                 chooseDestination: { folder, name, container in
                     harness?.chosen = (folder, name, container)
-                    return harness?.destination
+                    return harness?.destination.map(ExportEngine.Destination.init)
                 },
                 reveal: { url in harness?.revealed.append(url) }
             )
@@ -87,6 +87,20 @@ import VidClipXCore
             editor.model.addRange(frames: 0, through: 23)
             editor.model.addRange(frames: 30, through: 40)
         }
+    }
+
+    @Test func targetBitrateClampsBeforeIntegerConversion() throws {
+        let model = try Harness().model
+        model.setTargetBitrate(megabits: 10_000_000_000_000_000)
+        #expect(model.options.quality == .bitrate(kilobits: ExportQuality.bitrateRange.upperBound))
+        model.setTargetBitrate(megabits: -.infinity)
+        #expect(model.options.quality == .bitrate(kilobits: ExportQuality.bitrateRange.lowerBound))
+        model.setTargetBitrate(megabits: 8.125)
+        #expect(model.options.quality == .bitrate(kilobits: 8_125))
+        model.setTargetBitrate(megabits: .nan)
+        #expect(model.options.quality == .bitrate(kilobits: 8_125))
+        model.setTargetBitrate(megabits: .infinity)
+        #expect(model.options.quality == .bitrate(kilobits: ExportQuality.bitrateRange.upperBound))
     }
 
     @Test func theSheetOpensWithTheDefaultPresetAndPassthroughDisabled() async throws {

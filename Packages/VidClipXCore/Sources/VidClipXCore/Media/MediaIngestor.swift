@@ -117,7 +117,7 @@ public struct IngestedMedia: Sendable, Hashable {
 
 /// Opens a source for preview (spec §4.3): probes it with ffprobe, indexes its keyframes,
 /// and remuxes it or builds an H.264 proxy when AVFoundation can't play it directly.
-/// Results are cached per source version (path, size and mtime) and reused.
+/// Results are cached per source fingerprint and reused.
 public struct MediaIngestor: Sendable {
     public var ffmpeg: URL
     public var ffprobe: URL
@@ -157,19 +157,24 @@ public struct MediaIngestor: Sendable {
             }
         }
 
-        let info: MediaInfo
+        var probedInfo: MediaInfo
         var plan: IngestPlan
         if let cached {
-            info = cached.info
-            plan = cached.plan.kind == .direct ? IngestPlanner.fallback(for: info) : cached.plan
+            probedInfo = cached.plan.kind == .direct ? MediaInfo(probe: cached.info.probe) : cached.info
+            plan = cached.plan.kind == .direct ? IngestPlanner.fallback(for: probedInfo) : cached.plan
         } else {
             progress(IngestProgress(stage: .probing))
-            info = MediaInfo(probe: try await probe(original))
-            plan = try IngestPlanner.plan(for: info)
+            probedInfo = MediaInfo(probe: try await probe(original))
+            plan = try IngestPlanner.plan(for: probedInfo)
             if plan.kind == .direct, !(await isPlayable(original)) {
-                plan = IngestPlanner.fallback(for: info)
+                plan = IngestPlanner.fallback(for: probedInfo)
             }
         }
+        if plan.kind == .direct, probedInfo.container == .quickTime,
+           let selectedAudio = try? await Self.directAudioStream(in: original, info: probedInfo) {
+            probedInfo.audio = selectedAudio
+        }
+        let info = probedInfo
         try Task.checkCancellation()
 
         let staged = plan.kind == .direct ? nil : entry.partialURL(for: entry.previewURL)
@@ -253,6 +258,24 @@ public struct MediaIngestor: Sendable {
             throw IngestError.probeFailed(Self.details(error))
         }
         return try MediaProbe.decode(Data(lines.joined(separator: "\n").utf8))
+    }
+
+    /// Direct QuickTime previews may enable a track other than ffprobe's first audio stream.
+    private static func directAudioStream(in url: URL, info: MediaInfo) async throws -> MediaInfo.Audio? {
+        let streams = info.probe.streams.filter { $0.codecType == "audio" }
+        guard streams.count > 1 else { return info.audio }
+        let tracks = try await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
+        guard let selected = try await EditedPreviewBuilder.selectAudioTrack(from: tracks) else { return nil }
+        if let match = streams.first(where: { stream in
+            guard let id = stream.id else { return false }
+            let number = id.hasPrefix("0x") ? UInt32(id.dropFirst(2), radix: 16) : UInt32(id)
+            return number.map { Int32(bitPattern: $0) == selected.trackID } ?? false
+        }) {
+            return MediaInfo.Audio(stream: match)
+        }
+        guard tracks.count == streams.count, let index = tracks.firstIndex(where: { $0.trackID == selected.trackID })
+        else { return nil }
+        return MediaInfo.Audio(stream: streams[index])
     }
 
     func indexKeyframes(_ source: URL, info: MediaInfo, reporter: ProgressReporter) async throws -> KeyframeIndex {

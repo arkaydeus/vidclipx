@@ -1,8 +1,10 @@
+@preconcurrency import AVFoundation
 import Foundation
 import Testing
 @testable import VidClipXCore
 
 /// Re-encode exports with the managed ffmpeg and VideoToolbox, checked with ffprobe (spec §9).
+@MainActor
 @Suite(.enabled(if: ManagedMediaTools.available, "Managed ffmpeg/ffprobe are not installed"))
 struct ExportIntegrationTests {
     let directory: TemporaryDirectory
@@ -125,7 +127,152 @@ struct ExportIntegrationTests {
 
     func seconds(_ text: String?) -> Double { text.flatMap(Double.init) ?? .nan }
 
+    func frameTimestamps(_ url: URL) async throws -> [Double] {
+        let result = try await ProcessRunner.run(Command(tools.ffprobe, [
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=best_effort_timestamp_time",
+            "-of", "compact=p=0:nk=1", url.path,
+        ]))
+        return result.stdout.split(whereSeparator: \.isNewline).compactMap { line in
+            line.split(separator: "|").first.flatMap(Double.init)
+        }
+    }
+
+    func videoOnlySource(rate: String = "24", presentationFilter: String = "") async throws -> URL {
+        let url = directory.url.appending(path: "video-only.mp4")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=black:s=64x64:r=\(rate),geq=lum='N*5':cb=128:cr=128\(presentationFilter)",
+            "-frames:v", "48", "-c:v", "libx264", "-crf", "8", "-g", "12", "-pix_fmt", "yuv420p",
+            "-fps_mode", "passthrough", "-enc_time_base:v", "filter", url.path,
+        ]), timeout: .seconds(30))
+        return url
+    }
+
     // MARK: Tests
+
+    @Test func variableFrameRateTrimsBothSidesOfAFiveMillisecondGap() async throws {
+        let source = try await videoOnlySource(
+            rate: "25", presentationFilter: ",settb=1/1000,setpts='if(eq(N,2),45,N*40)'"
+        )
+        let media = try await ingestor.ingest(source)
+        let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+        let gap = bounds.boundary(ofFrame: 2) - bounds.boundary(ofFrame: 1)
+        #expect(abs(gap.seconds - 0.005) < 0.00001)
+
+        var before = EditModel()
+        before.addRange(frames: 0, through: 1, in: bounds)
+        let beforeOutput = try await export(media, edit: before, options: .default, name: "before.mp4")
+        #expect(try await frameIndexes(beforeOutput) == [0, 1])
+        let beforePTS = try await frameTimestamps(beforeOutput)
+        try #require(beforePTS.count == 2)
+        #expect(abs(beforePTS[1] - 0.04) < 0.00001)
+        #expect(abs(seconds(try await probe(beforeOutput).video?.duration) - 0.045) < 0.00001)
+
+        var after = EditModel()
+        after.addRange(frames: 2, through: 3, in: bounds)
+        let afterOutput = try await export(media, edit: after, options: .default, name: "after.mp4")
+        #expect(try await frameIndexes(afterOutput) == [2, 3])
+        let afterPTS = try await frameTimestamps(afterOutput)
+        try #require(afterPTS.count == 2)
+        #expect(abs(afterPTS[1] - 0.075) < 0.00001)
+        let afterDuration = seconds(try await probe(afterOutput).video?.duration)
+        #expect(abs(afterDuration - 0.115) < 0.00001)
+    }
+
+    @Test func singleFrameVideoOnlyRangesHaveDistinctTimestampsAndFullDuration() async throws {
+        let media = try await ingestor.ingest(videoOnlySource())
+        let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+        var edit = EditModel()
+        let kept: [Int64] = [0, 12, 35]
+        for frame in kept { edit.addRange(frames: frame, through: frame, in: bounds) }
+        let output = try await export(media, edit: edit, options: .default, name: "one-frame-ranges.mp4")
+        #expect(try await frameIndexes(output) == kept.map(Int.init))
+        let times = try await frameTimestamps(output)
+        try #require(times.count == kept.count)
+        for (index, time) in times.enumerated() { #expect(abs(time - Double(index) / 24) < 0.00001) }
+        #expect(abs(seconds(try await probe(output).video?.duration) - 3.0 / 24) < 0.00001)
+    }
+
+    @Test func lateAudioKeepsThePreviewDelayAndFadeOrigin() async throws {
+        let source = directory.url.appending(path: "late-audio.mov")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=2",
+            "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", source.path,
+        ]), timeout: .seconds(30))
+        let media = try await ingestor.ingest(source)
+        var edit = EditModel()
+        let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+        let rangeID = edit.addRange(frames: 0, through: 47, in: bounds)
+        let id = try #require(rangeID)
+        edit.setFade(.start, ofRange: id, to: RationalTime(value: 1, timescale: 1))
+        let builder = EditedPreviewBuilder(asset: AVURLAsset(url: media.previewURL))
+        let timeline = EditedTimeline(edit: edit, bounds: bounds)
+        let preview = try await builder.makePreview(for: timeline)
+        let tap = AudioGainTap(envelope: timeline.envelope(for: edit))
+        let trackID = try #require(preview.audioTrackID)
+        let reference = try await EditedPreviewTests.render(preview.composition, mix: tap.audioMix(trackID: trackID))
+
+        let output = try await export(media, edit: edit, options: .default, name: "late.mp4")
+        let pcm = try await samples(output)
+        #expect(peak(reference, from: 0, to: 0.48) < 0.001)
+        #expect(peak(pcm, from: 0, to: 0.48) < 0.001)
+        let expectedFade = peak(reference, from: 0.53, to: 0.58)
+        #expect(expectedFade > 0.05 && expectedFade < 0.08)
+        #expect(abs(peak(pcm, from: 0.53, to: 0.58) - expectedFade) < 0.01)
+        #expect(peak(pcm, from: 1, to: 1.1) > 0.1)
+
+        var silent = EditModel()
+        silent.addRange(frames: 0, through: 5, in: bounds)
+        let silentOutput = try await export(media, edit: silent, options: .default, name: "silent.mp4")
+        let silentPCM = try await samples(silentOutput)
+        #expect(silentPCM.count >= 12_000)
+        #expect(peak(silentPCM, from: 0, to: 0.25) < 0.001)
+    }
+
+    @Test func exportUsesTheAudibleQuickTimeTrackSelectedByPreview() async throws {
+        let source = directory.url.appending(path: "alternate-audio.mov")
+        _ = try await ProcessRunner.run(Command(tools.ffmpeg, [
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=2",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=2",
+            "-f", "lavfi", "-i", "sine=f=660:r=48000:d=2",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "pcm_s16le", "-disposition:a:0", "0", "-disposition:a:1", "default", source.path,
+        ]), timeout: .seconds(30))
+        let media = try await ingestor.ingest(source)
+        try #require(media.plan.kind == .direct)
+        let asset = AVURLAsset(url: media.previewURL)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        try #require(tracks.count == 2)
+        let builder = EditedPreviewBuilder(asset: asset)
+        let selected = try await builder.sourceTracks()
+        #expect(selected.audio?.trackID == tracks[1].trackID)
+        #expect(media.info.audio?.streamIndex == 2)
+
+        var edit = EditModel()
+        let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+        edit.addRange(frames: 0, through: 23, in: bounds)
+        let preview = try await builder.makePreview(for: EditedTimeline(edit: edit, bounds: bounds))
+        let reference = try await EditedPreviewTests.render(preview.composition, mix: nil)
+        let output = try await export(media, edit: edit, options: .default, name: "alternate.mp4")
+        #expect(try await probe(output).audio?.codec_name == "aac")
+        let referencePeak = peak(reference, from: 0.1, to: 0.9)
+        let outputPeak = peak(try await samples(output), from: 0.1, to: 0.9)
+        #expect(referencePeak > 0.1)
+        #expect(abs(outputPeak - referencePeak) < 0.02)
+    }
+
+    @Test func aSelectedFractionalRateReachesTheOutput() async throws {
+        let media = try await ingestor.ingest(videoOnlySource(rate: "30"))
+        var edit = EditModel()
+        edit.addRange(frames: 0, through: 14, in: EditBounds(grid: media.frameGrid, duration: media.duration))
+        edit.addRange(frames: 30, through: 44, in: EditBounds(grid: media.frameGrid, duration: media.duration))
+        let options = ExportOptions(frameRate: .fixed(FrameRate("30000/1001")!))
+        let output = try await export(media, edit: edit, options: options, name: "fractional.mp4")
+        let video = try #require(try await probe(output).video)
+        #expect(video.r_frame_rate == "30000/1001")
+        #expect(video.nb_frames == "30")
+    }
 
     @Test func h264MultiRangeExportKeepsOnlyTheRangesWithGainsAndFades() async throws {
         let media = try await ingestor.ingest(try await indexedSource())

@@ -7,7 +7,7 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
 /// A probed source: 1920×1080 H.264 at 24 fps (stream 0) with stereo AAC (stream 1), unless changed.
 func exportInfo(
     codec: String = "h264", width: Int? = 1920, height: Int? = 1080, rate: String? = "24/1",
-    pixelFormat: String? = "yuv420p", video: Bool = true, audio: Bool = true
+    pixelFormat: String? = "yuv420p", video: Bool = true, audio: Bool = true, rawDepth: String? = nil
 ) -> MediaInfo {
     var streams: [MediaProbe.Stream] = []
     if video {
@@ -16,6 +16,7 @@ func exportInfo(
             rFrameRate: rate, avgFrameRate: rate, timeBase: "1/12288"
         )
         stream.pixelFormat = pixelFormat
+        stream.bitsPerRawSample = rawDepth
         streams.append(stream)
     }
     if audio {
@@ -80,33 +81,34 @@ func exportInfo(
 
     @Test func filterGraphTrimsGainsFadesAndConcatenatesInOrder() throws {
         let graph = filterGraph(try plan()).split(separator: ";").map(String.init)
-        // Video is trimmed a quarter frame early (1/96 s) so rounded timestamps never move a cut.
-        #expect(graph[0] == "[0:0]trim=start=0.989583:end=1.989583,setpts=PTS-STARTPTS[v0]")
-        #expect(graph[1] == "[0:1]atrim=start=1:end=2,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.02,afade=t=out:st=0.98:d=0.02[a0]")
-        #expect(graph[2] == "[1:0]trim=start=0.989583:end=2.989583,setpts=PTS-STARTPTS[v1]")
+        #expect(graph[0] == "[0:0]settb=1/12288,trim=start_pts=12288:end_pts=24576,settb=AVTB,setpts=PTS-STARTPTS+0/TB[v0]")
+        #expect(graph[1].hasPrefix("[0:1]atrim=start=1:end=2,asetpts=PTS-(1)/TB,aresample=async=1:first_pts=0,apad=whole_dur=1,atrim=duration=1,"))
+        #expect(graph[1].hasSuffix("afade=t=in:st=0:d=0.02,afade=t=out:st=0.98:d=0.02[a0]"))
+        #expect(graph[2] == "[1:0]settb=1/12288,trim=start_pts=49152:end_pts=73728,settb=AVTB,setpts=PTS-STARTPTS+1/TB[v1]")
+        #expect(graph[3].hasPrefix("[1:1]atrim=start=4:end=6,asetpts=PTS-(4)/TB,"))
         // −6 dB, a 100 ms fade-in override, and no fade-out (override of zero).
-        #expect(graph[3] == "[1:1]atrim=start=1:end=3,asetpts=PTS-STARTPTS,volume=0.501187,afade=t=in:st=0:d=0.1[a1]")
-        #expect(graph[4] == "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][ac]")
-        #expect(graph[5] == "[vc]format=yuv420p[vout]")
-        #expect(graph[6] == "[ac]volume=1.412538[aout]")
-        #expect(graph.count == 7)
+        #expect(graph[3].hasSuffix("volume=0.501187,afade=t=in:st=0:d=0.1[a1]"))
+        #expect(Array(graph.dropFirst(4)) == [
+            "[v0][v1]interleave=n=2[vc]", "[a0][a1]concat=n=2:v=0:a=1[ac]",
+            "[vc]format=yuv420p[vout]", "[ac]volume=1.412538[aout]",
+        ])
     }
 
     @Test func fadesAreLimitedToHalfTheRangeAndSilenceMutes() throws {
         var edit = EditModel(ranges: [KeepRange(start: .zero, end: t(1, 10), gain: .silence, fadeIn: t(1, 1), fadeOut: t(1, 1))])
         edit.setMasterGain(.unity)
         let graph = filterGraph(try plan(edit: edit))
-        #expect(graph.contains("[0:1]atrim=start=0:end=0.1,asetpts=PTS-STARTPTS,volume=0.000000,afade=t=in:st=0:d=0.05,afade=t=out:st=0.05:d=0.05[a0]"))
-        #expect(graph.contains("[0:0]trim=start=0:end=0.089583,"))
+        #expect(graph.contains("atrim=duration=0.1,volume=0.000000,afade=t=in:st=0:d=0.05,afade=t=out:st=0.05:d=0.05[a0]"))
+        #expect(graph.contains("trim=start_pts=0:end_pts=1229,"))
         #expect(graph.hasSuffix("[ac]anull[aout]"))
     }
 
     @Test func timelineOffsetMapsPreviewTimesToTheOriginal() throws {
         let edit = EditModel(ranges: [KeepRange(start: t(3, 1), end: t(4, 1))], defaultFade: .zero)
         let plan = try plan(edit: edit, offset: t(-1, 12))
-        // 3 s − 1/12 s = 2.916667 s; the input seeks 1 s earlier, to 1.916666 s (whole microseconds).
+        // The seek leaves a preroll; the filter uses absolute source timestamps.
         #expect(plan.arguments.contains(["-ss", "1.916666"]))
-        #expect(filterGraph(plan).contains("atrim=start=1.000001:end=2.000001"))
+        #expect(filterGraph(plan).contains("atrim=start=2.916667:end=3.916667"))
     }
 
     @Test func emptyEditsAndPassthroughAreRejected() throws {
@@ -122,7 +124,7 @@ func exportInfo(
 
         let videoOnly = try plan(info: exportInfo(audio: false))
         #expect(!videoOnly.arguments.contains("-c:a"))
-        #expect(filterGraph(videoOnly).contains("concat=n=2:v=1:a=0[vc];"))
+        #expect(filterGraph(videoOnly).contains("[v0][v1]interleave=n=2[vc];"))
         #expect(!filterGraph(videoOnly).contains("atrim"))
     }
 
@@ -163,6 +165,36 @@ func exportInfo(
         #expect(filterGraph(h264).contains("format=yuv420p[vout]"))
     }
 
+    @Test(arguments: ["nv12", "nv16", "yuv410p", "yuyv422"])
+    func eightBitLayoutsUseTheMainProfile(pixelFormat: String) throws {
+        let plan = try plan(ExportOptions(mode: .hevc), info: exportInfo(pixelFormat: pixelFormat))
+        #expect(value(after: "-profile:v", in: plan.arguments) == "main")
+        #expect(filterGraph(plan).contains("format=yuv420p"))
+    }
+
+    @Test(arguments: ["yuv420p10le", "p010le", "p012le", "yuv422p12be", "yuv444p16le", "rgb48le"])
+    func highBitDepthLayoutsUseTheMain10Profile(pixelFormat: String) throws {
+        let plan = try plan(ExportOptions(mode: .hevc), info: exportInfo(pixelFormat: pixelFormat))
+        #expect(value(after: "-profile:v", in: plan.arguments) == "main10")
+        #expect(filterGraph(plan).contains("format=p010le"))
+    }
+
+    @Test func reportedComponentDepthTakesPrecedenceOverTheFormatName() throws {
+        let options = ExportOptions(mode: .hevc)
+        let highDepth = try plan(options, info: exportInfo(pixelFormat: "unknown-format", rawDepth: "12"))
+        #expect(value(after: "-profile:v", in: highDepth.arguments) == "main10")
+        let eightBit = try plan(options, info: exportInfo(pixelFormat: "yuv420p10le", rawDepth: "8"))
+        #expect(value(after: "-profile:v", in: eightBit.arguments) == "main")
+    }
+
+    @Test(arguments: [("24", "24000/1001"), ("30", "30000/1001"), ("60", "60000/1001")])
+    func fractionalRateBelowTheSourceGetsAFilter(source: String, selected: String) throws {
+        let rate = try #require(FrameRate(selected))
+        let options = ExportOptions(frameRate: .fixed(rate))
+        #expect(filterGraph(try plan(options, info: exportInfo(rate: source))).contains("fps=\(rate)"))
+        #expect(!ExportFrameRate.fixed(FrameRate(source)!).isAvailable(sourceRate: rate))
+    }
+
     @Test func bitrateQualityUsesATargetBitrate() throws {
         let arguments = try plan(ExportOptions(quality: .bitrate(kilobits: 12_000))).arguments
         #expect(value(after: "-b:v", in: arguments) == "12000k")
@@ -195,7 +227,7 @@ func exportInfo(
     @Test func frameRateIsLoweredButNeverRaised() throws {
         let rate = FrameRate(numerator: 24000, denominator: 1001)!
         let lowered = try plan(ExportOptions(frameRate: .fixed(rate)), info: exportInfo(rate: "60/1"))
-        #expect(filterGraph(lowered).contains("[vc]fps=24000/1001,format=yuv420p[vout]"))
+        #expect(filterGraph(lowered).contains("fps=24000/1001,format=yuv420p[vout]"))
         #expect(value(after: "-g", in: lowered.arguments) == "48")
 
         let raised = try plan(ExportOptions(frameRate: .fixed(FrameRate(numerator: 60, denominator: 1)!)))

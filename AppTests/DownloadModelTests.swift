@@ -193,8 +193,8 @@ import VidClipXCore
             await refresh.pause()
             return LibraryScanner.scan(folder)
         })
-        var opened: URL?
-        fixture.model.onFinished = { opened = $0 }
+        let editor = EditorModel(makeIngest: { nil })
+        fixture.model.openFinishedDownloads(in: editor)
         fixture.model.request(videoURL)
         _ = try await fixture.choice()
         fixture.model.startDownload()
@@ -204,7 +204,7 @@ import VidClipXCore
         await fixture.model.finishForTermination()
         #expect(fixture.model.phase == .idle)
         #expect(fixture.library.selectedItem == nil)
-        #expect(opened == nil)
+        #expect(editor.state == .empty)
     }
 
     @Test(.timeLimit(.minutes(1)))

@@ -78,8 +78,6 @@ final class DownloadModel {
     private var isTerminating = false
 
     var hasPendingTask: Bool { task != nil }
-    /// Called with the published file when a download finishes.
-    var onFinished: ((URL) -> Void)?
     private weak var finishedDownloadEditor: EditorModel?
 
     init(
@@ -298,7 +296,6 @@ final class DownloadModel {
                     }
                     finishedDownloadEditor?.open(file)
                 }
-                onFinished?(file)
             }
         case .failure(is CancellationError):
             break

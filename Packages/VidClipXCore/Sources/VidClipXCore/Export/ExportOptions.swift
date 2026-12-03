@@ -162,14 +162,8 @@ public enum ExportFrameRate: Sendable, Hashable, Codable {
         return !Self.exceeds(rate, sourceRate)
     }
 
-    /// More than 0.1% faster than `source`.
     static func exceeds(_ rate: FrameRate, _ source: FrameRate) -> Bool {
-        rate.framesPerSecond > source.framesPerSecond * 1.001
-    }
-
-    /// Within 0.1% of `source`.
-    static func matches(_ rate: FrameRate, _ source: FrameRate) -> Bool {
-        abs(rate.framesPerSecond / source.framesPerSecond - 1) <= 0.001
+        Int64(rate.numerator) * Int64(source.denominator) > Int64(source.numerator) * Int64(rate.denominator)
     }
 }
 

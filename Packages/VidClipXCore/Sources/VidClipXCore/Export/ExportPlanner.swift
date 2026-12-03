@@ -10,11 +10,17 @@ public struct ExportSource: Sendable, Hashable {
     /// for the original: its timestamps minus the container's start time. Zero unless the
     /// preview and the original place their first video frame differently.
     public var timelineOffset: RationalTime
+    public var fingerprint: SourceFingerprint?
+    private var originalPresentationPTS: [Int64]?
+    private var previewPresentationTimes: [RationalTime]?
 
-    public init(url: URL, info: MediaInfo, timelineOffset: RationalTime = .zero) {
+    public init(
+        url: URL, info: MediaInfo, timelineOffset: RationalTime = .zero, fingerprint: SourceFingerprint? = nil
+    ) {
         self.url = url
         self.info = info
         self.timelineOffset = timelineOffset
+        self.fingerprint = fingerprint
     }
 
     /// The original behind an opened source, aligned with the preview the edit was made on.
@@ -25,7 +31,37 @@ public struct ExportSource: Sendable, Hashable {
             let containerStart = media.info.probe.format?.startTime.flatMap { RationalTime(decimalSeconds: $0) } ?? .zero
             offset = media.keyframes.time(ofPTS: firstPTS) - containerStart - firstPreview
         }
-        self.init(url: media.source, info: media.info, timelineOffset: offset)
+        self.init(url: media.source, info: media.info, timelineOffset: offset, fingerprint: media.record.fingerprint)
+        if let times = media.record.previewTiming?.videoFrameTimes,
+           let points = media.keyframes.presentationPTS, times.count == points.count,
+           media.keyframes.timeBase == media.info.video?.timeBase {
+            previewPresentationTimes = times
+            originalPresentationPTS = points
+        }
+    }
+
+    var containerStart: RationalTime {
+        info.probe.format?.startTime.flatMap(RationalTime.init(decimalSeconds:)) ?? .zero
+    }
+
+    func videoBoundary(at time: RationalTime, in timeBase: RationalTime) -> Int64 {
+        if let times = previewPresentationTimes, let points = originalPresentationPTS {
+            var low = 0
+            var high = times.count
+            while low < high {
+                let middle = low + (high - low) / 2
+                if times[middle] < time { low = middle + 1 } else { high = middle }
+            }
+            if low < points.count { return points[low] }
+            if let last = points.last, last < .max { return last + 1 }
+        }
+        // When a source has no one-to-one packet map, resolve rounding within one source
+        // tick. A nominal-frame tolerance can cross adjacent frames on a VFR timeline.
+        let original = time + timelineOffset + containerStart
+        let numerator = Int128(original.value) * Int128(timeBase.timescale)
+        let denominator = Int128(original.timescale) * Int128(timeBase.value)
+        let adjustment = numerator >= 0 ? denominator / 2 : -denominator / 2
+        return Int64(clamping: (numerator + adjustment) / denominator)
     }
 }
 
@@ -33,6 +69,8 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
     case nothingToExport
     case modeUnavailable(String)
     case destinationIsSource
+    case destinationChanged(path: String)
+    case sourceChanged
     case cannotCreateFolder(path: String, reason: String)
     case ffmpegFailed(String)
     case missingOutput
@@ -46,6 +84,10 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
             reason
         case .destinationIsSource:
             "The export can’t replace the file it is reading. Choose another name or folder."
+        case let .destinationChanged(path):
+            "The file at \(path) changed after you chose it. Export again to confirm the destination."
+        case .sourceChanged:
+            "The source changed after it was opened. Open it again before exporting."
         case let .cannotCreateFolder(path, reason):
             "VidClipX couldn’t create the folder \(path): \(reason)"
         case let .ffmpegFailed(details):
@@ -61,7 +103,7 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
 /// The ffmpeg invocation for one export.
 public struct ExportPlan: Sendable, Hashable {
     public var arguments: [String]
-    /// The file ffmpeg writes (a staging file next to the destination).
+    /// The file ffmpeg writes inside the staging directory.
     public var output: URL
     /// The joined duration of the kept ranges: the output's expected length.
     public var duration: RationalTime
@@ -70,11 +112,9 @@ public struct ExportPlan: Sendable, Hashable {
 /// Builds the ffmpeg arguments for a re-encode export (spec §4.7, §5). Pure, so every option
 /// is unit-tested.
 ///
-/// Each keep-range is its own input, opened with `-ss` a little before the range so ffmpeg
-/// seeks instead of decoding the whole source. In `filter_complex`, `trim`/`atrim` cut the range
-/// exactly, `setpts`/`asetpts` restart it at zero, `volume` applies the range gain and `afade`
-/// the linear edge fades (matching the Edited preview). `concat` joins the ranges in order;
-/// then come the master `volume`, `scale`, `fps` and pixel format, and the VideoToolbox encoder.
+/// Each range seeks into the original independently. Video keeps its source timestamps until
+/// trimming, then moves to its planned position in the edit. Audio uses the same range origin,
+/// fills uncovered time with silence and applies gains and fades before the ranges are joined.
 public enum ExportPlanner {
     /// How far before each range its input starts, so the cut never depends on seek accuracy.
     static let preroll = RationalTime(value: 1, timescale: 1)
@@ -94,65 +134,81 @@ public enum ExportPlanner {
             throw ExportError.modeUnavailable("This source has no video or audio to export.")
         }
 
-        var arguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        var arguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-copyts"]
         var filters: [String] = []
-        var concatInputs = ""
-        // Video frames are kept when their timestamp is in [start − ε, end − ε): a quarter frame
-        // absorbs timestamp rounding (e.g. WebM's milliseconds) without moving a cut.
-        let epsilon = quarter(of: info.video?.frameRate?.frameDuration ?? RationalTime(value: 1, timescale: 120))
+        var videoInputs: [String] = []
+        var audioInputs: [String] = []
+        var position = RationalTime.zero
 
         for (index, range) in edit.ranges.enumerated() {
-            let start = max(.zero, range.start + source.timelineOffset)
-            let end = max(start, range.end + source.timelineOffset)
-            let seek = seekPoint(before: start)
-            let relativeStart = start - seek
-            let relativeEnd = end - seek
+            let start = range.start + source.timelineOffset + source.containerStart
+            let end = start + range.duration
+            let seek = seekPoint(before: start - source.containerStart)
             if seek > .zero { arguments += ["-ss", seconds(seek)] }
-            arguments += ["-t", seconds(relativeEnd + postroll)]
+            arguments += ["-t", seconds(end - source.containerStart - seek + postroll)]
             arguments += MediaProbe.localInputOptions + ["-i", source.url.path]
 
             if let video = info.video {
-                let trimStart = max(.zero, relativeStart - epsilon)
-                let trimEnd = max(.zero, relativeEnd - epsilon)
+                let base = video.timeBase ?? microsecond
+                let first = source.videoBoundary(at: range.start, in: base)
+                let limit = source.videoBoundary(at: range.end, in: base)
+                let output = edit.ranges.count == 1 ? "[vc]" : "[v\(index)]"
                 filters.append(
-                    "[\(index):\(video.streamIndex)]trim=start=\(seconds(trimStart)):end=\(seconds(trimEnd)),setpts=PTS-STARTPTS[v\(index)]"
+                    "[\(index):\(video.streamIndex)]settb=\(base.value)/\(base.timescale),trim=start_pts=\(first):end_pts=\(limit),"
+                        + "settb=AVTB,setpts=PTS-STARTPTS+\(seconds(position))/TB" + output
                 )
-                concatInputs += "[v\(index)]"
+                videoInputs.append(output)
             }
             if let audio = info.audio {
                 var chain = [
-                    "atrim=start=\(seconds(relativeStart)):end=\(seconds(relativeEnd))",
-                    "asetpts=PTS-STARTPTS",
+                    "atrim=start=\(seconds(start)):end=\(seconds(end))",
+                    "asetpts=PTS-(\(seconds(start)))/TB",
+                    "aresample=async=1:first_pts=0",
+                    "apad=whole_dur=\(seconds(range.duration))",
+                    "atrim=duration=\(seconds(range.duration))",
                 ]
                 if range.gain != .unity { chain.append("volume=\(linear(range.gain))") }
-                let duration = end - start
                 let fadeIn = edit.effectiveFadeIn(of: range)
                 let fadeOut = edit.effectiveFadeOut(of: range)
                 if fadeIn > .zero { chain.append("afade=t=in:st=0:d=\(seconds(fadeIn))") }
                 if fadeOut > .zero {
-                    chain.append("afade=t=out:st=\(seconds(max(.zero, duration - fadeOut))):d=\(seconds(fadeOut))")
+                    chain.append("afade=t=out:st=\(seconds(max(.zero, range.duration - fadeOut))):d=\(seconds(fadeOut))")
                 }
-                filters.append("[\(index):\(audio.streamIndex)]" + chain.joined(separator: ",") + "[a\(index)]")
-                concatInputs += "[a\(index)]"
+                let output = "[a\(index)]"
+                filters.append("[\(index):\(audio.streamIndex)]" + chain.joined(separator: ",") + output)
+                audioInputs.append(output)
             }
+            position = position + range.duration
         }
 
         let hasVideo = info.video != nil
         let hasAudio = info.audio != nil
-        filters.append(
-            "\(concatInputs)concat=n=\(edit.ranges.count):v=\(hasVideo ? 1 : 0):a=\(hasAudio ? 1 : 0)"
-                + (hasVideo ? "[vc]" : "") + (hasAudio ? "[ac]" : "")
-        )
+        if videoInputs.count > 1 {
+            filters.append(videoInputs.joined() + "interleave=n=\(videoInputs.count)[vc]")
+        }
+        if hasAudio {
+            filters.append(audioInputs.joined() + "concat=n=\(audioInputs.count):v=0:a=1[ac]")
+        }
 
-        let output10Bit = codec == .hevc && (info.video?.pixelFormat.map(isHighBitDepth) ?? false)
-        var outputRate = info.video?.frameRate
+        let rawDepth = info.probe.streams.first { $0.index == info.video?.streamIndex }?
+            .bitsPerRawSample.flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
+        let highBitDepth = rawDepth.map { $0 > 8 } ?? (info.video?.pixelFormat.map(isHighBitDepth) ?? false)
+        let output10Bit = codec == .hevc && highBitDepth
+        let fixedRate: FrameRate? = if case let .fixed(rate) = options.frameRate,
+            info.video?.frameRate.map({ ExportFrameRate.exceeds(rate, $0) || rate == $0 }) != true {
+            rate
+        } else {
+            nil
+        }
         if let video = info.video {
             var chain: [String] = []
-            if let scale = scaleFilter(for: options.resolution, video: video) { chain.append(scale) }
-            if case let .fixed(rate) = options.frameRate, video.frameRate.map({ ExportFrameRate.exceeds(rate, $0) || ExportFrameRate.matches(rate, $0) }) != true {
-                chain.append("fps=\(rate)")
-                outputRate = rate
+            if fixedRate != nil, videoInputs.count > 1 {
+                // Interleave gives EOF the previous frame's PTS. Restore the planned end
+                // before fps decides how many output frames to emit.
+                chain.append("setpts='if(eq(PTS,PREV_INPTS),round(\(seconds(edit.duration))/TB),PTS)'")
             }
+            if let scale = scaleFilter(for: options.resolution, video: video) { chain.append(scale) }
+            if let fixedRate { chain.append("fps=\(fixedRate)") }
             chain.append("format=\(output10Bit ? "p010le" : "yuv420p")")
             filters.append("[vc]" + chain.joined(separator: ",") + "[vout]")
         }
@@ -163,7 +219,13 @@ public enum ExportPlanner {
 
         arguments += ["-filter_complex", filters.joined(separator: ";")]
         if hasVideo {
-            arguments += ["-map", "[vout]", "-c:v", codec.encoder]
+            arguments += ["-map", "[vout]", "-c:v", codec.encoder, "-fps_mode", "passthrough", "-enc_time_base:v", "filter"]
+            if fixedRate == nil {
+                // Interleave doesn't carry a final frame duration. Set it before muxing so
+                // the last frame occupies the rest of the planned edit.
+                let duration = seconds(edit.duration)
+                arguments += ["-bsf:v", "setts=duration='if(eq(NEXT_DTS,NOPTS),max(1,round(\(duration)/TB)-PTS),DURATION)'"]
+            }
             switch options.quality {
             case let .constantQuality(value):
                 arguments += ["-q:v", "\(min(max(value, ExportQuality.qualityRange.lowerBound), ExportQuality.qualityRange.upperBound))"]
@@ -175,7 +237,7 @@ public enum ExportPlanner {
             case .hevc: arguments += ["-profile:v", output10Bit ? "main10" : "main", "-tag:v", "hvc1"]
             }
             // A keyframe about every two seconds keeps the clip seekable in browsers.
-            let fps = outputRate?.framesPerSecond ?? 30
+            let fps = (fixedRate ?? info.video?.frameRate)?.framesPerSecond ?? 30
             arguments += ["-g", "\(max(1, Int((fps * 2).rounded())))", "-allow_sw", "1"]
         }
         if let audio = info.audio {
@@ -210,14 +272,17 @@ public enum ExportPlanner {
     }
 
     static func isHighBitDepth(_ pixelFormat: String) -> Bool {
-        ["10", "12", "16"].contains { pixelFormat.contains($0) }
-    }
-
-    static func quarter(of time: RationalTime) -> RationalTime {
-        if let scaled = Int32(exactly: Int64(time.timescale) * 4) {
-            return RationalTime(value: time.value, timescale: scaled)
-        }
-        return RationalTime(value: time.value / 4, timescale: time.timescale)
+        // Depth digits are part of the component suffix, unlike layout names such as nv12
+        // and yuv410p. Packed formats use the total bits per pixel in their names.
+        pixelFormat.range(
+            of: #"^(?:(?:yuvj?\d{3}p|yuva\d{3}p|gbrap?|gray|ya)(?:9|10|12|14|16)(?:le|be)?|p[024](?:10|12|16)(?:le|be))$"#,
+            options: .regularExpression
+        ) != nil || [
+            "p010", "p012", "p016", "p210", "p212", "p216", "p410", "p412", "p416", "nv20le", "nv20be",
+            "rgb48le", "rgb48be", "bgr48le", "bgr48be", "rgba64le", "rgba64be", "bgra64le", "bgra64be",
+            "x2rgb10le", "x2rgb10be", "x2bgr10le", "x2bgr10be",
+            "y210le", "y210be", "y212le", "y212be", "xv30le", "xv30be", "xv36le", "xv36be",
+        ].contains(pixelFormat)
     }
 
     /// Seconds with up to six decimals, rounded to the nearest microsecond: `1.291667`, `0.5`, `2`.

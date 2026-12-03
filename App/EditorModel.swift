@@ -229,6 +229,7 @@ final class EditorModel {
             finishOpening(failure: Self.missingTools(for: source))
             return
         }
+        if retainedState != nil { player.stop() }
         let id = UUID()
         openID = id
         state = .opening(Opening(url: source))

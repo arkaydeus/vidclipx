@@ -134,13 +134,7 @@ struct ExportSheet: View {
                         "Mbit/s",
                         value: Binding(
                             get: { Double(kilobits) / 1000 },
-                            set: { megabits in
-                                let clamped = min(
-                                    max(Int((megabits * 1000).rounded()), ExportQuality.bitrateRange.lowerBound),
-                                    ExportQuality.bitrateRange.upperBound
-                                )
-                                export.options.quality = .bitrate(kilobits: clamped)
-                            }
+                            set: { export.setTargetBitrate(megabits: $0) }
                         ),
                         format: .number.precision(.fractionLength(0...2))
                     )

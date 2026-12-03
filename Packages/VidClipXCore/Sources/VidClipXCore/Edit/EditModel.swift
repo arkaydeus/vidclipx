@@ -143,7 +143,8 @@ public struct EditModel: Sendable, Hashable, Codable {
     /// Snaps every edge to the nearest frame boundary inside the source, drops empty ranges,
     /// sorts by start and merges overlapping ranges. A merged range keeps the earlier range's
     /// identity, gain and fade-in, and takes the fade-out of whichever range ends last.
-    /// Adjacent ranges (one ends where the next starts) stay separate.
+    /// For equal starts, the first range in the edit keeps its settings. Adjacent ranges
+    /// (one ends where the next starts) stay separate.
     public mutating func normalize(in bounds: EditBounds) {
         var snapped: [KeepRange] = []
         for var range in ranges {
@@ -151,7 +152,7 @@ public struct EditModel: Sendable, Hashable, Codable {
             range.end = bounds.nearestBoundary(to: range.end)
             if range.end > range.start { snapped.append(Self.clampAudio(range)) }
         }
-        snapped.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+        snapped.sort { $0.start < $1.start }
         var merged: [KeepRange] = []
         for range in snapped {
             if var last = merged.last, range.start < last.end {
@@ -198,7 +199,10 @@ public struct EditModel: Sendable, Hashable, Codable {
     @discardableResult
     public mutating func addRange(frames first: Int64, through last: Int64, in bounds: EditBounds) -> UUID? {
         let (low, high) = (min(first, last), max(first, last))
-        return addRange(from: bounds.boundary(ofFrame: low), to: bounds.boundary(ofFrame: high + 1), in: bounds)
+        return addRange(
+            from: bounds.boundary(ofFrame: low),
+            to: bounds.boundary(ofFrame: min(high, bounds.lastFrame) + 1), in: bounds
+        )
     }
 
     /// Splits the range containing `time` at the frame boundary nearest it. The left part keeps

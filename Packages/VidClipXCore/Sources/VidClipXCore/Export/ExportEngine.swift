@@ -22,21 +22,37 @@ public struct ExportProgress: Sendable, Hashable {
 /// Runs exports (spec §4.7, §5): plans the ffmpeg arguments, runs the managed ffmpeg, reports
 /// progress from `-progress pipe:1`, and publishes the result.
 ///
-/// ffmpeg writes a hidden staging file beside the destination. The destination is replaced only
-/// after ffmpeg succeeds, so a cancelled or failed export never leaves a partial clip. Cancelling
-/// the task stops ffmpeg (SIGTERM, then SIGKILL) and removes the staging file once it has exited.
+/// ffmpeg writes into a private staging directory beside the destination. Publication starts
+/// after ffmpeg succeeds. Cancelling the task stops ffmpeg (SIGTERM, then SIGKILL) and removes
+/// the staged output once the process has exited.
 public struct ExportEngine: Sendable {
+    /// The file version observed when choosing a destination.
+    public struct Destination: Sendable, Hashable {
+        public let url: URL
+        fileprivate let state: DestinationState
+
+        public init(_ url: URL) {
+            self.url = url.standardizedFileURL
+            state = DestinationState(at: self.url)
+        }
+    }
+
     public struct Job: Sendable, Hashable {
         public var source: ExportSource
         public var edit: EditModel
         public var options: ExportOptions
-        public var destination: URL
+        public var destination: URL { approval.url }
+        fileprivate let approval: Destination
 
         public init(source: ExportSource, edit: EditModel, options: ExportOptions, destination: URL) {
+            self.init(source: source, edit: edit, options: options, approval: Destination(destination))
+        }
+
+        public init(source: ExportSource, edit: EditModel, options: ExportOptions, approval: Destination) {
             self.source = source
             self.edit = edit
             self.options = options
-            self.destination = destination
+            self.approval = approval
         }
     }
 
@@ -49,35 +65,101 @@ public struct ExportEngine: Sendable {
     /// Exports `job` and returns the published file (the destination).
     public func run(_ job: Job, progress: @escaping @Sendable (ExportProgress) -> Void = { _ in }) async throws -> URL {
         try Task.checkCancellation()
-        let destination = job.destination.standardizedFileURL
-        guard Self.canonicalPath(destination) != Self.canonicalPath(job.source.url) else {
-            throw ExportError.destinationIsSource
+        let destination = job.destination
+        try Self.checkSource(job)
+        guard job.approval.state != .unavailable else {
+            throw ExportError.cannotSave(path: destination.path, reason: "The destination cannot be opened as a regular file.")
+        }
+        guard DestinationState(at: destination) == job.approval.state else {
+            throw ExportError.destinationChanged(path: destination.path)
         }
         let folder = destination.deletingLastPathComponent()
+        let staging = Self.stagingURL(for: destination)
+        let directory = staging.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            Self.removeAbandonedExports(in: folder)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+            )
         } catch {
-            throw ExportError.cannotCreateFolder(path: folder.path, reason: error.localizedDescription)
+            throw ExportError.cannotCreateFolder(path: directory.path, reason: error.localizedDescription)
         }
-        let staging = Self.stagingURL(for: destination)
+
+        let lock = Self.lockDirectory(directory)
+        guard lock >= 0 else { throw Self.saveError(destination) }
+        defer {
+            _ = unlink(staging.path)
+            _ = rmdir(directory.path)
+            close(lock)
+        }
         let plan = try ExportPlanner.plan(source: job.source, edit: job.edit, options: job.options, output: staging)
-        do {
-            try await encode(plan, progress: progress)
-            try Task.checkCancellation()
-            try publish(staging, to: destination)
-        } catch {
-            try? FileManager.default.removeItem(at: staging)
-            throw error
-        }
+        try await encode(plan, progress: progress)
+        try Task.checkCancellation()
+        try Self.checkSource(job)
+        try Self.publish(staging, for: job)
         progress(ExportProgress(fraction: 1, secondsRemaining: 0))
         return destination
     }
 
-    /// A hidden file beside `destination` that ffmpeg writes until the export succeeds.
+    /// A short, private staging path on the same volume as the destination.
     public static func stagingURL(for destination: URL) -> URL {
-        let token = UUID().uuidString.prefix(8)
-        return destination.deletingLastPathComponent()
-            .appending(path: ".\(destination.lastPathComponent).\(token).vidclipx-partial")
+        destination.deletingLastPathComponent()
+            .appending(path: stagingPrefix + UUID().uuidString + stagingSuffix, directoryHint: .isDirectory)
+            .appending(path: stagingFile)
+    }
+
+    private static let stagingPrefix = ".vidclipx-"
+    private static let stagingSuffix = ".vidclipx-partial"
+    private static let stagingFile = "output"
+
+    private static func lockDirectory(_ directory: URL) -> Int32 {
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return -1 }
+        var locked = stat()
+        var current = stat()
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0, fstat(descriptor, &locked) == 0,
+              lstat(directory.path, &current) == 0,
+              locked.st_dev == current.st_dev, locked.st_ino == current.st_ino,
+              locked.st_uid == geteuid() else {
+            close(descriptor)
+            return -1
+        }
+        return descriptor
+    }
+
+    private static func removeAbandonedExports(in folder: URL) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+        for name in names where name.hasPrefix(stagingPrefix) && name.hasSuffix(stagingSuffix) {
+            let token = name.dropFirst(stagingPrefix.count).dropLast(stagingSuffix.count)
+            guard UUID(uuidString: String(token)) != nil else { continue }
+            let directory = folder.appending(path: name, directoryHint: .isDirectory)
+            let lock = lockDirectory(directory)
+            guard lock >= 0 else { continue }
+            // Only the encoder output is disposable. A displaced destination, if any,
+            // stays in the directory for recovery.
+            let removedOutput = unlink(directory.appending(path: stagingFile).path) == 0
+            var metadata = stat()
+            let oldEnough = fstat(lock, &metadata) == 0 && time(nil) - metadata.st_mtimespec.tv_sec > 60
+            // Fresh empty directories may be waiting for their initial lock.
+            if removedOutput || oldEnough { _ = rmdir(directory.path) }
+            close(lock)
+        }
+    }
+
+    private static func checkSource(_ job: Job) throws {
+        let destination = job.destination
+        let source = job.source.url
+        var sourceStat = stat()
+        var destinationStat = stat()
+        guard destination.resolvingSymlinksInPath().path != source.standardizedFileURL.resolvingSymlinksInPath().path,
+              !(stat(source.path, &sourceStat) == 0 && stat(destination.path, &destinationStat) == 0
+                && sourceStat.st_dev == destinationStat.st_dev && sourceStat.st_ino == destinationStat.st_ino) else {
+            throw ExportError.destinationIsSource
+        }
+        if let fingerprint = job.source.fingerprint, (try? SourceFingerprint.of(source)) != fingerprint {
+            throw ExportError.sourceChanged
+        }
     }
 
     private func encode(_ plan: ExportPlan, progress: @escaping @Sendable (ExportProgress) -> Void) async throws {
@@ -111,16 +193,88 @@ public struct ExportEngine: Sendable {
         }
     }
 
-    private static func canonicalPath(_ url: URL) -> String {
-        url.standardizedFileURL.resolvingSymlinksInPath().path
+    private static func publish(_ staging: URL, for job: Job) throws {
+        let destination = job.destination
+        guard case let .file(encoded) = DestinationState(at: staging), encoded.size > 0 else {
+            throw ExportError.missingOutput
+        }
+        let conflict = ExportError.destinationChanged(path: destination.path)
+        guard DestinationState(at: destination) == job.approval.state else { throw conflict }
+        if job.approval.state == .vacant {
+            guard renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+                if errno == EEXIST { throw conflict }
+                throw saveError(destination)
+            }
+            return
+        }
+
+        // Swapping keeps the displaced entry available for verification even if it
+        // changed between the stat and the rename. Give it a name cleanup will preserve.
+        let displaced = staging.deletingLastPathComponent().appending(path: "previous-destination")
+        guard rename(staging.path, displaced.path) == 0 else { throw saveError(destination) }
+        guard renamex_np(displaced.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+            let error = errno == ENOENT ? conflict : saveError(destination)
+            _ = unlink(displaced.path)  // Still contains our own encode.
+            throw error
+        }
+        if case let .file(approved) = job.approval.state,
+           case let .file(previous) = DestinationState(at: displaced), approved.matchesAfterRename(previous) {
+            _ = unlink(displaced.path)
+            return
+        }
+        if case let .file(current) = DestinationState(at: destination), encoded.matchesAfterRename(current),
+           renamex_np(displaced.path, destination.path, UInt32(RENAME_SWAP)) == 0,
+           case let .file(restored) = DestinationState(at: displaced), encoded.matchesAfterRename(restored) {
+            _ = unlink(displaced.path)
+            throw conflict
+        }
+        throw ExportError.cannotSave(
+            path: destination.path, reason: "The destination changed during publication. The displaced file is at \(displaced.path)."
+        )
     }
 
-    private func publish(_ staging: URL, to destination: URL) throws {
-        let size = (try? FileManager.default.attributesOfItem(atPath: staging.path)[.size] as? Int64) ?? 0
-        guard size > 0 else { throw ExportError.missingOutput }
-        // rename(2) replaces an existing file (the save panel already asked) atomically.
-        guard rename(staging.path, destination.path) == 0 else {
-            throw ExportError.cannotSave(path: destination.path, reason: String(cString: strerror(errno)))
+    private static func saveError(_ destination: URL) -> ExportError {
+        ExportError.cannotSave(path: destination.path, reason: String(cString: strerror(errno)))
+    }
+}
+
+fileprivate enum DestinationState: Sendable, Hashable {
+    case vacant
+    case file(FileVersion)
+    case unavailable
+
+    init(at url: URL) {
+        var entry = stat()
+        guard lstat(url.path, &entry) == 0 else {
+            self = errno == ENOENT ? .vacant : .unavailable
+            return
+        }
+        self = entry.st_mode & S_IFMT == S_IFREG ? .file(FileVersion(entry)) : .unavailable
+    }
+
+    struct FileVersion: Sendable, Hashable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init(_ entry: stat) {
+            device = entry.st_dev
+            inode = entry.st_ino
+            size = entry.st_size
+            modifiedSeconds = entry.st_mtimespec.tv_sec
+            modifiedNanoseconds = entry.st_mtimespec.tv_nsec
+            changedSeconds = entry.st_ctimespec.tv_sec
+            changedNanoseconds = entry.st_ctimespec.tv_nsec
+        }
+
+        // Renaming can change ctime, so compare identity and content metadata.
+        func matchesAfterRename(_ other: Self) -> Bool {
+            device == other.device && inode == other.inode && size == other.size
+                && modifiedSeconds == other.modifiedSeconds && modifiedNanoseconds == other.modifiedNanoseconds
         }
     }
 }

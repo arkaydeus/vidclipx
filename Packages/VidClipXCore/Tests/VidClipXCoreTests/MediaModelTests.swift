@@ -336,6 +336,7 @@ import Testing
         builder.add(line: "pts=10|dts=9|flags=K__")
         let index = builder.build(streamIndex: 0, timeBase: RationalTime(value: 1, timescale: 10))
         #expect(index.firstPresentationPTS == 10)
+        #expect(index.presentationPTS == [10])
         #expect(index.keyframePTS == [8, 10])
         #expect(index.packetCount == 3)
     }
@@ -351,6 +352,7 @@ import Testing
         }
         let index = builder.build(streamIndex: 0, timeBase: RationalTime(value: 1, timescale: 12288))
         #expect(index.keyframePTS == [0, 6144, 12288])
+        #expect(index.presentationPTS == [0, 1024, 2048, 6144])
         #expect(index.packetCount == 6)
         #expect(index.times == [.zero, RationalTime(value: 1, timescale: 2), RationalTime(value: 1, timescale: 1)])
         #expect(builder.latestPTS == 12288)

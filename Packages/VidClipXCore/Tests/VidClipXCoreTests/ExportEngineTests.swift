@@ -102,6 +102,111 @@ import Testing
         await #expect(throws: ExportError.destinationIsSource) { try await engine.run(job(destination: source)) }
     }
 
+    enum DestinationChange: CaseIterable {
+        case created, replaced, editedInPlace
+    }
+
+    @Test(arguments: DestinationChange.allCases)
+    func aDestinationChangedDuringEncodeIsPreserved(change: DestinationChange) async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        if change != .created { try Data("approved".utf8).write(to: destination) }
+        let export = job(destination: destination)
+        let (engine, ready, release) = try gatedEncode()
+        let task = Task { try await engine.run(export) }
+        defer { task.cancel() }
+        try await #require(eventually { FileManager.default.fileExists(atPath: ready.path) })
+        let options: Data.WritingOptions = change == .editedInPlace ? [] : .atomic
+        try Data("another app’s file".utf8).write(to: destination, options: options)
+        try Data().write(to: release)
+        await #expect(throws: ExportError.destinationChanged(path: export.destination.path)) { try await task.value }
+        #expect(try String(contentsOf: destination, encoding: .utf8) == "another app’s file")
+        #expect(!folderContents(directory.url).contains { $0.hasSuffix(".vidclipx-partial") })
+    }
+
+    @Test(arguments: [false, true])
+    func aReplacedSourceInvalidatesItsIngestFingerprint(duringEncode: Bool) async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        var export = job(destination: destination)
+        let source = export.source.url
+        try Data("old".utf8).write(to: source)
+        let fingerprint = try SourceFingerprint.of(source)
+        export.source.fingerprint = fingerprint
+        let (engine, ready, release) = try gatedEncode()
+        if !duringEncode { try replaceSource(source) }
+        let task = Task { try await engine.run(export) }
+        defer { task.cancel() }
+        if duringEncode {
+            try await #require(eventually { FileManager.default.fileExists(atPath: ready.path) })
+            try replaceSource(source)
+            try Data().write(to: release)
+        }
+        await #expect(throws: ExportError.sourceChanged) { try await task.value }
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+        #expect(!folderContents(directory.url).contains { $0.hasSuffix(".vidclipx-partial") })
+    }
+
+    private func replaceSource(_ source: URL) throws {
+        let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
+        try Data("new".utf8).write(to: source, options: .atomic)
+        if let modified = attributes[.modificationDate] {
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: source.path)
+        }
+    }
+
+    @Test func rejectsHardLinksAndCaseAliasesOfTheSource() async throws {
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        let source = directory.url.appending(path: "source.mp4")
+        let alias = directory.url.appending(path: "hard-link.mp4")
+        try Data("source bytes".utf8).write(to: source)
+        try FileManager.default.linkItem(at: source, to: alias)
+        await #expect(throws: ExportError.destinationIsSource) { try await engine.run(job(destination: alias)) }
+        let caseVariant = directory.url.appending(path: "SOURCE.mp4")
+        if FileManager.default.fileExists(atPath: caseVariant.path) {
+            await #expect(throws: ExportError.destinationIsSource) { try await engine.run(job(destination: caseVariant)) }
+        }
+        #expect(try String(contentsOf: source, encoding: .utf8) == "source bytes")
+        #expect(try String(contentsOf: alias, encoding: .utf8) == "source bytes")
+    }
+
+    @Test func publishesLongNamesAndCleansAbandonedOutputWithoutTouchingAnActiveEncode() async throws {
+        let activeDestination = directory.url.appending(path: "active.mp4")
+        let longDestination = directory.url.appending(path: String(repeating: "x", count: 251) + ".mp4")
+        let abandoned = ExportEngine.stagingURL(for: longDestination)
+        try FileManager.default.createDirectory(at: abandoned.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try Data("stale".utf8).write(to: abandoned)
+        let interrupted = ExportEngine.stagingURL(for: longDestination)
+        let recovery = interrupted.deletingLastPathComponent().appending(path: "previous-destination")
+        try FileManager.default.createDirectory(at: recovery.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try Data("recovery".utf8).write(to: recovery)
+
+        let (engine, ready, release) = try gatedEncode()
+        let activeExport = job(destination: activeDestination)
+        let task = Task { try await engine.run(activeExport) }
+        defer { task.cancel() }
+        try await #require(eventually { FileManager.default.fileExists(atPath: ready.path) })
+        // The active encode cleaned the orphan; the next encode must leave the active output alone.
+        #expect(!FileManager.default.fileExists(atPath: abandoned.deletingLastPathComponent().path))
+        let other = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        _ = try await other.run(job(destination: longDestination))
+        #expect(try String(contentsOf: longDestination, encoding: .utf8) == "partial")
+        try Data().write(to: release)
+        _ = try await task.value
+        #expect(try String(contentsOf: activeDestination, encoding: .utf8) == "partial")
+        let partials = folderContents(directory.url).filter { $0.hasSuffix(".vidclipx-partial") }
+        #expect(partials == [recovery.deletingLastPathComponent().lastPathComponent])
+        #expect(try String(contentsOf: recovery, encoding: .utf8) == "recovery")
+    }
+
+    private func gatedEncode() throws -> (engine: ExportEngine, ready: URL, release: URL) {
+        let ready = directory.url.appending(path: "ready")
+        let release = directory.url.appending(path: "release")
+        let script = try fakeFFmpeg("""
+        touch '\(ready.path)'
+        until [ -f '\(release.path)' ]; do sleep 0.01; done
+        """)
+        return (ExportEngine(ffmpeg: script), ready, release)
+    }
+
     @Test func anEmptyOutputIsAFailure() async throws {
         let script = directory.url.appending(path: "empty-ffmpeg")
         try Data("#!/bin/sh\nfor out; do :; done\n: > \"$out\"\n".utf8).write(to: script)

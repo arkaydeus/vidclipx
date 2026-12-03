@@ -2,13 +2,17 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Identifies one version of a source file: its resolved path, size and modification time.
+/// Identifies one version of a source file using its resolved path, file identity and metadata.
 /// Any change to these produces a different cache key, so derived files are regenerated.
 public struct SourceFingerprint: Sendable, Hashable, Codable {
     public var path: String
     public var size: Int64
     public var modifiedSeconds: Int64
     public var modifiedNanoseconds: Int64
+    public var device: Int32?
+    public var inode: UInt64?
+    public var changedSeconds: Int64?
+    public var changedNanoseconds: Int64?
 
     public init(path: String, size: Int64, modifiedSeconds: Int64, modifiedNanoseconds: Int64) {
         self.path = path
@@ -27,16 +31,23 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
         guard (info.st_mode & S_IFMT) == S_IFREG else {
             throw IngestError.sourceUnreadable(path: path, reason: "It isn’t a regular file.")
         }
-        return SourceFingerprint(
+        var fingerprint = SourceFingerprint(
             path: path, size: Int64(info.st_size),
             modifiedSeconds: Int64(info.st_mtimespec.tv_sec), modifiedNanoseconds: Int64(info.st_mtimespec.tv_nsec)
         )
+        fingerprint.device = info.st_dev
+        fingerprint.inode = info.st_ino
+        fingerprint.changedSeconds = Int64(info.st_ctimespec.tv_sec)
+        fingerprint.changedNanoseconds = Int64(info.st_ctimespec.tv_nsec)
+        return fingerprint
     }
 
     /// `<path hash>-<version hash>`. The path part groups every cached version of one file,
     /// so older versions can be removed when the file changes.
     public var cacheKey: String {
-        "\(Self.hash(path))-\(Self.hash("\(MediaCache.formatVersion)\0\(path)\0\(size)\0\(modifiedSeconds).\(modifiedNanoseconds)"))"
+        let version = "\(MediaCache.formatVersion)\0\(path)\0\(size)\0\(modifiedSeconds).\(modifiedNanoseconds)"
+        let identity = "\(device ?? 0):\(inode ?? 0):\(changedSeconds ?? 0).\(changedNanoseconds ?? 0)"
+        return "\(Self.hash(path))-\(Self.hash(version + "\0" + identity))"
     }
 
     var pathKey: String { Self.hash(path) }
@@ -50,7 +61,7 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
 /// keyframe index), waveform peaks and filmstrip thumbnails, in `~/Library/Caches/VidClipX/media`.
 public struct MediaCache: Sendable, Hashable {
     /// Bump when the layout, contents or input policy for cached files changes.
-    public static let formatVersion = 3
+    public static let formatVersion = 4
 
     public var root: URL
 

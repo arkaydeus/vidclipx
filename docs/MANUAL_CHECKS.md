@@ -194,7 +194,7 @@ These checks are about playback in real players. Use a downloaded video with spe
 - [ ] Export a 3–4 range edit of a long (10+ minute) video. The toolbar shows "Exporting N%" rising
       steadily, and the editor keeps playing and editing meanwhile.
 - [ ] Start another export of a long video and click the toolbar's ✕. It shows "Cancelling…", then the
-      Export button returns. The Exports folder has no new file and no hidden `.vidclipx-partial` file
+      Export button returns. The Exports folder has no new file and no hidden `.vidclipx-partial` staging directory
       (`ls -a`), and no `ffmpeg` is left in Activity Monitor.
 - [ ] When an export finishes, click Reveal in Finder: Finder opens with the file selected.
 - [ ] Export over an existing file (accept Replace in the save panel), then cancel halfway: the old

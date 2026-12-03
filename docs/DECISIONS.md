@@ -111,8 +111,9 @@ ffprobe's container (`format_name`), stream codecs, and AVFoundation playability
 ### Caches
 - `~/Library/Caches/VidClipX/media/<path hash>-<version hash>/` holds `ingest.json` (fingerprint,
   ffprobe output, plan, keyframe index), `preview.mp4` (remux or proxy), `waveform.peaks` and
-  `thumbnails/h120/<frame>.jpg`. The version hash covers the format version, the resolved path,
-  the size and the mtime in nanoseconds. Opening a changed file therefore misses the cache.
+  `thumbnails/h120/<frame>.jpg`. The version hash covers the format version, resolved path, file
+  identity, size, modification time and metadata change time. Opening a changed file therefore
+  misses the cache.
   Older versions of that path are removed after a successful replacement.
 - ffmpeg writes to a unique `.partial` file. Ingest publishes it after indexing, preview
   validation and a final check of the source fingerprint. Failure and cancellation wait for
@@ -165,7 +166,8 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
   frame boundaries (its actual presentation times), so they match what the player shows.
 - Normalization snaps each edge to the nearest boundary inside the source, drops empty ranges,
   sorts by start and merges overlapping ranges. A merged range keeps the earlier range's
-  identity, gain and fade-in, and takes the fade-out of whichever range ends last. Adjacent
+  identity, gain and fade-in, and takes the fade-out of whichever range ends last. If starts are
+  equal, the existing range keeps its identity, gain and fade-in when a range is added. Adjacent
   ranges (one ends where the next starts) stay separate, which is what a split produces.
 - Adding a range that overlaps others merges them. Dragging an edge stops at the neighbouring
   range and keeps a range at least one frame long, so drags never merge ranges.
@@ -241,18 +243,13 @@ encoders as the spec intended. The choices below were made during the build.
   range and `-t` half a second past it. ffmpeg then seeks to each range instead of decoding the
   whole source up to the last range, which matters for a short clip near the end of a long video.
   The cut itself is made by the filters, not by the seek.
-- `filter_complex`, per range: `trim` + `setpts=PTS-STARTPTS` for video; `atrim` +
-  `asetpts=PTS-STARTPTS`, `volume` (range gain) and `afade` in and out for audio. Then `concat`
-  in timeline order, the master `volume`, an optional `scale` and `fps`, and the pixel format.
-- Video is trimmed a quarter frame early on both edges (`[start − ¼ frame, end − ¼ frame)`). A frame
-  is kept when its timestamp is in the range, and the quarter frame absorbs timestamp rounding
-  (WebM stores milliseconds) without ever moving a cut by a frame. Audio is cut at the exact range
-  times. Times are written as decimal seconds rounded to the microsecond.
-- Edit points are on the preview's timeline. `ExportSource` maps them to ffmpeg's timeline for the
-  original (its timestamps minus the container start time) with an offset: the original's first
-  presented video timestamp minus the container start, minus the preview's first video frame time.
-  It is zero for every remux and proxy ingest makes, and for ordinary MP4/MOV files; it covers
-  files whose first video frame isn't at the container start.
+- Video range boundaries are mapped from the preview’s frame positions to the original packet
+  timestamps when the indexes correspond. The fallback converts the aligned edit times to source
+  ticks. ffmpeg trims in the original video timebase and places the frames at the cumulative
+  duration of the preceding ranges. This preserves tight VFR boundaries and single-frame cuts.
+- Audio is trimmed against the same source timeline, aligned to the start of each kept range, and
+  padded to the planned range length. After joining the video and audio ranges, the planner applies
+  master gain, optional scaling and frame-rate conversion, and sets the encoder pixel format.
 
 ### Audio
 - Fades are ffmpeg's default linear `afade` (`tri`), with the same lengths the Edited preview uses:
@@ -260,7 +257,9 @@ encoders as the spec intended. The choices below were made during the build.
 - Gains are linear `volume` factors (−∞ dB is `volume=0`). Unity gains are left out; a master gain
   of 0 dB is `anull`.
 - Audio is AAC through AudioToolbox (`aac_at`), 192 kbit/s for mono and stereo and 384 kbit/s for
-  more channels. The source's first audio stream is exported, the same one the preview plays.
+  more channels. For direct QuickTime playback, ingest matches the preview’s enabled audio track
+  to the original stream ID. For remux and proxy playback, export uses the original stream mapped
+  into that preview. Leading and trailing gaps stay silent, with fades measured from the edit edges.
 
 ### Video options
 - **Resolution** is named by the short side (`1080p` is 1920×1080 or 1080×1920), so portrait video
@@ -280,11 +279,14 @@ encoders as the spec intended. The choices below were made during the build.
   chapters are dropped (`-map_chapters -1`) because they would no longer match the cut.
 
 ### Files, progress and cancellation
-- ffmpeg writes a hidden staging file beside the destination (`.<name>.<token>.vidclipx-partial`).
-  After a successful exit and a non-empty check it is renamed over the destination, so an existing
-  file chosen in the save panel is replaced only by a finished export. On cancel or failure,
-  VidClipX waits for ffmpeg to exit and then deletes the staging file. Choosing the source file
-  itself as the destination is refused.
+- ffmpeg writes into a short, private `.vidclipx-<UUID>.vidclipx-partial` directory beside the
+  destination. VidClipX checks the source fingerprint before encoding and before publication and
+  refuses any destination that identifies the source file. Publication uses an exclusive rename
+  for a vacant path and verifies the original approved file when replacing an existing one.
+  If the destination changed, the user has to choose it again.
+- A directory lock protects running exports during cleanup. A later export in the same folder
+  removes abandoned encoder output. If a concurrent write prevents restoration during publication,
+  the error gives the location of the displaced file so it can be recovered.
 - Progress is `out_time_us` over the kept duration, reported at the end of each ffmpeg progress
   block (`progress=continue`), held at 99% until the file is published. Speed gives the time left.
 - Cancel sends SIGTERM, then SIGKILL after 3 seconds (the `ProcessRunner` default). Quitting waits
