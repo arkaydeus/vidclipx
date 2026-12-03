@@ -277,6 +277,10 @@ struct ExportSheet: View {
 /// The toolbar's Export button, with the running export's progress and Cancel, or the finished
 /// export's Reveal in Finder.
 struct ExportToolbarView: View {
+    /// Space between custom toolbar content (the export progress, the URL field) and the ends
+    /// of its Liquid Glass capsule, so nothing touches the rounded edges.
+    static let capsuleInset: CGFloat = 10
+
     @Environment(ExportModel.self) private var export
 
     var body: some View {
@@ -302,6 +306,7 @@ struct ExportToolbarView: View {
                         .disabled(export.isCancelling)
                         .help("Stop the export and delete the partial file")
                 }
+                .padding(.horizontal, Self.capsuleInset)
                 .help(running.destination.lastPathComponent)
             } else if let url = export.finishedURL {
                 HStack(spacing: 6) {
@@ -312,6 +317,9 @@ struct ExportToolbarView: View {
                         .buttonStyle(.borderless)
                         .help("Hide the export status")
                 }
+                // On macOS 27, the rendered leading gaps for Reveal in Finder and the running
+                // spinner were within 1 px. Keep the trailing gap before Export for Dismiss.
+                .padding(.trailing, Self.capsuleInset)
             }
             Button("Export", systemImage: "square.and.arrow.up") { export.showSheet() }
                 .disabled(!export.canExport)
