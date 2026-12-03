@@ -172,3 +172,43 @@ are about hearing and seeing the result. Use a file with speech or music, and he
 - [ ] Turn on Custom fade-in for one range and set 1000 ms: only that range fades in slowly.
 - [ ] The meter in the transport bar moves during playback in both Source and Edited, and falls
       back to empty a few seconds after stopping.
+
+
+## M4 — Export (re-encode)
+
+`make test` covers the ffmpeg arguments for every option and runs real H.264 and HEVC exports of
+synthetic sources (frame order, gains, fades, durations, `avc1`/`hvc1` tags, VP9 and AV1 originals).
+These checks are about playback in real players. Use a downloaded video with speech or music.
+
+### Export sheet
+- [ ] With no range, the toolbar's Export button and File → Export… (⌘E) are disabled. Add a range:
+      both enable.
+- [ ] Open the sheet. Format is H.264, Resolution is "Source (W×H)", Quality is Constant quality 65,
+      Frame rate is Source, Container is MP4. Passthrough is greyed out with a reason under it
+      ("available in a later update" for H.264/HEVC, "needs H.264 or HEVC video" for VP9/AV1).
+- [ ] On a 1080p source, 1440p and 2160p are disabled; on a 30 fps source, 50 and 60 fps are disabled.
+- [ ] Click Export…: the save panel opens in `<library>/Exports` (created if it didn't exist) with
+      "<title> (clip).mp4". Switch Container to MOV first: the name ends in `.mov`.
+
+### Running an export
+- [ ] Export a 3–4 range edit of a long (10+ minute) video. The toolbar shows "Exporting N%" rising
+      steadily, and the editor keeps playing and editing meanwhile.
+- [ ] Start another export of a long video and click the toolbar's ✕. It shows "Cancelling…", then the
+      Export button returns. The Exports folder has no new file and no hidden `.vidclipx-partial` file
+      (`ls -a`), and no `ffmpeg` is left in Activity Monitor.
+- [ ] When an export finishes, click Reveal in Finder: Finder opens with the file selected.
+- [ ] Export over an existing file (accept Replace in the save panel), then cancel halfway: the old
+      file is still there and intact.
+- [ ] Quit (⌘Q) during an export: VidClipX quits after stopping ffmpeg, and no partial file remains.
+
+### Playback (H.264, then HEVC)
+- [ ] The H.264 MP4 plays in QuickTime Player, Safari and Chrome, with only the kept ranges, in order,
+      and sound in sync at the start and end of each range.
+- [ ] Joins between ranges don't click. With a 500 ms fade, each join audibly fades out and in, the
+      same as the Edited preview.
+- [ ] A range at −∞ is silent and one at +6 dB is louder, matching the Edited preview.
+- [ ] The HEVC export (MP4 and MOV) plays in QuickTime Player and Safari. Finder's Get Info shows HEVC.
+- [ ] In Safari, scrubbing the MP4 before it has fully loaded works (faststart).
+- [ ] Export from a VP9 or AV1 download (one that used a preview proxy) at 1080p: the picture is
+      sharper than the proxy preview, because export reads the original.
+- [ ] Export a portrait (phone) video at 720p: the result is 720 wide and upright.

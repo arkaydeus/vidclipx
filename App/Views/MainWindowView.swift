@@ -3,11 +3,12 @@ import SwiftUI
 import VidClipXCore
 
 /// The main window once tools are ready: Library sidebar, the editor (player, transport and
-/// timeline), the inspector, and the URL field and Source/Edited toggle in the toolbar.
+/// timeline), the inspector, and the URL field, Source/Edited toggle and Export in the toolbar.
 struct MainWindowView: View {
     @Environment(DownloadModel.self) private var downloads
     @Environment(LibraryModel.self) private var library
     @Environment(EditorModel.self) private var editor
+    @Environment(ExportModel.self) private var export
     @State private var urlText = ""
     @State private var isDropTargeted = false
     @AppStorage("ShowsInspector") private var showsInspector = true
@@ -24,6 +25,19 @@ struct MainWindowView: View {
                     InspectorView()
                         .inspectorColumnWidth(min: 220, ideal: 260, max: 360)
                 }
+                // A separate view from the Download sheet's, so both can be declared.
+                .sheet(isPresented: Binding(get: { export.isSheetPresented }, set: { if !$0 { export.dismissSheet() } })) {
+                    ExportSheet()
+                }
+                .alert(
+                    "Export failed",
+                    isPresented: Binding(get: { export.failure != nil }, set: { if !$0 { export.failure = nil } }),
+                    presenting: export.failure
+                ) { _ in
+                    Button("OK") { export.failure = nil }
+                } message: { failure in
+                    Text([failure.message, failure.details].compactMap { $0 }.joined(separator: "\n\n"))
+                }
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -31,6 +45,9 @@ struct MainWindowView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 PreviewModePicker()
+            }
+            ToolbarItem(placement: .primaryAction) {
+                ExportToolbarView()
             }
             ToolbarItem(placement: .primaryAction) {
                 Button("Inspector", systemImage: "sidebar.trailing") { showsInspector.toggle() }

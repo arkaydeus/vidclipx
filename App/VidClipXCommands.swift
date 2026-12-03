@@ -1,15 +1,20 @@
 import SwiftUI
 
-/// File → Open / Open Recent, the View menu's timeline zoom and the Clip menu (spec §4.5).
+/// File → Open / Open Recent / Export, the View menu's timeline zoom and the Clip menu (spec §4.5).
 /// Edit → Undo/Redo come from the window's undo manager, which the editor records its edits on.
 struct VidClipXCommands: Commands {
     let editor: EditorModel
+    let export: ExportModel
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("Open…") { editor.showOpenPanel() }
                 .keyboardShortcut("o")
             OpenRecentMenu(editor: editor, recents: editor.recents)
+            Divider()
+            Button("Export…") { export.showSheet() }
+                .keyboardShortcut("e")
+                .disabled(!export.canExport)
         }
         CommandGroup(after: .toolbar) {
             Section {

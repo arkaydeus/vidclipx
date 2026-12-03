@@ -1,0 +1,236 @@
+import AppKit
+import Observation
+import UniformTypeIdentifiers
+import VidClipXCore
+
+/// The Export sheet and the export running in the background (spec §4.7, §7).
+///
+/// One export runs at a time. It works on a snapshot of the open source and its edit, so the
+/// editor stays usable (and can even open another file) while ffmpeg runs. Progress shows in
+/// the toolbar; cancelling stops ffmpeg and removes the partial file.
+@MainActor
+@Observable
+final class ExportModel {
+    enum Phase: Equatable {
+        case idle
+        case running(Running)
+        /// Cancel was requested; waiting for ffmpeg to exit and the partial file to be removed.
+        case cancelling(Running)
+        /// The last export succeeded; the toolbar offers Reveal in Finder.
+        case finished(URL)
+    }
+
+    struct Running: Equatable {
+        var destination: URL
+        var progress: ExportProgress
+    }
+
+    struct Failure: Identifiable, Equatable {
+        let id = UUID()
+        var message: String
+        /// ffmpeg's error output.
+        var details: String?
+    }
+
+    /// What the sheet describes: the open source, its edit and a title for the file name.
+    struct Request: Equatable {
+        var source: ExportSource
+        var edit: EditModel
+        var title: String
+    }
+
+    typealias Run = @Sendable (ExportEngine.Job, @escaping @Sendable (ExportProgress) -> Void) async throws -> URL
+    /// Asks where to save: the suggested folder and name. Nil when the user cancels.
+    typealias ChooseDestination = @MainActor (_ folder: URL, _ name: String, _ container: ExportContainer) -> URL?
+
+    private(set) var phase: Phase = .idle
+    /// The sheet's choices. They persist while the app runs and start at the default preset.
+    var options = ExportOptions.default
+    private(set) var request: Request?
+    var failure: Failure?
+
+    private let editor: EditorModel
+    private let library: LibraryModel
+    private let makeRun: @MainActor () -> Run?
+    private let chooseDestination: ChooseDestination
+    private let reveal: @MainActor (URL) -> Void
+    private var task: Task<Void, Never>?
+    private var isTerminating = false
+
+    init(
+        editor: EditorModel, library: LibraryModel, makeRun: @escaping @MainActor () -> Run?,
+        chooseDestination: @escaping ChooseDestination = ExportModel.runSavePanel,
+        reveal: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    ) {
+        self.editor = editor
+        self.library = library
+        self.makeRun = makeRun
+        self.chooseDestination = chooseDestination
+        self.reveal = reveal
+    }
+
+    /// Export with the managed ffmpeg, once tools are ready.
+    static func managedRun(_ tools: ToolsModel) -> @MainActor () -> Run? {
+        { [weak tools] in
+            guard let ffmpeg = tools?.paths?.ffmpeg else { return nil }
+            let engine = ExportEngine(ffmpeg: ffmpeg)
+            return { job, progress in try await engine.run(job, progress: progress) }
+        }
+    }
+
+    // MARK: State
+
+    var isSheetPresented: Bool { request != nil }
+
+    var isExporting: Bool {
+        switch phase {
+        case .running, .cancelling: true
+        case .idle, .finished: false
+        }
+    }
+
+    var isCancelling: Bool {
+        if case .cancelling = phase { true } else { false }
+    }
+
+    var hasPendingTask: Bool { task != nil }
+
+    /// An open source with at least one keep-range, and no export already running.
+    var canExport: Bool { editor.media != nil && !editor.edit.isEmpty && !isExporting && !isTerminating }
+
+    var running: Running? {
+        switch phase {
+        case let .running(running), let .cancelling(running): running
+        case .idle, .finished: nil
+        }
+    }
+
+    var finishedURL: URL? {
+        if case let .finished(url) = phase { url } else { nil }
+    }
+
+    // MARK: Sheet
+
+    /// File → Export… and the toolbar's Export button.
+    func showSheet() {
+        guard canExport, let media = editor.media else { return }
+        let title = library.item(for: media.source)?.title ?? media.source.deletingPathExtension().lastPathComponent
+        request = Request(source: ExportSource(media: media), edit: editor.edit, title: title)
+        options = options.adjusted(for: media.info)
+    }
+
+    func dismissSheet() { request = nil }
+
+    func availability(of mode: ExportMode) -> ExportAvailability {
+        guard let request else { return .unavailable("Open a source first.") }
+        return mode.availability(for: request.source.info)
+    }
+
+    /// Asks for a destination (prefilled `<title> (clip).mp4` in `<library>/Exports`) and starts
+    /// the export. Cancelling the save panel returns to the sheet.
+    func chooseDestinationAndExport() {
+        guard let request, !isExporting, !isTerminating else { return }
+        let folder = ExportNaming.exportsFolder(in: library.folder)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = ExportNaming.suggestedFileName(title: request.title, container: options.container)
+        guard let destination = chooseDestination(folder, name, options.container) else { return }
+        self.request = nil
+        start(ExportEngine.Job(source: request.source, edit: request.edit, options: options, destination: destination))
+    }
+
+    // MARK: Running
+
+    func start(_ job: ExportEngine.Job) {
+        guard !isExporting, !isTerminating else { return }
+        guard let run = makeRun() else {
+            failure = Failure(message: "VidClipX needs its managed ffmpeg to export. Install it in Settings → Tools.")
+            return
+        }
+        failure = nil
+        phase = .running(Running(destination: job.destination, progress: .starting))
+        task = Task { await perform(run, job) }
+    }
+
+    /// SIGTERM, then SIGKILL after the grace period; back to idle once the partial file is gone.
+    func cancel() {
+        guard case let .running(running) = phase else { return }
+        phase = .cancelling(running)
+        task?.cancel()
+    }
+
+    func revealInFinder() {
+        if let finishedURL { reveal(finishedURL) }
+    }
+
+    /// Hides the finished export's status.
+    func clearFinished() {
+        if case .finished = phase { phase = .idle }
+    }
+
+    private func perform(_ run: Run, _ job: ExportEngine.Job) async {
+        let (updates, continuation) = AsyncStream.makeStream(of: ExportProgress.self, bufferingPolicy: .bufferingNewest(1))
+        async let observing: Void = observe(updates)
+        let outcome: Result<URL, any Error>
+        do {
+            outcome = .success(try await run(job) { continuation.yield($0) })
+        } catch {
+            outcome = .failure(error)
+        }
+        continuation.finish()
+        await observing
+        task = nil
+        switch outcome {
+        case let .success(url):
+            phase = isTerminating ? .idle : .finished(url)
+        case .failure(is CancellationError):
+            phase = .idle
+        case let .failure(error):
+            phase = .idle
+            if !isTerminating { failure = Self.failure(for: error) }
+        }
+    }
+
+    private func observe(_ updates: AsyncStream<ExportProgress>) async {
+        for await update in updates {
+            guard case var .running(running) = phase else { continue }
+            running.progress = update
+            phase = .running(running)
+        }
+    }
+
+    static func failure(for error: any Error) -> Failure {
+        if case let .ffmpegFailed(details) = error as? ExportError {
+            return Failure(message: "ffmpeg couldn’t export the clip.", details: details.isEmpty ? nil : details)
+        }
+        return Failure(message: error.localizedDescription)
+    }
+
+    // MARK: Termination
+
+    func beginTermination() {
+        isTerminating = true
+        request = nil
+        cancel()
+        task?.cancel()
+    }
+
+    /// Quitting waits for ffmpeg to stop and the partial file to be removed.
+    func finishForTermination() async {
+        beginTermination()
+        await task?.value
+    }
+
+    // MARK: Save panel
+
+    static func runSavePanel(folder: URL, name: String, container: ExportContainer) -> URL? {
+        let panel = NSSavePanel()
+        panel.directoryURL = folder
+        panel.nameFieldStringValue = name
+        panel.allowedContentTypes = [container == .mp4 ? .mpeg4Movie : .quickTimeMovie]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.prompt = "Export"
+        panel.message = "Choose where to save the exported clip."
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+}

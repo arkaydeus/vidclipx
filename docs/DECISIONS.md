@@ -227,3 +227,85 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
 - In the timeline's range lane, clicking a range selects it, and dragging within 5 points of an
   edge trims that edge. When two ranges touch, the side the pointer is on wins. In the Source
   preview the picture follows the dragged edge.
+
+## M4 — Export, re-encode (2026-12-03)
+
+No blocker-policy fallbacks were needed in M4. H.264 and HEVC exports use the VideoToolbox
+encoders as the spec intended. The choices below were made during the build.
+
+### Planner and runner
+- `ExportPlanner` (in `VidClipXCore`) is a pure function from the source, the edit and the export
+  options to ffmpeg's arguments, so every option is unit-tested. `ExportEngine` runs the managed
+  ffmpeg through `ProcessRunner`, reads `-progress pipe:1`, and publishes the result.
+- Each keep-range is its own `-i` of the **original** file, opened with `-ss` one second before the
+  range and `-t` half a second past it. ffmpeg then seeks to each range instead of decoding the
+  whole source up to the last range, which matters for a short clip near the end of a long video.
+  The cut itself is made by the filters, not by the seek.
+- `filter_complex`, per range: `trim` + `setpts=PTS-STARTPTS` for video; `atrim` +
+  `asetpts=PTS-STARTPTS`, `volume` (range gain) and `afade` in and out for audio. Then `concat`
+  in timeline order, the master `volume`, an optional `scale` and `fps`, and the pixel format.
+- Video is trimmed a quarter frame early on both edges (`[start − ¼ frame, end − ¼ frame)`). A frame
+  is kept when its timestamp is in the range, and the quarter frame absorbs timestamp rounding
+  (WebM stores milliseconds) without ever moving a cut by a frame. Audio is cut at the exact range
+  times. Times are written as decimal seconds rounded to the microsecond.
+- Edit points are on the preview's timeline. `ExportSource` maps them to ffmpeg's timeline for the
+  original (its timestamps minus the container start time) with an offset: the original's first
+  presented video timestamp minus the container start, minus the preview's first video frame time.
+  It is zero for every remux and proxy ingest makes, and for ordinary MP4/MOV files; it covers
+  files whose first video frame isn't at the container start.
+
+### Audio
+- Fades are ffmpeg's default linear `afade` (`tri`), with the same lengths the Edited preview uses:
+  each range's override or the default, at most half the range. A fade of zero is left out.
+- Gains are linear `volume` factors (−∞ dB is `volume=0`). Unity gains are left out; a master gain
+  of 0 dB is `anull`.
+- Audio is AAC through AudioToolbox (`aac_at`), 192 kbit/s for mono and stereo and 384 kbit/s for
+  more channels. The source's first audio stream is exported, the same one the preview plays.
+
+### Video options
+- **Resolution** is named by the short side (`1080p` is 1920×1080 or 1080×1920), so portrait video
+  works and 90° rotation doesn't matter. A target at or above the source's short side adds no
+  `scale` at all; otherwise `scale` uses `min(input, target)` on the short side and `-2` on the
+  other, after ffmpeg's autorotation, so it can't upscale either. The sheet disables sizes above
+  the source. Odd source sizes are cropped to even ones for 4:2:0.
+- **Frame rate**: Source by default. A fixed rate below the source adds `fps=`; a rate at or above
+  it is ignored (never raised), and the sheet disables rates above the source.
+- **Quality**: constant quality is `-q:v` 1–100 (default 65); target bitrate is `-b:v`, with a
+  suggestion by output size (8 Mbit/s for 1080p, 40 for 2160p).
+- H.264 uses `-profile:v high` and 8-bit 4:2:0. HEVC uses `-tag:v hvc1` and `main`, or `main10`
+  with `p010le` for 10-bit (or higher) sources. Colour tags pass through from the source.
+- A keyframe about every two seconds (`-g`) keeps the clip seekable in browsers. `-allow_sw 1` lets
+  VideoToolbox use its software encoder on a Mac without the hardware one (e.g. a VM) rather than fail.
+- MP4 gets `-movflags +faststart`; MOV doesn't. Global metadata is kept (`-map_metadata 0`), and
+  chapters are dropped (`-map_chapters -1`) because they would no longer match the cut.
+
+### Files, progress and cancellation
+- ffmpeg writes a hidden staging file beside the destination (`.<name>.<token>.vidclipx-partial`).
+  After a successful exit and a non-empty check it is renamed over the destination, so an existing
+  file chosen in the save panel is replaced only by a finished export. On cancel or failure,
+  VidClipX waits for ffmpeg to exit and then deletes the staging file. Choosing the source file
+  itself as the destination is refused.
+- Progress is `out_time_us` over the kept duration, reported at the end of each ffmpeg progress
+  block (`progress=continue`), held at 99% until the file is published. Speed gives the time left.
+- Cancel sends SIGTERM, then SIGKILL after 3 seconds (the `ProcessRunner` default). Quitting waits
+  for a running export to stop and clean up, like downloads and ingest.
+
+### App
+- The toolbar has an Export button (and File → Export…, ⌘E) once a source has at least one range.
+  The sheet offers Format (H.264, HEVC, Passthrough), Resolution, Quality, Frame rate and Container.
+  **Passthrough is listed but disabled with a reason** until M5: "Passthrough (smart render) is
+  available in a later update" for H.264/HEVC sources, and "Passthrough needs H.264 or HEVC video.
+  This source is VP9." for others. So the default preset in M4 is H.264, Source resolution, constant
+  quality, MP4, rather than the Passthrough default in SPEC §12, which M5 brings in.
+- The sheet's choices persist while the app runs (not across launches); options a new source
+  can't use (a larger size or a higher frame rate) fall back to Source when the sheet opens.
+- "Export…" opens a save panel each time, prefilled with `<title> (clip).mp4` (or `.mov`) in
+  `<library>/Exports`, which is created if missing. The title is the download's info-JSON title
+  for Library items, otherwise the file name without its extension. `/` and `:` become `-`, and the
+  title is capped at 200 bytes.
+- One export runs at a time, in the background, on a snapshot of the source and edit taken when the
+  sheet opened. The editor stays usable, and opening another file doesn't affect the export. The
+  toolbar shows the percentage with a Cancel button, then "Reveal in Finder" when it finishes.
+  Failures show an alert with ffmpeg's error output.
+- Exports go to `<library>/Exports`, a subfolder, so they don't appear in the Library sidebar, which
+  scans only the top level.
