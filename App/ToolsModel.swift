@@ -84,13 +84,19 @@ final class ToolsModel {
         return spec
     }
 
+    private func installedPath(_ id: ToolID) -> URL? {
+        if case let .installed(url) = rows.first(where: { $0.id == id })?.state { url } else { nil }
+    }
+
+    var mediaPaths: (ffmpeg: URL, ffprobe: URL)? {
+        guard let ffmpeg = installedPath(.ffmpeg), let ffprobe = installedPath(.ffprobe) else { return nil }
+        return (ffmpeg, ffprobe)
+    }
+
     var paths: ToolPaths? {
-        func path(_ id: ToolID) -> URL? {
-            if case let .installed(url) = rows.first(where: { $0.id == id })?.state { url } else { nil }
-        }
-        guard let ytDlp = path(.ytDlp), let ffmpeg = path(.ffmpeg),
-              let ffprobe = path(.ffprobe), let deno = path(.deno) else { return nil }
-        return ToolPaths(ytDlp: ytDlp, ffmpeg: ffmpeg, ffprobe: ffprobe, deno: deno)
+        guard let ytDlp = installedPath(.ytDlp), let mediaPaths,
+              let deno = installedPath(.deno) else { return nil }
+        return ToolPaths(ytDlp: ytDlp, ffmpeg: mediaPaths.ffmpeg, ffprobe: mediaPaths.ffprobe, deno: deno)
     }
 
     var allReady: Bool { paths != nil }
@@ -143,7 +149,7 @@ final class ToolsModel {
 
     /// The yt-dlp in use when it isn't the bundled pin.
     var customYtDlp: ToolSpec? {
-        guard let spec = rows.first(where: { $0.id == .ytDlp })?.spec, spec != bundledYtDlp else { return nil }
+        guard let spec = manager?.manifest[.ytDlp], spec != bundledYtDlp else { return nil }
         return spec
     }
 
@@ -165,9 +171,11 @@ final class ToolsModel {
         defer { isBusy = false }
         customVersionState = .resolving(version)
         let spec: ToolSpec
+        let encodedSpec: Data
         let candidate: ToolManager
         do {
             spec = try await YtDlpRelease.spec(version: version, basedOn: base, fetcher: fetcher)
+            encodedSpec = try JSONEncoder().encode(spec)
             candidate = ToolManager(manifest: try bundledManifest.replacing(spec), root: root, fetcher: fetcher)
         } catch {
             customVersionState = .failed(Self.describe(error, version: version))
@@ -179,9 +187,10 @@ final class ToolsModel {
         rows[index] = Row(spec: spec, state: .installing(.downloading(bytes: 0, expected: nil)))
         do {
             let tool = try await performInstall(.ytDlp, force: false, with: candidate)
+            try Task.checkCancellation()
             manager = candidate
             rows[index] = Row(spec: spec, state: .installed(tool.executable))
-            defaults.set(try JSONEncoder().encode(spec), forKey: Self.ytDlpOverrideKey)
+            defaults.set(encodedSpec, forKey: Self.ytDlpOverrideKey)
         } catch {
             // Keep using the version that was working.
             rows[index] = previous
@@ -197,18 +206,21 @@ final class ToolsModel {
         isBusy = true
         defer { isBusy = false }
         customVersionState = .idle
-        defaults.removeObject(forKey: Self.ytDlpOverrideKey)
         let pinned = ToolManager(manifest: bundledManifest, root: root, fetcher: fetcher)
-        manager = pinned
         guard let index = rows.firstIndex(where: { $0.id == .ytDlp }) else { return }
+        let previous = rows[index]
         rows[index] = Row(spec: base, state: .installing(.downloading(bytes: 0, expected: nil)))
         do {
             let tool = try await performInstall(.ytDlp, force: false, with: pinned)
+            try Task.checkCancellation()
+            manager = pinned
             rows[index].state = .installed(tool.executable)
-        } catch is CancellationError {
-            rows[index].state = .missing
+            defaults.removeObject(forKey: Self.ytDlpOverrideKey)
         } catch {
-            rows[index].state = .failed(error.localizedDescription)
+            rows[index] = previous
+            if !(error is CancellationError) {
+                customVersionState = .failed(Self.describe(error, version: base.version))
+            }
         }
     }
 

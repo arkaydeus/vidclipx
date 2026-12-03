@@ -771,14 +771,15 @@ final class EditorFixture {
     let suite = "VidClipXTests.editor.\(UUID().uuidString)"
     let recents: RecentFilesModel
     let editingSettings: EditingSettingsModel
-    fileprivate let ingest = FakeIngest()
+    let ingest = FakeIngest()
     let model: EditorModel
 
     init(
         toolsReady: Bool = true, playablePreview: Bool = true,
         loadWaveform: @escaping @Sendable (IngestedMedia) async throws -> WaveformPeaks? = { _ in
             WaveformPeaks(sampleRate: 100, samplesPerPeak: 1, peaks: [1, 2, 3])
-        }
+        },
+        canIngest: @escaping @MainActor () -> Bool = { true }
     ) throws {
         root = FileManager.default.temporaryDirectory.appending(path: "vidclipx-editor-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -791,7 +792,7 @@ final class EditorFixture {
             editingSettings: editingSettings,
             loadWaveform: loadWaveform,
             makeIngest: {
-                guard toolsReady else { return nil }
+                guard toolsReady, canIngest() else { return nil }
                 return { url, progress in try await ingest.run(url, root: root, progress: progress) }
             }
         )
@@ -830,7 +831,7 @@ final class EditorFixture {
 
 /// Stands in for `MediaIngestor`: reports progress, optionally waits to be released or
 /// cancelled, and returns a 2-second, 24 fps H.264 source.
-private final class FakeIngest: Sendable {
+final class FakeIngest: Sendable {
     private struct State {
         var calls = 0
         var hold = false
@@ -840,6 +841,7 @@ private final class FakeIngest: Sendable {
         var succeedAfterCancellation = false
         var failure: IngestError?
         var previewOverride: URL?
+        var mediaInfoOverride: MediaInfo?
         var progress: [IngestProgress] = []
     }
 
@@ -866,6 +868,10 @@ private final class FakeIngest: Sendable {
     var previewOverride: URL? {
         get { state.withLock { $0.previewOverride } }
         set { state.withLock { $0.previewOverride = newValue } }
+    }
+    var mediaInfoOverride: MediaInfo? {
+        get { state.withLock { $0.mediaInfoOverride } }
+        set { state.withLock { $0.mediaInfoOverride = newValue } }
     }
     var progress: [IngestProgress] {
         get { state.withLock { $0.progress } }
@@ -901,6 +907,7 @@ private final class FakeIngest: Sendable {
         if let failure { throw failure }
         var media = try Self.media(for: url, root: root)
         if let previewOverride { media.previewURL = previewOverride }
+        if let mediaInfoOverride { media.record.info = mediaInfoOverride }
         return media
     }
 

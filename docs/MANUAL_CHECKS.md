@@ -261,7 +261,9 @@ HEVC video from an iPhone.
 `make test` covers the project format (round trip, schema version, damaged files), finding a
 moved source and the autosave store. `make test-app` covers Save/Save As/Open, relinking, autosave
 across a simulated relaunch, recent projects, the default export preset and the yt-dlp version
-override with a stand-in download server. These checks use the real app, Finder and network.
+override with a stand-in download server. The app tests also exercise the two Finder delivery
+handlers with a tool-readiness change and the empty editor's Open action with a stand-in picker.
+The manual checks below use the real app, Finder and network.
 
 ### End-to-end pass (download → edit → export → save project → reopen)
 - [ ] Settings → Downloads: choose a new library folder and set Default quality to 720p. Settings →
@@ -287,6 +289,8 @@ override with a stand-in download server. These checks use the real app, Finder 
 - [ ] With the project open, delete a range, then double-click the project in Finder again: the
       saved ranges come back without reopening the video, and Edit → Undo Open Project returns to
       the edit with the range deleted.
+- [ ] In an empty editor, click Open… and select a `.vidclipx` project. Open Export, then
+      double-click a second project in Finder. Confirm that the first project's sheet closes.
 
 ### Autosave
 - [ ] Open a video (not a project), add two ranges and change the Export sheet's format, then
@@ -305,6 +309,8 @@ override with a stand-in download server. These checks use the real app, Finder 
       project from Recent Projects. An alert names the missing file and offers Locate… and Cancel.
       Cancel leaves the editor as it was. Locate… opens a panel in the original folder (if it still
       exists); choose the copy: the edit is restored, and reopening the project doesn't ask again.
+- [ ] From the Locate… panel, choose a corrupt media file. Reopen the project and confirm it
+      still offers Locate…. Repeat by cancelling a long ingest after choosing a replacement.
 - [ ] Make the project's folder read-only (`chmod a-w <folder>`), move its source away again and
       relink: the edit opens and an alert says the project couldn't be updated and suggests Save As….
       Restore the folder's permissions afterwards.

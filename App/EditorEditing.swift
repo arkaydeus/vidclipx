@@ -165,8 +165,14 @@ extension EditorModel {
     /// Replaces the whole edit (opening a project for the source that is already open), as one
     /// undoable step.
     func replaceEdit(with replacement: EditModel, actionName: String) {
-        guard let editBounds else { return }
-        apply(actionName) { $0 = replacement.normalized(in: editBounds) }
+        guard isReady, let editBounds else { return }
+        let updated = replacement.normalized(in: editBounds)
+        if updated != edit {
+            let previous = edit
+            edit = updated
+            registerUndo(restoring: previous, actionName: actionName, restoresDefaultFade: true)
+            editDidChange()
+        }
         if let id = selectedRangeID, edit.range(id: id) == nil { selectedRangeID = nil }
         clearMarks()
     }
@@ -206,28 +212,28 @@ extension EditorModel {
 
     /// Each edit is its own undo group, so it undoes alone even when several happen in one
     /// event (a window's manager also groups by event; the nested group changes nothing there).
-    private func registerUndo(restoring snapshot: EditModel, actionName: String) {
+    private func registerUndo(restoring snapshot: EditModel, actionName: String, restoresDefaultFade: Bool = false) {
         hasEditHistory = true
         let manager = undoManager
         let grouped = !manager.isUndoing && !manager.isRedoing
         if grouped { manager.beginUndoGrouping() }
         manager.registerUndo(withTarget: self) { model in
-            MainActor.assumeIsolated { model.restore(snapshot, actionName: actionName) }
+            MainActor.assumeIsolated { model.restore(snapshot, actionName: actionName, restoresDefaultFade: restoresDefaultFade) }
         }
         manager.setActionName(actionName)
         if grouped { manager.endUndoGrouping() }
     }
 
     /// Undo and redo: swaps in the snapshot and registers the opposite step.
-    private func restore(_ snapshot: EditModel, actionName: String) {
+    private func restore(_ snapshot: EditModel, actionName: String, restoresDefaultFade: Bool) {
         guard let editBounds else { return }
         continuousEditSnapshot = nil
         let previous = edit
         var restored = snapshot.normalized(in: editBounds)
-        // The default fade follows Settings (or the restored project), not the undo history.
-        restored.setDefaultFade(edit.defaultFade)
+        // Ordinary edit undo keeps the current fade. A project replacement restores its saved fade.
+        if !restoresDefaultFade { restored.setDefaultFade(edit.defaultFade) }
         edit = restored
-        registerUndo(restoring: previous, actionName: actionName)
+        registerUndo(restoring: previous, actionName: actionName, restoresDefaultFade: restoresDefaultFade)
         if let id = selectedRangeID, edit.range(id: id) == nil { selectedRangeID = nil }
         editDidChange()
     }

@@ -465,9 +465,9 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
   `App/Resources/Info.plist`, with a document type that makes VidClipX its owner, so Finder shows
   and opens `.vidclipx` files with it. `project.yml` is unchanged. Because VidClipX isn't a
   document app (SPEC §12), the app delegate's `application(_:open:)` receives the files and
-  holds them until the window's models are ready (a launch by double-click). The window also
-  handles `onOpenURL`, in case SwiftUI delivers the files there; opening the same file twice
-  changes nothing.
+  holds them until the window's models and verified ffmpeg and ffprobe paths are ready. The window
+  sends SwiftUI's `onOpenURL` deliveries through the same queue. The app has one editor, so the
+  latest file request takes precedence and duplicate deliveries during an open are coalesced.
 - The default export preset is saved as its own Settings value; a saved project's `export`
   restores the choices made for that source exactly, including a mode the source can't use
   (the sheet still shows H.264 for it).
@@ -476,26 +476,28 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
 - Opening a project resolves the bookmark first, which follows moves and renames on the same
   volume, then the saved path. A candidate counts only when it is a regular file outside the
   Trash with the saved size and modification time. When the bookmark finds the file somewhere
-  new, the project file is rewritten with the new reference without asking.
+  new, the project file is rewritten with the new reference once the source can play.
 - When neither works (the file was deleted, copied to another disk, or changed), an alert says
   which file is missing or changed and offers Locate…. The chosen file becomes the project's
-  source (new bookmark, path, size and time), the project file is rewritten, and the edit opens
-  normalized against the new file's frames. If the project can't be rewritten (for example, it is
-  read-only), the edit still opens and the alert suggests Save As….
+  source (new bookmark, path, size and time) after the app verifies it can play. A failed or
+  cancelled open leaves the project file intact. The edit opens normalized against the new
+  file's frames. If the project can't be rewritten (for example, it is read-only), the edit still
+  opens and the alert suggests Save As….
 
 ### Opening, saving and the window
-- File → Open… accepts media files and projects. Opening a project replaces the open source
-  after its autosave. If the project's source is already open and unchanged, the project's edit
-  replaces the current one as an undoable "Open Project" step instead of reopening the file.
+- File → Open… and the empty editor's Open button accept media files and projects. Opening a
+  project replaces the open source after its autosave. If the source is already open and unchanged,
+  the project's edit replaces the current one as an undoable "Open Project" step.
 - File → Save writes to the project the open source came from or was last saved to; without
   one it acts as Save As…, which suggests `<title>.vidclipx` in `<library>/Projects` (created on
   demand; the sidebar scans only the library's top level for media). The window title shows the
-  project's name while its source is open.
+  project's name while its source is open. Save checks that the source still matches the file
+  version the editor opened.
 - Recent projects (ten, newest first, in user defaults) are listed in the Library sidebar above
   the downloads and in File → Open Recent above recent files. A project that no longer exists is
   removed from the list when opened. Clear Menu clears both lists.
-- Explicit saves are for sharing and archiving (SPEC §12): there is no "unsaved changes" prompt,
-  because autosave keeps every edit.
+- Explicit saves are for sharing and archiving (SPEC §12), and provide a recovery option if an
+  autosave write fails.
 
 ### Autosave
 - Each source has one hidden project, `~/Library/Application Support/VidClipX/Autosave/<path
@@ -506,21 +508,24 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
   doesn't get the old edit.
 - Changes to the edit or to the Export sheet's choices are written one second after the last
   change, so drags and typing write once. Replacing or closing the source and quitting write any
-  pending change immediately. Opening a source doesn't write anything; opening a project writes
-  its state as the source's autosave, so reopening the source shows the same edit.
+  pending change immediately. If the write fails, the snapshot stays in memory. Switching,
+  closing, and quitting then offer Retry, Save As, Discard Changes, or Cancel. Opening a source
+  doesn't write anything; opening a project writes its state as the source's autosave, so
+  reopening the source shows the same edit.
 - Restoring isn't an edit: it isn't on the undo stack and doesn't block a finished download from
   opening (the edit it replaces is autosaved first).
 - A restored edit keeps its own default fade (from the project or autosave), so the editor is
   restored exactly; the inspector shows that value. Changing Settings → Editing → Fade length
-  still applies to the open edit, as in M3, and undo now keeps the open edit's default fade rather
-  than reading Settings (the same value except after a restore).
+  still applies to the open edit, as in M3. Ordinary edit undo keeps the current default fade.
+  Undo and redo of a same-source project replacement restore the respective project's fade.
 
 ### Settings
 - Downloads (library folder, default quality) and Editing (fade length) are unchanged from M1 and
   M3. The new Export tab sets the default preset's format (Passthrough when available, otherwise
   H.264; or H.264; or HEVC) and container; re-encodes start at the source's resolution and frame
   rate with constant quality 65. The preset applies to sources without saved choices; each
-  source then keeps its own. The Tools and Updates tabs keep their M0 and Release behaviour.
+  source then keeps its own. The sheet adapts unavailable choices for display and closes when
+  the editor switches sources or projects.
 
 ### yt-dlp version (SPEC §3)
 - Settings → Tools → yt-dlp version takes a release name (`2026.11.23` or `2026.11.23.1`). VidClipX
@@ -530,7 +535,8 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
   defaults and replaces the pinned yt-dlp in the manifest at every launch, without fetching the
   checksums again; downloads started afterwards use it. A failed check or install keeps the version
   that was in use and shows why.
-- Restore Default (or entering the bundled version) removes the saved spec and switches back to the
-  pinned yt-dlp, reinstalling it if it was removed. Installed versions are never deleted, so a
-  running download keeps its executable.
+- Restore Default (or entering the bundled version) verifies the pinned yt-dlp, reinstalling it
+  if needed, before switching and clearing the override. If it fails, the override remains active.
+  Installed versions stay on disk so a running download keeps its executable. Local editing and
+  export use ffmpeg and ffprobe independently of the downloader's readiness.
 

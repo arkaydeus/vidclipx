@@ -69,6 +69,7 @@ import VidClipXCore
         let model: ExportModel
         var chosen: (folder: URL, name: String, container: ExportContainer)?
         var destination: URL?
+        var onChooseDestination: (() -> Void)?
         var revealed: [URL] = []
 
         init(toolsReady: Bool = true) throws {
@@ -83,6 +84,7 @@ import VidClipXCore
                 makeRun: { toolsReady ? { @Sendable job, progress in try await run.run(job, progress: progress) } : nil },
                 chooseDestination: { folder, name, container in
                     harness?.chosen = (folder, name, container)
+                    harness?.onChooseDestination?()
                     return harness?.destination.map(ExportEngine.Destination.init)
                 },
                 reveal: { url in harness?.revealed.append(url) }
@@ -182,6 +184,76 @@ import VidClipXCore
         )
         harness.model.showSheet()
         #expect(harness.model.options == ExportOptions(mode: .hevc, resolution: .source, frameRate: .source, container: .mov))
+    }
+
+    @Test(arguments: [false, true])
+    func showingAFallbackDoesNotChangeTheAutosave(audioOnly: Bool) async throws {
+        let harness = try ProjectModelTests.Harness()
+        let source = try harness.editor.file("clip.mp4")
+        var info = Self.vp9Request(edit: EditModel()).source.info
+        if audioOnly { info.video = nil }
+        harness.editor.ingest.mediaInfoOverride = info
+        try await harness.open(source)
+        harness.editor.model.addRange(frames: 0, through: 20)
+        let fingerprint = try #require(harness.editor.model.media?.record.fingerprint)
+        let store = AutosaveStore(root: harness.autosaveRoot)
+        try #require(harness.projects.flushAutosave())
+        #expect(store.load(for: fingerprint)?.export.mode == .passthrough)
+
+        harness.export.showSheet()
+        #expect(harness.export.options.mode == .h264)
+        #expect(!harness.projects.hasPendingAutosave)
+        harness.export.dismissSheet()
+        try #require(harness.projects.flushAutosave())
+        #expect(store.load(for: fingerprint)?.export.mode == .passthrough)
+
+        // An unrelated choice still saves without losing the original format.
+        harness.export.showSheet()
+        harness.export.options.container = .mov
+        harness.export.dismissSheet()
+        try #require(harness.projects.flushAutosave())
+        #expect(store.load(for: fingerprint)?.export == ExportOptions(mode: .passthrough, container: .mov))
+
+        let reopened = try ProjectModelTests.Harness(autosaveRoot: harness.autosaveRoot)
+        try await reopened.open(source)
+        #expect(reopened.export.optionsToSave == ExportOptions(mode: .passthrough, container: .mov))
+    }
+
+    @Test(arguments: [false, true])
+    func finderProjectSwitchInvalidatesTheSheetAndDestinationPanel(sameSource: Bool) async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        let store = AutosaveStore(root: harness.editor.root.appending(path: "Autosave"))
+        let defaults = try #require(UserDefaults(suiteName: harness.editor.suite))
+        let projects = ProjectModel(
+            editor: editor, export: harness.model, library: harness.library,
+            recents: RecentFilesModel(defaults: defaults, key: RecentFilesModel.projectsKey),
+            autosave: store
+        )
+        let delegate = DownloadTerminationDelegate()
+        delegate.projects = projects
+        delegate.mediaToolsReady = true
+        try await harness.openWithRanges()
+        let first = try #require(editor.media)
+        harness.model.options.container = .mov
+        let second = sameSource ? first.source : try harness.editor.file("other.mp4")
+        let projectURL = harness.editor.root.appending(path: "Other.vidclipx")
+        let preset = ExportOptions(mode: .hevc)
+        try Project(source: ProjectSource(file: second), edit: EditModel(), export: preset).write(to: projectURL)
+
+        harness.model.showSheet()
+        #expect(harness.model.isSheetPresented)
+        harness.destination = harness.editor.root.appending(path: "clip.mov")
+        harness.onChooseDestination = { delegate.openURL(projectURL) }
+        harness.model.chooseDestinationAndExport()
+        #expect(!harness.model.isSheetPresented)
+        #expect(harness.model.phase == .idle)
+        try await #require(harness.editor.eventually { projects.documentURL == projectURL })
+        #expect(harness.model.optionsToSave == preset)
+        try #require(projects.flushAutosave())
+        let secondFingerprint = try #require(editor.media?.record.fingerprint)
+        #expect(store.load(for: secondFingerprint)?.export == preset)
+        if !sameSource { #expect(store.load(for: first.record.fingerprint)?.export.container == .mov) }
     }
 
     @Test func theSavePanelDefaultsToTheTitleInLibraryExports() async throws {

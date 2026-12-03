@@ -51,6 +51,7 @@ final class ExportModel {
 
     /// What the sheet describes: the open source, its edit and a title for the file name.
     struct Request: Equatable {
+        let id = UUID()
         var source: ExportSource
         var edit: EditModel
         var title: String
@@ -67,12 +68,18 @@ final class ExportModel {
     /// Settings (Passthrough, or H.264 for sources that can't use it) or at its saved choices.
     var options: ExportOptions {
         didSet {
-            if options.mode != oldValue.mode { preferredMode = options.mode }
-            if options != oldValue { onOptionsChange?() }
+            guard !isAdjustingOptions, options != oldValue else { return }
+            if options.mode != oldValue.mode { optionsToSave.mode = options.mode }
+            if options.resolution != oldValue.resolution { optionsToSave.resolution = options.resolution }
+            if options.quality != oldValue.quality { optionsToSave.quality = options.quality }
+            if options.frameRate != oldValue.frameRate { optionsToSave.frameRate = options.frameRate }
+            if options.container != oldValue.container { optionsToSave.container = options.container }
+            onOptionsChange?()
         }
     }
-    /// The last mode chosen, kept while a source that can't use it shows another.
-    private var preferredMode: ExportMode
+    /// User choices before the sheet adapts them to the current source.
+    private(set) var optionsToSave: ExportOptions
+    private var isAdjustingOptions = false
     /// Called when the choices change, so they are autosaved with the source's edit.
     @ObservationIgnored var onOptionsChange: (() -> Void)?
     private(set) var request: Request?
@@ -98,7 +105,7 @@ final class ExportModel {
     ) {
         let initial = defaultOptions()
         options = initial
-        preferredMode = initial.mode
+        optionsToSave = initial
         self.defaultOptions = defaultOptions
         self.editor = editor
         self.library = library
@@ -110,7 +117,7 @@ final class ExportModel {
     /// Export with the managed ffmpeg, once tools are ready.
     static func managedRun(_ tools: ToolsModel) -> @MainActor () -> Run? {
         { [weak tools] in
-            guard let paths = tools?.paths else { return nil }
+            guard let paths = tools?.mediaPaths else { return nil }
             let engine = ExportEngine(ffmpeg: paths.ffmpeg, ffprobe: paths.ffprobe)
             return { job, progress in try await engine.run(job, progress: progress) }
         }
@@ -162,11 +169,7 @@ final class ExportModel {
     /// Opens the sheet for `request` with the last chosen mode, or the default (H.264) when the
     /// source can't use it. The choice is remembered for the next source that can.
     func present(_ request: Request) {
-        let preferred = preferredMode
-        var adjusted = options
-        adjusted.mode = preferred
-        options = adjusted.adjusted(for: request.source.info)
-        preferredMode = preferred
+        displayOptions(optionsToSave.adjusted(for: request.source.info))
         fallback = nil
         self.request = request
     }
@@ -175,16 +178,15 @@ final class ExportModel {
 
     /// A source opened: its saved choices, or the default preset from Settings.
     func restoreOptions(_ saved: ExportOptions?) {
-        options = saved ?? defaultOptions()
-        preferredMode = options.mode
+        dismissSheet()
+        optionsToSave = saved ?? defaultOptions()
+        displayOptions(optionsToSave)
     }
 
-    /// The choices to save with the source: the preferred mode, even while a source that can't
-    /// use it shows another.
-    var optionsToSave: ExportOptions {
-        var saved = options
-        saved.mode = preferredMode
-        return saved
+    private func displayOptions(_ displayed: ExportOptions) {
+        isAdjustingOptions = true
+        options = displayed
+        isAdjustingOptions = false
     }
 
     func setTargetBitrate(megabits: Double) {
@@ -203,10 +205,12 @@ final class ExportModel {
     /// the export. Cancelling the save panel returns to the sheet.
     func chooseDestinationAndExport() {
         guard let request, !isExporting, !isTerminating else { return }
+        let options = options
         let folder = ExportNaming.exportsFolder(in: library.folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = ExportNaming.suggestedFileName(title: request.title, container: options.container)
-        guard let approval = chooseDestination(folder, name, options.container) else { return }
+        guard let approval = chooseDestination(folder, name, options.container),
+              self.request?.id == request.id else { return }
         self.request = nil
         start(ExportEngine.Job(source: request.source, edit: request.edit, options: options, approval: approval))
     }

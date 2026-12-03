@@ -179,6 +179,75 @@ import VidClipXCore
         #expect(model.paths == pinned)
     }
 
+    @Test func mediaToolsRemainAvailableWhileChangingTheDownloader() async throws {
+        let fixture = try Fixture()
+        let pinned = try await fixture.installAll()
+        let model = fixture.model()
+        await model.refresh()
+        let url = YtDlpRelease.releaseURL(version: Fixture.customVersion, file: YtDlpRelease.assetName)
+        fixture.fetcher.setPaused(true, for: url)
+        let install = Task { await model.installCustomYtDlp(version: Fixture.customVersion) }
+        defer {
+            fixture.fetcher.setPaused(false, for: url)
+            install.cancel()
+        }
+        try await #require(eventually { fixture.fetcher.downloads(from: url) == 1 })
+        #expect(model.paths == nil)
+        #expect(model.customYtDlp == nil)
+        #expect(model.mediaPaths?.ffmpeg == pinned.ffmpeg)
+        #expect(model.mediaPaths?.ffprobe == pinned.ffprobe)
+        #expect(ExportModel.managedRun(model)() != nil)
+        let harness = try ProjectModelTests.Harness(canIngest: { EditorModel.managedIngest(model)() != nil })
+        let source = try harness.editor.file("local.mp4")
+        let project = try harness.writeProject("Local", source: source, edit: EditModel())
+        harness.projects.openProject(at: project)
+        try await #require(harness.editor.eventually { harness.projects.documentURL == project })
+        fixture.fetcher.setPaused(false, for: url)
+        await install.value
+        #expect(model.customYtDlp?.version == Fixture.customVersion)
+    }
+
+    @Test(arguments: [false, true])
+    func failedOrCancelledRestoreKeepsTheOverrideAcrossLaunches(cancel: Bool) async throws {
+        let fixture = try Fixture()
+        let pinned = try await fixture.installAll()
+        let model = fixture.model()
+        await model.refresh()
+        await model.installCustomYtDlp(version: Fixture.customVersion)
+        let custom = try #require(model.paths?.ytDlp)
+        try FileManager.default.removeItem(at: pinned.ytDlp)
+        let url = try #require(fixture.manifest[.ytDlp]?.url)
+        if cancel {
+            fixture.fetcher.setPaused(true, for: url)
+        } else {
+            fixture.fetcher.failNext(url)
+        }
+        let restore = Task { await model.restoreDefaultYtDlp() }
+        defer {
+            fixture.fetcher.setPaused(false, for: url)
+            restore.cancel()
+        }
+        if cancel {
+            try await #require(eventually { fixture.fetcher.downloads(from: url) == 2 })
+            #expect(model.customYtDlp?.version == Fixture.customVersion)
+            #expect(model.mediaPaths?.ffmpeg == pinned.ffmpeg)
+            #expect(ExportModel.managedRun(model)() != nil)
+            restore.cancel()
+        }
+        await restore.value
+        if !cancel {
+            guard case .failed = model.customVersionState else {
+                Issue.record("Expected a visible restore failure")
+                return
+            }
+        }
+        #expect(model.paths?.ytDlp == custom)
+        let relaunched = fixture.model()
+        await relaunched.refresh()
+        #expect(relaunched.customYtDlp?.version == Fixture.customVersion)
+        #expect(relaunched.paths?.ytDlp == custom)
+    }
+
     @Test func aCustomYtDlpThatFailsVerificationKeepsTheCurrentVersion() async throws {
         let fixture = try Fixture(customChecksum: String(repeating: "a", count: 64))
         let pinned = try await fixture.installAll()

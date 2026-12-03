@@ -137,19 +137,20 @@ public struct ProjectSource: Sendable, Hashable, Codable {
 
     /// References `file` as it is now, with a bookmark.
     public init(file: URL) throws {
-        let fingerprint = try SourceFingerprint.of(file)
-        self.init(fingerprint: fingerprint)
-        bookmark = try? URL(filePath: fingerprint.path).bookmarkData(
-            options: [], includingResourceValuesForKeys: nil, relativeTo: nil
-        )
+        self.init(fingerprint: try SourceFingerprint.of(file), includingBookmark: true)
     }
 
-    /// References the file a fingerprint describes, without a bookmark (used by autosave).
-    public init(fingerprint: SourceFingerprint) {
+    /// References the file a fingerprint describes. Autosave needs only the path and timestamps.
+    public init(fingerprint: SourceFingerprint, includingBookmark: Bool = false) {
         self.init(
             path: fingerprint.path, size: fingerprint.size,
             modified: FileTimestamp(seconds: fingerprint.modifiedSeconds, nanoseconds: fingerprint.modifiedNanoseconds)
         )
+        if includingBookmark {
+            bookmark = try? URL(filePath: path).bookmarkData(
+                options: [], includingResourceValuesForKeys: nil, relativeTo: nil
+            )
+        }
     }
 
     public var fileName: String { URL(filePath: path).lastPathComponent }

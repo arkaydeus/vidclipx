@@ -65,10 +65,9 @@ struct VidClipXApp: App {
                     delegate.export = export
                     delegate.projects = projects
                 }
-                // Finder opens normally arrive through the delegate; SwiftUI may deliver them
-                // here instead. Opening the same file twice changes nothing.
-                .onOpenURL { url in
-                    if url.isFileURL { projects.open([url]) }
+                .onOpenURL { url in delegate.openURL(url) }
+                .onChange(of: tools.mediaPaths != nil, initial: true) { _, ready in
+                    delegate.mediaToolsReady = ready
                 }
                 .task {
                     let folder = settings.libraryFolder
@@ -97,32 +96,39 @@ struct VidClipXApp: App {
 /// pending autosave, then waits for a running download, ingest or export to stop its tools and
 /// remove partial files.
 @MainActor
-private final class DownloadTerminationDelegate: NSObject, NSApplicationDelegate {
+final class DownloadTerminationDelegate: NSObject, NSApplicationDelegate {
     weak var downloads: DownloadModel?
     weak var editor: EditorModel?
     weak var export: ExportModel?
     weak var projects: ProjectModel? {
         didSet { openPendingFiles() }
     }
+    var mediaToolsReady = false {
+        didSet { openPendingFiles() }
+    }
     private var isWaiting = false
-    /// Files Finder asked to open before the window was ready (a launch by double-click).
-    private var pendingFiles: [URL] = []
+    /// The latest file Finder asked to open before the window and media tools were ready.
+    private var pendingFile: URL?
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        pendingFiles = urls
+        if let url = urls.first(where: \.isFileURL) { openURL(url) }
+    }
+
+    func openURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        pendingFile = url
         openPendingFiles()
     }
 
     private func openPendingFiles() {
-        guard let projects, !pendingFiles.isEmpty else { return }
-        let files = pendingFiles
-        pendingFiles = []
-        projects.open(files)
+        guard let projects, mediaToolsReady, let pendingFile else { return }
+        self.pendingFile = nil
+        projects.open(pendingFile)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        projects?.flushAutosave()
         if isWaiting { return .terminateLater }
+        guard projects?.canLeaveEditor() != false else { return .terminateCancel }
         let downloads = downloads
         let editor = editor
         let export = export

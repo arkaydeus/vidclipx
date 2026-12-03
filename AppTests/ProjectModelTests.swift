@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 import VidClipXCore
@@ -23,9 +24,14 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         var openPanelChoice: URL?
         var relinkChoice: URL?
         var relinkPrompts: [ProjectSource] = []
+        var autosaveRecovery: ProjectModel.AutosaveRecovery = .cancel
+        var autosaveFailures: [String] = []
 
-        init(autosaveRoot: URL? = nil, autosaveDelay: Duration = .milliseconds(20)) throws {
-            editor = try EditorFixture()
+        init(
+            autosaveRoot: URL? = nil, autosaveDelay: Duration = .milliseconds(20),
+            canIngest: @escaping @MainActor () -> Bool = { true }
+        ) throws {
+            editor = try EditorFixture(canIngest: canIngest)
             let defaults = UserDefaults(suiteName: editor.suite)!
             settings = DownloadSettingsModel(defaults: defaults)
             settings.libraryFolder = editor.root.appending(path: "Library", directoryHint: .isDirectory)
@@ -50,6 +56,10 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
                 chooseSource: { missing in
                     harness?.relinkPrompts.append(missing)
                     return harness?.relinkChoice
+                },
+                recoverAutosave: { error in
+                    harness?.autosaveFailures.append(error)
+                    return harness?.autosaveRecovery ?? .cancel
                 }
             )
             harness = self
@@ -60,6 +70,14 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
             try await #require(editor.eventually {
                 self.editor.model.media?.source.lastPathComponent == file.lastPathComponent
             })
+        }
+
+        func writeProject(
+            _ name: String, source: URL, edit: EditModel, export: ExportOptions = .default
+        ) throws -> URL {
+            let url = editor.root.appending(path: "\(name).vidclipx")
+            try Project(source: ProjectSource(file: source), edit: edit, export: export).write(to: url)
+            return url
         }
 
         /// Ranges with gains and fades, a master gain and a non-default fade, and export choices.
@@ -130,23 +148,31 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(try Project.read(from: file).edit.masterGain == Decibels(-3))
     }
 
-    @Test func openingAProjectForTheOpenSourceReplacesTheEditUndoably() async throws {
+    @Test func openingAProjectForTheOpenSourceRestoresInheritedFadesOnUndoAndRedo() async throws {
         let harness = try Harness()
-        try await harness.open(try harness.editor.file("clip.mp4"))
-        harness.makeEdits()
-        let saved = harness.editor.model.edit
-        let file = harness.editor.root.appending(path: "clip.vidclipx")
-        harness.saveLocation = file
-        harness.projects.saveAs()
+        let editor = harness.editor.model
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        editor.addRange(frames: 0, through: 20)
+        var first = editor.edit
+        first.setDefaultFade(t(1, 10))
+        editor.addRange(frames: 25, through: 44)
+        var second = editor.edit
+        second.setDefaultFade(t(1, 5))
+        let fileA = try harness.writeProject("A", source: source, edit: first)
+        let fileB = try harness.writeProject("B", source: source, edit: second, export: ExportOptions(mode: .hevc))
 
-        harness.editor.model.deleteRange(id: saved.ranges[0].id)
-        harness.export.options = .default
-        harness.projects.openProject(at: file)
-        #expect(harness.editor.model.edit == saved)
+        harness.projects.openProject(at: fileA)
+        harness.projects.openProject(at: fileB)
+        #expect(editor.edit == second)
         #expect(harness.export.options.mode == .hevc)
-        #expect(harness.editor.model.undoManager.undoActionName == "Open Project")
-        harness.editor.model.undoManager.undo()
-        #expect(harness.editor.model.edit.ranges.count == 1)
+        #expect(editor.undoManager.undoActionName == "Open Project")
+        editor.undoManager.undo()
+        #expect(editor.edit == first)
+        #expect(editor.edit.effectiveFadeIn(of: try #require(editor.edit.ranges.first)) == t(1, 10))
+        editor.undoManager.redo()
+        #expect(editor.edit == second)
+        #expect(editor.edit.effectiveFadeOut(of: try #require(editor.edit.ranges.first)) == t(1, 5))
     }
 
     @Test func aMovedSourceAsksToRelinkAndTheProjectIsUpdated() async throws {
@@ -229,6 +255,177 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(!second.editor.model.undoManager.canUndo)
     }
 
+    @Test(arguments: [false, true])
+    func finderDeliveryWaitsForTheEditorAndMediaTools(useSwiftUI: Bool) async throws {
+        let delegate = DownloadTerminationDelegate()
+        let harness = try Harness(canIngest: { delegate.mediaToolsReady })
+        let source = try harness.editor.file("clip.mp4")
+        let edit = EditModel(defaultFade: t(1, 10))
+        let file = try harness.writeProject("Finder", source: source, edit: edit)
+        if useSwiftUI {
+            delegate.projects = harness.projects
+            delegate.openURL(file)
+        } else {
+            delegate.application(NSApplication.shared, open: [file])
+        }
+        #expect(harness.editor.model.state == .empty)
+        #expect(harness.editor.ingest.calls == 0)
+        delegate.mediaToolsReady = true
+        if !useSwiftUI {
+            #expect(harness.editor.model.state == .empty)
+            delegate.projects = harness.projects
+        }
+        // Both delivery paths may receive the same file while ingest is in progress.
+        delegate.openURL(file)
+        try await #require(harness.editor.eventually { harness.editor.model.isReady })
+        #expect(harness.editor.ingest.calls == 1)
+        #expect(harness.projects.documentURL == file)
+        #expect(harness.editor.model.edit == edit)
+    }
+
+    @Test(arguments: [false, true])
+    func abandonedProjectOpenDoesNotRestoreIntoPlainMedia(cancel: Bool) async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        let editor = harness.editor.model
+        editor.addRange(frames: 2, through: 8)
+        let autosaved = editor.edit
+        let file = try harness.writeProject("Abandoned", source: source, edit: EditModel(defaultFade: t(1, 10)))
+        editor.close()
+        if cancel {
+            harness.editor.ingest.hold = true
+        } else {
+            harness.editor.ingest.failure = .noPlayableStreams
+        }
+        harness.projects.openProject(at: file)
+        if cancel {
+            try await #require(harness.editor.eventually { harness.editor.ingest.calls == 2 })
+            editor.cancelOpening()
+        }
+        try await #require(harness.editor.eventually { !editor.hasPendingTask })
+        harness.editor.ingest.hold = false
+        harness.editor.ingest.failure = nil
+        try await harness.open(source)
+        #expect(editor.edit == autosaved)
+        #expect(harness.projects.documentURL == nil)
+        harness.projects.save()
+        #expect(harness.savePanel?.name == "clip.vidclipx")
+    }
+
+    @Test func retryKeepsProjectIntentAndAnExplicitProjectOpenWinsOverPlaybackRecovery() async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        let editor = harness.editor.model
+        editor.addRange(frames: 2, through: 8)
+        let previous = editor.edit
+        let edit = EditModel(defaultFade: t(1, 10))
+        let preset = ExportOptions(mode: .hevc, container: .mov)
+        let file = try harness.writeProject("New Edit", source: source, edit: edit, export: preset)
+        editor.player.onFailure?("Playback failed", 5)
+        #expect(editor.edit == previous)
+
+        harness.editor.ingest.failure = .noPlayableStreams
+        harness.projects.openProject(at: file)
+        try await #require(harness.editor.eventually { !editor.hasPendingTask })
+        #expect(editor.edit == previous)
+        harness.editor.ingest.failure = nil
+        editor.retry()
+        try await #require(harness.editor.eventually { editor.isReady })
+        #expect(harness.projects.documentURL == file)
+        #expect(editor.edit == edit)
+        #expect(harness.export.optionsToSave == preset)
+    }
+
+    @Test func saveRejectsAChangedSourceAndOpeningTheProjectPromptsToRelink() async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        let savedEdit = EditModel(defaultFade: t(1, 10))
+        let file = try harness.writeProject("Original", source: source, edit: savedEdit)
+        harness.projects.openProject(at: file)
+        let original = try Data(contentsOf: file)
+        try Data("Changed source contents".utf8).write(to: source)
+        harness.editor.model.addRange(frames: 0, through: 8)
+        harness.projects.save()
+        #expect(harness.projects.failure?.message.contains("source changed on disk") == true)
+        #expect(try Data(contentsOf: file) == original)
+        harness.editor.model.close()
+
+        harness.projects.openProject(at: file)
+        #expect(harness.projects.relinkRequest?.reason == .changed)
+        #expect(harness.projects.relinkRequest?.message.contains("has changed") == true)
+        harness.relinkChoice = source
+        harness.projects.locateSource()
+        try await #require(harness.editor.eventually { harness.editor.model.isReady })
+        let updated = try Project.read(from: file)
+        #expect(updated.source.matches(try SourceFingerprint.of(source)))
+        #expect(updated.edit == savedEdit)
+        #expect(harness.editor.model.edit == savedEdit)
+    }
+
+    @Test func automaticBookmarkRefreshWritesOnlyAfterSuccessfulIngest() async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        let edit = EditModel(defaultFade: t(1, 10))
+        let file = try harness.writeProject("Moved", source: source, edit: edit)
+        let original = try Data(contentsOf: file)
+        let moved = harness.editor.root.appending(path: "renamed.mp4")
+        try FileManager.default.moveItem(at: source, to: moved)
+
+        harness.editor.ingest.failure = .noPlayableStreams
+        harness.projects.openProject(at: file)
+        try await #require(harness.editor.eventually { !harness.editor.model.hasPendingTask })
+        #expect(harness.projects.relinkRequest == nil)
+        #expect(try Data(contentsOf: file) == original)
+
+        harness.editor.ingest.failure = nil
+        harness.editor.model.retry()
+        try await #require(harness.editor.eventually { harness.editor.model.isReady })
+        #expect(try Project.read(from: file).source.resolve() == .found(
+            URL(filePath: EditorModel.canonicalPath(moved)), needsUpdate: false
+        ))
+        #expect(harness.projects.documentURL == file)
+        #expect(harness.editor.model.edit == edit)
+    }
+
+    @Test(arguments: [false, true])
+    func badRelinkLeavesTheProjectUnchangedAndCanBeLocatedAgain(cancel: Bool) async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        let edit = EditModel(defaultFade: t(1, 10))
+        let file = try harness.writeProject("Relink", source: source, edit: edit)
+        let original = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: source)
+        harness.projects.openProject(at: file)
+        harness.relinkChoice = try harness.editor.file("bad.mp4")
+        if cancel {
+            harness.editor.ingest.hold = true
+        } else {
+            // Ingest returned a record, but the preview can't play.
+            harness.editor.ingest.previewOverride = harness.editor.root.appending(path: "invalid.wav")
+        }
+        harness.projects.locateSource()
+        if cancel {
+            try await #require(harness.editor.eventually { harness.editor.ingest.calls == 1 })
+            harness.editor.model.cancelOpening()
+        }
+        try await #require(harness.editor.eventually { !harness.editor.model.hasPendingTask })
+        #expect(!harness.editor.model.isReady)
+        #expect(try Data(contentsOf: file) == original)
+        harness.projects.openProject(at: file)
+        #expect(harness.projects.relinkRequest?.reason == .missing)
+
+        harness.editor.ingest.previewOverride = nil
+        harness.editor.ingest.hold = false
+        let good = try harness.editor.file("good.mp4")
+        harness.relinkChoice = good
+        harness.projects.locateSource()
+        try await #require(harness.editor.eventually { harness.editor.model.isReady })
+        #expect(try Project.read(from: file).source.path == EditorModel.canonicalPath(good))
+    }
+
     @Test func replacingTheSourceWritesItsPendingAutosaveFirst() async throws {
         let harness = try Harness(autosaveDelay: .seconds(60))
         try await harness.open(try harness.editor.file("clip.mp4"))
@@ -249,6 +446,77 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         let other = try #require(harness.editor.model.media?.record.fingerprint)
         harness.projects.flushAutosave()
         #expect(store.load(for: other)?.edit.ranges.count == 1)
+    }
+
+    @Test func failedDebouncedAutosaveBlocksLeavingUntilTheWriteSucceeds() async throws {
+        let harness = try Harness()
+        let delegate = DownloadTerminationDelegate()
+        delegate.projects = harness.projects
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        try Data().write(to: harness.autosaveRoot) // A regular file blocks creation of the autosave directory.
+        let editor = harness.editor.model
+        editor.addRange(frames: 3, through: 10)
+        let edit = editor.edit
+        let fingerprint = try #require(editor.media?.record.fingerprint)
+        try await #require(harness.editor.eventually { harness.projects.autosaveError != nil })
+        #expect(harness.projects.hasPendingAutosave)
+
+        let replacement = try harness.editor.file("other.mp4")
+        editor.open(replacement)
+        editor.close()
+        #expect(delegate.applicationShouldTerminate(.shared) == .terminateCancel)
+        #expect(harness.autosaveFailures.count == 3)
+        #expect(editor.edit == edit)
+        #expect(editor.media?.record.fingerprint == fingerprint)
+        #expect(harness.projects.hasPendingAutosave)
+
+        harness.autosaveRecovery = .retry
+        editor.open(replacement)
+        #expect(harness.projects.failure?.title == "Couldn’t autosave the edit")
+        #expect(harness.projects.hasPendingAutosave)
+
+        try FileManager.default.removeItem(at: harness.autosaveRoot)
+        try await harness.open(replacement)
+        #expect(!harness.projects.hasPendingAutosave)
+        #expect(AutosaveStore(root: harness.autosaveRoot).load(for: fingerprint)?.edit == edit)
+    }
+
+    @Test(arguments: [false, true])
+    func quitAfterAFailedAutosaveRequiresExplicitDiscardOrSuccessfulSaveAs(saveAs: Bool) async throws {
+        let harness = try Harness()
+        let delegate = DownloadTerminationDelegate()
+        delegate.projects = harness.projects
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        try Data().write(to: harness.autosaveRoot)
+        let editor = harness.editor.model
+        editor.addRange(frames: 3, through: 10)
+        let edit = editor.edit
+        harness.autosaveRecovery = saveAs ? .saveAs : .discard
+        if saveAs {
+            #expect(delegate.applicationShouldTerminate(.shared) == .terminateCancel)
+            #expect(harness.projects.hasPendingAutosave)
+            harness.saveLocation = harness.editor.root.appending(path: "Recovered.vidclipx")
+        }
+        #expect(delegate.applicationShouldTerminate(.shared) == .terminateNow)
+        #expect(!harness.projects.hasPendingAutosave)
+        if let url = harness.saveLocation {
+            #expect(try Project.read(from: url).edit == edit)
+        }
+    }
+
+    @Test func emptyEditorOpenButtonRoutesItsPanelSelectionToProjects() async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        let edit = EditModel(defaultFade: t(1, 10))
+        let file = try harness.writeProject("From Empty Editor", source: source, edit: edit)
+        harness.openPanelChoice = file
+
+        EmptyEditorView(projects: harness.projects).open()
+        try await #require(harness.editor.eventually { harness.editor.model.isReady })
+        #expect(harness.projects.documentURL == file)
+        #expect(harness.editor.model.edit == edit)
     }
 
     @Test func newSourcesStartWithTheDefaultPresetFromSettings() async throws {
