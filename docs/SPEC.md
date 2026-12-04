@@ -255,7 +255,17 @@ This is the riskiest component. It gets its own milestone and test corpus.
 ## 7. UI outline
 
 - **Window:** a sidebar (Library: downloads and recent projects) next to the editor
-  (player, transport and timeline) and an inspector (section list, gains, fades).
+  and an inspector. The toolbar strip and both sidebars share one background (2026-12-04).
+- **Editor:** the player, the transport (play controls, Scissors, Delete, zoom), an **edit bar**
+  and the timeline, top to bottom. The edit bar holds master gain and the level meter, the
+  selected section's number, gain and fade-in/out (or "N sections selected" and Delete), and the
+  I/O mark hint. It wraps rather than scrolling when the window is narrow. Sections are numbered on
+  the timeline; there is no separate section list (2026-12-04).
+- **Inspector:** details only. **Source** (title, uploader, file, size, duration, preview plan,
+  Show in Finder, Original Page) and **Video** (codec, size, frame rate, frames, keyframes, pixel
+  format, and an Audio group for the audio stream). Both are stacked when they fit the panel's
+  height; otherwise a Source | Video picker shows one at a time and is remembered while the app
+  runs. The panel scrolls with no visible scroll bar (2026-12-04).
 - **Toolbar:** a URL field + Download, and Export. The Source/Edited toggle was removed on 2026-12-03.
 - **Sheets:** Download (metadata + quality picker), Export (mode, codec, resolution,
   quality, destination), Tools (first-run install / status).

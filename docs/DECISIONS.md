@@ -220,7 +220,8 @@ No blocker-policy fallbacks were needed in M3. Gains above 0 dB work through an
 ### Level meter
 - The tap records each buffer's peak after gain. The meter shows left and right peaks on a
   −60…+6 dBFS scale and falls 24 dB per second. It is red above 0 dBFS, where the output clips.
-  It appears in the transport bar and in the inspector's Audio section.
+  It appears in the edit bar under the transport, next to master gain (since 2026-12-04; see
+  [Layout](#layout-2026-12-04)).
 
 ### Keys and menus
 - I, O, Escape (clear marks) and Delete/Forward Delete (delete the selected range, or the one
@@ -528,7 +529,7 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
 - Restoring isn't an edit: it isn't on the undo stack and doesn't block a finished download from
   opening (the edit it replaces is autosaved first).
 - A restored edit keeps its own default fade (from the project or autosave), so the editor is
-  restored exactly; the inspector shows that value. Changing Settings → Editing → Fade length
+  restored exactly; the edit bar shows that value. Changing Settings → Editing → Fade length
   still applies to the open edit, as in M3. Ordinary edit undo keeps the current default fade.
   Undo and redo of a same-source project replacement restore the respective project's fade.
 
@@ -669,12 +670,12 @@ blocker-policy fallback was needed: multi-selection for marks across a cut shipp
 ### Selection, keys and wording
 - The selection is a set of sections (`selectedRangeIDs`). A click, split or edge drag selects
   one; marking across a cut selects every section between, and Delete removes them all as one
-  undo step ("Delete Sections"). The inspector shows gain and fades when one section is
-  selected, and a Delete button for several.
+  undo step ("Delete Sections"). The edit bar shows gain and fades when one section is
+  selected, and a Delete button for several (the inspector did until 2026-12-04).
 - Scissors and Delete sit in the transport bar next to the play controls, with tooltips "Split
   at Playhead (⌘B)" and "Delete Section (⌫ Delete)". Delete and Forward Delete still map to
   `TransportCommand.deleteRange` only while the editor has focus, so the URL field is unaffected.
-- User-facing text says "section" (menus, inspector, undo action names such as "Split Section",
+- User-facing text says "section" (menus, edit bar, undo action names such as "Split Section",
   "Mark Section", "Adjust Section", the export summary). Code names (`KeepRange`, `ranges`,
   `TransportCommand.deleteRange`) are unchanged.
 
@@ -688,3 +689,68 @@ blocker-policy fallback was needed: multi-selection for marks across a cut shipp
 - `EditorFixture(startsEmpty:)` keeps the old empty start for tests that build their own
   sections; `EditorFixture.neverBuild` keeps the player on the source for tests about source
   playback and replacement.
+
+## Layout (2026-12-04)
+
+Editing controls moved under the video, the inspector became details only, and the toolbar now
+matches the sidebars. Behaviour (editing, undo, autosave, export, downloads) is unchanged.
+
+### Edit bar
+- A compact bar between the transport and the timeline, in the editor's own background. It holds
+  master gain and the level meter, the selected section's number, gain and fade-in/out (reusing
+  `GainControl` and `FadeControl`, so undo names and accessibility labels are unchanged), "N
+  sections selected" with Delete Sections, and the I/O mark hint while a mark is pending.
+- It picks the widest arrangement that fits on one row (`ViewThatFits`): everything inline; then
+  master gain without the "Edge fades … Change…" item; then the selected section's fades behind a
+  **Fades** popover, which also shows the edge-fade default and Change…. When even that is too wide
+  it wraps whole groups onto more rows (`EditBarLayout`), never scrolling or clipping. Every group
+  is a single line, so measuring at small widths can't make the bar tall.
+- The transport's level meter moved into the edit bar rather than showing twice. That lowered the
+  editor's minimum width by about 100 pt. The player's minimum height went from 200 to 140 pt so
+  a wrapped edit bar still fits at the window's minimum height.
+- **The section list was dropped.** The timeline shows numbered sections, Scissors and Delete are
+  in the transport, Mark In/Out and Clear are in the Clip menu (and I, O, Escape), and the
+  transport shows the edited clip's end timecode. The selected section's first and last frames
+  and length, which the list showed, are the tooltip on "Section N" in the edit bar.
+- "Gain and fades apply to playback and export." is now the master group's tooltip.
+
+### Inspector
+- Two groups of details: **Source** and **Video** (the audio stream is an "Audio" group inside
+  Video). The panel measures the stacked details at its own width (a hidden copy in the
+  background) and compares that with its height (`InspectorLayout.isStacked`): stacked with no
+  picker when they fit, otherwise a segmented Source | Video picker with one shown. The choice
+  is kept in memory for the run (`InspectorTab.remembered`).
+- The details are a `ScrollView` with `.scrollIndicators(.never)` rather than a grouped `Form`: a
+  form has no natural height to measure, and `.hidden` still shows scroll bars on macOS when a
+  mouse is connected. Rows are `LabeledContent` in `GroupBox`es, label left and value right;
+  long values wrap.
+
+### Toolbar colour
+- **Why it differed:** on macOS 26 and later `NavigationSplitView`'s Library sidebar and the
+  inspector are Liquid Glass panels (`NSGlassEffectView`) that reach the top of the window. The
+  title bar over the editor is a scroll-edge strip (`NSScrollPocket`) drawn over the window's
+  opaque content background, and that strip also covered the top of the inspector. Measured on
+  macOS 27: dark sidebar (36, 37, 52) vs toolbar (38, 39, 46); light (242, 242, 243) vs white.
+- **Fix:** `.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)` removes the strip, so the
+  inspector's own glass shows at its top. Above the editor, `titlebarMatchesSidebars()` fills the
+  title bar's safe area with the same glass as the sidebars. After the fix every sampled point
+  (sidebar, toolbar over the editor and over the inspector) reads the same in both appearances.
+- AppKit gives split-view sidebars a dedicated glass variant (18 for the sidebar, 19 for the
+  inspector) that has no public API; a public `NSGlassEffectView` is lighter (50, 51, 60 in dark).
+  The editor's strip sets that variant through key-value coding only when `NSGlassEffectView`
+  responds to it, and falls back to plain glass. Public alternatives tried: `.toolbarBackground`
+  styles, `NSVisualEffectView` materials (they depend on what is behind the window) and
+  `.containerBackground(.thinMaterial, for: .window)` (close, but tints the whole editor and still
+  doesn't match). Before macOS 26 the strip is the behind-window `.sidebar` material that sidebars
+  use there.
+
+### Known limits
+- At the window's minimum width (820 pt) with both sidebars open, the editor still needs about
+  590 pt for the transport bar, so the split view is wider than the window and the outer columns
+  are cut off, as before this change. The edit bar itself fits. Fixing that needs a narrower
+  transport or a larger minimum window width, which this change doesn't make.
+
+### Tests
+- `LayoutTests` (app): edit bar row wrapping, the stacked-or-tabbed decision and remembered tab,
+  and that the edit bar fits 480 pt with a section selected, a custom fade and a pending mark,
+  growing taller instead of wider.

@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import VidClipXCore
 
-/// The main window once tools are ready: Library sidebar, the editor (player, transport and
-/// timeline), the inspector, and the URL field and Export in the toolbar.
+/// The main window once tools are ready: Library sidebar, the editor (player, transport, edit
+/// bar and timeline), the inspector, and the URL field and Export in the toolbar.
 struct MainWindowView: View {
     @Environment(DownloadModel.self) private var downloads
     @Environment(LibraryModel.self) private var library
@@ -21,6 +21,7 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
         } detail: {
             EditorView()
+                .titlebarMatchesSidebars()
                 .alert(
                     "Passthrough can’t export this clip accurately",
                     isPresented: Binding(get: { export.fallback != nil }, set: { if !$0 { export.dismissFallback() } }),
@@ -73,6 +74,10 @@ struct MainWindowView: View {
                     Text(failure.message)
                 }
         }
+        // The toolbar's own background (a scroll-edge strip over the window background) is a
+        // different shade from the sidebars' glass; without it the inspector's glass reaches the
+        // top, and the editor column draws the same glass under the toolbar.
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 URLField(text: $urlText) { submit() }
@@ -183,6 +188,46 @@ private struct URLField: View {
             field.textFieldStyle(.roundedBorder)
         }
     }
+}
+
+extension View {
+    /// Fills the title bar strip above this view with the glass the Library sidebar and the
+    /// inspector are made of, so the toolbar and both sidebars read as one surface.
+    func titlebarMatchesSidebars() -> some View {
+        background(alignment: .top) {
+            // A zero-height anchor at the top of the content; its background grows up through
+            // the toolbar's safe area to the top of the window.
+            Color.clear
+                .frame(height: 0)
+                .background { SidebarGlass().ignoresSafeArea(edges: .top) }
+        }
+    }
+}
+
+/// The sidebar's material. On macOS 26 and later AppKit draws split-view sidebars and
+/// inspectors with a dedicated Liquid Glass variant that has no public API; plain glass is
+/// lighter. The variant is set only when `NSGlassEffectView` still offers it, and plain glass is
+/// the fallback. Before macOS 26 sidebars use the behind-window sidebar material.
+private struct SidebarGlass: NSViewRepresentable {
+    /// The variant AppKit gives a `NavigationSplitView` sidebar (macOS 26–27).
+    static let sidebarGlassVariant = 18
+
+    func makeNSView(context: Context) -> NSView {
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView()
+            if glass.responds(to: NSSelectorFromString("set_variant:")) {
+                glass.setValue(Self.sidebarGlassVariant, forKey: "_variant")
+            }
+            return glass
+        }
+        let material = NSVisualEffectView()
+        material.material = .sidebar
+        material.blendingMode = .behindWindow
+        material.state = .followsWindowActiveState
+        return material
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 /// Loads a local image file off the main thread.

@@ -186,7 +186,7 @@ Source/Edited toggle. The Audio checks still apply, to normal playback.*
       Set Settings → Editing → Fade length to 500 ms: the join audibly fades out and in.
       Set it back to 20 ms.
 - [ ] Turn on Custom fade-in for one range and set 1000 ms: only that range fades in slowly.
-- [ ] The meter in the transport bar moves during playback, and falls back to empty a few seconds
+- [ ] The meter in the edit bar moves during playback, and falls back to empty a few seconds
       after stopping.
 
 
@@ -305,7 +305,7 @@ The manual checks below use the real app, Finder and network.
       it: the file appears in the new library folder and opens in the editor.
 - [ ] Cut the video into sections (I/O, or Scissors) and delete some so three sections remain. Give
       one +4 dB and another −∞, set master gain to −2 dB, and give one section a 500 ms custom
-      fade-in. The inspector shows "Edge fades 50 ms".
+      fade-in. The edit bar (or its Fades popover) shows "Edge fades 50 ms".
 - [ ] Export… opens with Passthrough selected (H.264 source). Switch to HEVC + MOV, export, and play
       the result in QuickTime Player: only the kept ranges, with the gains and fades.
 - [ ] File → Save (⌘S): the save panel suggests `<title>.vidclipx` in `<library>/Projects`. Save it.
@@ -378,7 +378,7 @@ music, and click the picture first so the editor has focus.
 
 ### Starting state and transport
 - [ ] Open a video you have never edited. The timeline shows one section (bar "1") across the
-      whole video, the inspector lists Section 1, and File → Export… (⌘E) is available at once.
+      whole video, and File → Export… (⌘E) is available at once.
 - [ ] The transport bar has Scissors and Delete (trash) buttons right of the play controls.
       Hovering shows "Split at Playhead (⌘B)" and "Delete Section (⌫ Delete)". The toolbar has
       no Source/Edited toggle and the Clip menu has no Preview items.
@@ -389,7 +389,8 @@ music, and click the picture first so the editor has focus.
       into two numbered sections with a divider, and the right one is highlighted. ⌘B does the
       same. With the playhead on a cut, Scissors is disabled. Playback doesn't stutter or reload.
 - [ ] Click a section in the timeline (filmstrip, waveform or bar): it is highlighted through
-      every row, the playhead moves to the click, and the inspector shows that section.
+      every row, the playhead moves to the click, and the edit bar shows "Section N" with its
+      gain and fades.
 - [ ] Press Delete (and, separately, Forward Delete ⌦ on an extended keyboard): the selected
       section disappears and the rest close up with no gap. Play across where it was: the deleted
       part is skipped, and the source timecode jumps.
@@ -407,8 +408,8 @@ music, and click the picture first so the editor has focus.
 - [ ] Press I at one frame and O at a later one: the timeline is cut at both points and the
       section between them is selected. Delete removes it. Edit → Undo (once) restores it; a
       second Undo ("Undo Mark Section") removes both cuts.
-- [ ] Mark across an existing cut: both sections between the marks are selected, the inspector
-      says "2 Sections Selected", and Delete removes both as one step.
+- [ ] Mark across an existing cut: both sections between the marks are selected, the edit bar
+      says "2 sections selected", and Delete removes both as one step.
 - [ ] Press I, then Escape: the yellow mark disappears.
 
 ### Edge drags
@@ -427,3 +428,32 @@ music, and click the picture first so the editor has focus.
 - [ ] Undo: the section returns and the playhead is where it was.
 - [ ] Quit and reopen the video: it opens with no sections, as it was autosaved. Restore Whole
       Video brings back one full-length section and enables Export. Undo returns to the empty edit.
+
+## Layout (2026-12-04)
+
+### Edit bar
+- [ ] Open a video. Between the transport and the timeline the edit bar shows Master gain, its
+      value and stepper, and the level meter. The transport no longer has a meter.
+- [ ] Click a section on the timeline. The edit bar shows "Section N" (hover: its timecodes and
+      length), Gain, and either Fade in/Fade out inline (wide window) or a Fades button whose
+      popover has both plus "Edge fades … Change…". Changing each one is heard in playback, and
+      Edit → Undo names the step ("Undo Change Section Gain", "Undo Change Fade In").
+- [ ] Mark across a cut: "2 sections selected" and Delete Sections; Delete removes both.
+- [ ] Press I: "In at … — press O at the section’s last frame" appears in the bar in yellow.
+- [ ] Drag the window to its narrowest. The edit bar wraps onto a second row; no control is cut
+      off and nothing scrolls sideways. Widen it again: it returns to one row.
+- [ ] Quit and reopen the video: gains and fades set from the edit bar were autosaved.
+
+### Inspector
+- [ ] With a tall window, Source and Video (with an Audio group) are stacked with no tab control.
+- [ ] Open a download (title, uploader, Original Page) and make the window as short as it goes.
+      A Source | Video picker appears and shows one group. Pick Video, close and reopen the
+      inspector or open another file: Video is still chosen. Quit and relaunch: Source again.
+- [ ] Scroll over the panel with a trackpad and a mouse wheel (System Settings → Appearance →
+      Show scroll bars: Always): it scrolls when content overflows and never shows a scroll bar.
+
+### Toolbar colour
+- [ ] On macOS 26 or later, in light and in dark mode, the toolbar strip above the editor, the
+      Library sidebar and the inspector are one colour, top to bottom. Hide each sidebar in turn:
+      the strip still matches. Check with the window active and inactive.
+- [ ] On macOS 15, the toolbar strip matches the sidebar and the window looks normal.

@@ -87,7 +87,8 @@ enum TransportCommand: Equatable {
     }
 }
 
-/// The editor area: empty state, ingest progress, a failure, or the player, transport and timeline.
+/// The editor area: empty state, ingest progress, a failure, or the player, transport, edit bar
+/// and timeline.
 struct EditorView: View {
     @Environment(EditorModel.self) private var editor
     @Environment(ProjectModel.self) private var projects
@@ -149,12 +150,15 @@ private struct ReadyEditorView: View {
                         .accessibilityLabel("Audio only")
                 }
             }
-            .frame(minHeight: 200)
+            // Leaves room at the window's minimum height for the edit bar when it wraps.
+            .frame(minHeight: 140)
             .contentShape(Rectangle())
             .onTapGesture { editor.requestFocus() }
             .overlay(alignment: .top) { PreviewStatusBanner() }
             Divider()
             TransportBar(media: media)
+            Divider()
+            EditBar(media: media)
             Divider()
             if let content = editor.timelineContent {
                 TimelinePane(content: content)
@@ -285,11 +289,6 @@ private struct TransportBar: View {
                 .accessibilityLabel("Playback speed \(rateLabel(player.rate))")
 
             Spacer(minLength: 8)
-
-            if media.info.audio != nil {
-                LevelMeterView(meter: editor.gainTap.meter, isActive: player.isPlaying)
-                    .frame(width: 90, height: 12)
-            }
 
             HStack(spacing: 4) {
                 Button("Zoom Out", systemImage: "minus.magnifyingglass") { editor.zoom(.zoomOut) }
