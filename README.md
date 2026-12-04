@@ -19,6 +19,8 @@ mise install                # pinned XcodeGen, GitHub CLI and Python (or: mise r
 mise tasks                  # list every task with its description
 mise run project            # generate VidClipX.xcodeproj using the pinned XcodeGen
 mise run run                # build and launch
+mise run install            # build Release and install it into /Applications
+mise run uninstall          # quit and remove the installed app (user data is kept)
 mise run test               # VidClipXCore unit and media integration tests
 mise run test-app           # app tests: tools, downloads, editor, editing, export and projects
 mise run test-network       # download the real pinned tools into a temp dir and run them
@@ -28,6 +30,21 @@ mise run clean              # remove build outputs
 
 `mise run build` and `mise run test-app` regenerate the Xcode project first, and `mise run run`
 builds first.
+
+To use VidClipX like any other app rather than from `build/DerivedData`, run `mise run install`.
+It builds the Release configuration into `build/InstallDerivedData`, quits a running VidClipX,
+replaces `/Applications/VidClipX.app`, checks it with `codesign --verify --deep --strict` and
+prints the installed version. The build is signed with the Developer ID certificate when it is in
+the keychain and ad-hoc otherwise (fine on this Mac); it is not notarized. Flags:
+
+- `--open` launches the app afterwards.
+- `--from-release` installs the notarized dmg from `build/release/` (`mise run release`) without
+  building.
+- `--user` installs into `~/Applications`. The task never uses sudo, so if `/Applications` isn't
+  writable it stops and suggests `--user`.
+
+`mise run uninstall` quits VidClipX and removes it from `/Applications` and `~/Applications`. It
+keeps settings, managed tools, autosaves, caches and the library folder, and prints where they are.
 
 A live download check (real YouTube video, real managed tools) is opt-in:
 `cd Packages/VidClipXCore && VIDCLIPX_NETWORK_TESTS=1 swift test --filter LiveDownloadNetworkTests`.

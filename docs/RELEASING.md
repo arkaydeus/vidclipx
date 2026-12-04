@@ -22,6 +22,49 @@ and verifies update archives before extracting them.
 Debug builds (`mise run build`, `mise run run`, `mise run test-app`) are ad-hoc signed and
 need none of the credentials below. Only `mise run release` needs them.
 
+## Installing on this Mac
+
+`mise run install` (`scripts/install.sh`) puts a Release build in `/Applications` without
+going through a release:
+
+- It generates the project and builds the Release configuration into `build/InstallDerivedData`,
+  leaving the Debug build in `build/DerivedData` alone.
+- It signs with the `Developer ID Application` certificate for team `QWD87G9T3P` when the
+  keychain has it (hardened runtime and secure timestamp, as in a release). Otherwise, or with
+  `VIDCLIPX_ADHOC=1`, it signs ad-hoc and prints a note. Ad-hoc builds turn the hardened
+  runtime off, as Debug builds do, because library validation would otherwise refuse the
+  embedded Sparkle framework, and they can't install Sparkle updates. Nothing is notarized,
+  so `spctl` reports "Unnotarized Developer ID"; a locally built copy carries no quarantine
+  flag, so it opens normally. In an SSH session the login keychain is locked and codesign
+  fails with `errSecInternalComponent`: run `security unlock-keychain` in that session first,
+  or use `VIDCLIPX_ADHOC=1`.
+- It quits a running VidClipX through Apple events (`quit app id "com.arktech.vidclipx"`), as
+  Cmd-Q would, waits up to 30 seconds for it to exit and stops if it doesn't. It never
+  force-quits.
+- It copies the new app next to the destination with `ditto`, removes the old
+  `VidClipX.app` and moves the new one into place, so no stale files remain. Then it runs
+  `codesign --verify --deep --strict` and prints the version, build and signing authority.
+
+Flags (`mise run install --help`):
+
+- `--open` launches the installed app.
+- `--from-release` installs the app from the notarized dmg in `build/release/` (the version
+  in `manifest.txt`), mounted read-only, instead of building. It warns if the app has no
+  stapled notarization ticket.
+- `--user` installs into `~/Applications`, creating it if needed. The task never uses sudo:
+  if `/Applications` isn't writable, or the installed copy has files owned by another user,
+  it stops and suggests `--user`.
+
+`mise run uninstall` (`scripts/uninstall.sh`) quits VidClipX and removes `VidClipX.app` from
+`/Applications` and `~/Applications`. It leaves user data alone and prints the locations that
+exist: `~/Library/Application Support/VidClipX` (managed tools and autosaves),
+`~/Library/Caches/VidClipX` and `~/Library/Caches/com.arktech.vidclipx`, the preferences
+(`defaults delete com.arktech.vidclipx` clears them) and the library folder (`~/Movies/VidClipX`
+unless changed in Settings).
+
+Both scripts refuse to replace or delete a `VidClipX.app` whose bundle ID isn't
+`com.arktech.vidclipx`.
+
 ## One-time setup (per Mac)
 
 1. **Developer ID certificate** in the login keychain:
@@ -110,7 +153,10 @@ need none of the credentials below. Only `mise run release` needs them.
    If notarization fails, the script prints the notary log. To read it again:
    `xcrun notarytool log <submission-id> --keychain-profile orkestrator-notary`.
 
-4. **Smoke test** the dmg: open it, drag VidClipX to Applications, launch it. For a new Mac
+4. **Smoke test** the dmg: open it, drag VidClipX to Applications, launch it
+   `mise run install --from-release --open` installs and opens the same app without dragging,
+   but a copy installed that way has no quarantine flag, so it skips the Gatekeeper check
+   that a downloaded dmg gets. For a new Mac
    or a first release, also check on a second Mac that Gatekeeper opens it without warnings.
 
 5. **Publish** (you run this; the build never does):
@@ -132,13 +178,19 @@ need none of the credentials below. Only `mise run release` needs them.
    should list the new version. Then use **VidClipX ▸ Check for Updates…** in an older
    installed copy.
 
-## Release workflow tests
+## Release and install workflow tests
 
 After resolving the pinned Sparkle tools with `mise run build` or `mise run test-app`, run
 `mise exec -- python scripts/tests/release-workflow.py -v` (the Python pinned in `mise.toml`).
 The tests use a disposable signing key, local Git repositories, and simulated Apple and GitHub
 commands. They also exercise the mise task arguments, publish confirmation, and the network
 test task's Swift invocation in disposable checkouts.
+`mise exec -- python scripts/tests/install-workflow.py -v` runs `mise run install` and
+`mise run uninstall` against a fake, ad-hoc signed app bundle in a temporary HOME and
+Applications folder (`VIDCLIPX_APPLICATIONS_DIR`). Xcode, the keychain, Apple events and `open`
+are simulated, so nothing on the Mac is built, quit or replaced. It covers the flags, signing
+choice, quit-before-replace, a copy that won't quit, an unwritable `/Applications`, installing
+from a release dmg and uninstalling.
 `mise run test-app` covers the app's signed-feed policy, preference synchronization, and
 manual update actions using the Sparkle client and hosted SwiftUI buttons.
 

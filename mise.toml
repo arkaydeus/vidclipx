@@ -1,5 +1,7 @@
 # Project tools and tasks. Run `mise trust` once in a fresh clone, then `mise install`.
 # List the tasks with `mise tasks` and run one with `mise run <task>`.
+# `mise run install` builds Release and installs it into /Applications; `mise run uninstall`
+# removes it again.
 #
 # Xcode (xcodebuild, xcrun, swift), hdiutil, codesign and open come from macOS and Xcode and
 # are not managed by mise. Sparkle's tools come from the SPM artifacts in build/DerivedData.
@@ -46,6 +48,24 @@ run = "swift test --filter PinnedToolsNetworkTests"
 description = "Build and launch the Debug app"
 depends = ["build"]
 run = "open {{vars.derived}}/Build/Products/Debug/VidClipX.app"
+
+# Installs a Release build into /Applications (or ~/Applications with --user) so VidClipX runs
+# like any other app: Developer ID signed when the certificate is in the keychain, otherwise
+# ad-hoc, never notarized. Quits a running copy first and never uses sudo.
+# --from-release installs the notarized dmg from build/release/ without building.
+[tasks.install]
+description = "Build Release and install VidClipX.app into /Applications (--open, --from-release, --user)"
+usage = '''
+flag "--open" help="Launch the installed app when done"
+flag "--from-release" help="Install the app from the notarized dmg in build/release/ instead of building"
+flag "--user" help="Install into ~/Applications (use when /Applications isn't writable)"
+'''
+run = "scripts/install.sh ${usage_open:+--open} ${usage_from_release:+--from-release} ${usage_user:+--user}"
+
+# Quits VidClipX and deletes the installed app; settings, tools, caches and the library stay.
+[tasks.uninstall]
+description = "Quit and remove the installed VidClipX.app (user data is kept; prints where it is)"
+run = "scripts/uninstall.sh"
 
 # Developer ID signed, notarized and stapled dmg + Sparkle update zip + signed appcast in
 # build/release/. Needs the Developer ID certificate and the orkestrator-notary profile.
