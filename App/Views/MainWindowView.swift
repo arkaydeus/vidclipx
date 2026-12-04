@@ -1,9 +1,10 @@
 import AppKit
+import OSLog
 import SwiftUI
 import VidClipXCore
 
-/// The main window once tools are ready: Library sidebar, the editor (player, transport and
-/// timeline), the inspector, and the URL field and Export in the toolbar.
+/// The main window once tools are ready: Library sidebar, the editor (player, transport, edit
+/// bar and timeline), the inspector, and the URL field and Export in the toolbar.
 struct MainWindowView: View {
     @Environment(DownloadModel.self) private var downloads
     @Environment(LibraryModel.self) private var library
@@ -21,6 +22,7 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
         } detail: {
             EditorView()
+                .titlebarMatchesSidebars()
                 .alert(
                     "Passthrough can’t export this clip accurately",
                     isPresented: Binding(get: { export.fallback != nil }, set: { if !$0 { export.dismissFallback() } }),
@@ -73,6 +75,10 @@ struct MainWindowView: View {
                     Text(failure.message)
                 }
         }
+        // The toolbar's own background (a scroll-edge strip over the window background) is a
+        // different shade from the sidebars' glass; without it the inspector's glass reaches the
+        // top, and the editor column draws the same glass under the toolbar.
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 URLField(text: $urlText) { submit() }
@@ -182,6 +188,74 @@ private struct URLField: View {
         } else {
             field.textFieldStyle(.roundedBorder)
         }
+    }
+}
+
+extension View {
+    /// Fills the title bar strip above this view with the glass the Library sidebar and the
+    /// inspector are made of, so the toolbar and both sidebars read as one surface.
+    func titlebarMatchesSidebars() -> some View {
+        background(alignment: .top) {
+            // A zero-height anchor at the top of the content; its background grows up through
+            // the toolbar's safe area to the top of the window.
+            Color.clear
+                .frame(height: 0)
+                .background { SidebarGlass().ignoresSafeArea(edges: .top) }
+        }
+    }
+}
+
+/// The sidebar's material. On macOS 26 and later AppKit draws split-view sidebars and
+/// inspectors with a dedicated Liquid Glass variant that has no public API; plain glass is
+/// lighter. `SidebarGlassVariant` sets that variant only when it is safe to and checks it took
+/// effect; otherwise the strip is plain glass. Before macOS 26 sidebars use the behind-window
+/// sidebar material.
+private struct SidebarGlass: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView()
+            SidebarGlassVariant.apply(to: glass)
+            return glass
+        }
+        let material = NSVisualEffectView()
+        material.material = .sidebar
+        material.blendingMode = .behindWindow
+        material.state = .followsWindowActiveState
+        return material
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// The private `NSGlassEffectView` variant AppKit gives a `NavigationSplitView` sidebar, which
+/// no public API selects (see DECISIONS, "Toolbar colour"). Every use is guarded so a macOS
+/// release that removes or renumbers it degrades to plain glass, never a crash, and logs it.
+/// `LayoutTests` checks the variant still applies on the OS the tests run on.
+enum SidebarGlassVariant {
+    /// The sidebar's variant on macOS 26–27 (the inspector's is 19 and looks the same).
+    static let sidebar = 18
+
+    private static let key = "_variant"
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.arktech.vidclipx", category: "SidebarGlass")
+
+    /// Sets the sidebar variant on `view` and reports whether it reads back. Key-value coding
+    /// raises an Objective-C exception (which Swift can't catch) for a key with no accessor, so
+    /// it is used only when both accessors exist: KVC then calls `set_variant:` and `_variant`
+    /// directly and never reaches `setValue(_:forUndefinedKey:)`.
+    @discardableResult
+    static func apply(_ variant: Int = sidebar, to view: NSObject) -> Bool {
+        guard view.responds(to: NSSelectorFromString("set\(key):")),
+              view.responds(to: NSSelectorFromString(key))
+        else {
+            log.notice("The sidebar glass variant isn't available; the toolbar strip uses plain glass.")
+            return false
+        }
+        view.setValue(variant, forKey: key)
+        guard (view.value(forKey: key) as? Int) == variant else {
+            log.notice("The sidebar glass variant didn't apply; the toolbar strip may not match the sidebars.")
+            return false
+        }
+        return true
     }
 }
 

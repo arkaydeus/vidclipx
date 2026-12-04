@@ -69,6 +69,7 @@ struct TimelineView: NSViewRepresentable {
     var editState = TimelineEditState()
     let onCommand: (TransportCommand) -> Bool
     var onSelectRange: (UUID?) -> Void = { _ in }
+    var onShowRange: (UUID) -> Void = { _ in }
     var onRangeDrag: (TimelineRangeDrag) -> Void = { _ in }
     let onScrub: (TimelineScrub) -> Void
 
@@ -80,6 +81,7 @@ struct TimelineView: NSViewRepresentable {
         view.canvas.onScrub = onScrub
         view.canvas.onCommand = onCommand
         view.canvas.onSelectRange = onSelectRange
+        view.canvas.onShowRange = onShowRange
         view.canvas.onRangeDrag = onRangeDrag
         view.configure(content: content, thumbnails: thumbnails)
         view.update(editState)
@@ -265,12 +267,20 @@ final class TimelineCanvas: NSView {
     var onScrub: (TimelineScrub) -> Void = { _ in }
     var onCommand: (TransportCommand) -> Bool = { _ in false }
     var onSelectRange: (UUID?) -> Void = { _ in }
+    var onShowRange: (UUID) -> Void = { _ in }
     var onRangeDrag: (TimelineRangeDrag) -> Void = { _ in }
     var editState = TimelineEditState() {
         didSet {
             guard editState != oldValue else { return }
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
+            if editState.layout != oldValue.layout, let accessibilitySections {
+                self.accessibilitySections = makeAccessibilitySections(reusing: accessibilitySections)
+                NSAccessibility.post(element: self, notification: .layoutChanged)
+            }
+            if editState.selectedRangeIDs != oldValue.selectedRangeIDs, accessibilitySections != nil {
+                NSAccessibility.post(element: self, notification: .selectedChildrenChanged)
+            }
         }
     }
     private(set) var isScrubbing = false
@@ -290,6 +300,7 @@ final class TimelineCanvas: NSView {
     private var edgeGrab: EdgeGrab?
     private var waveform: WaveformPeaks?
     private var waveformLoaded = false
+    private var accessibilitySections: [TimelineSectionAccessibilityElement]?
 
     /// The playhead, as a frame of the edited clip.
     var playheadFrame: Int64 = 0 {
@@ -749,9 +760,88 @@ final class TimelineCanvas: NSView {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .group }
     override func accessibilityLabel() -> String? { "Timeline" }
+    override func accessibilityChildren() -> [Any]? {
+        if accessibilitySections == nil { accessibilitySections = makeAccessibilitySections(reusing: []) }
+        return accessibilitySections
+    }
+
+    override func accessibilitySelectedChildren() -> [Any]? {
+        accessibilityChildren()?.compactMap { child in
+            guard let section = child as? TimelineSectionAccessibilityElement, section.isAccessibilitySelected() else { return nil }
+            return section
+        }
+    }
+
+    private func makeAccessibilitySections(
+        reusing previous: [TimelineSectionAccessibilityElement]
+    ) -> [TimelineSectionAccessibilityElement] {
+        guard let layout = editState.layout else { return [] }
+        let existing = Dictionary(uniqueKeysWithValues: previous.map { ($0.section.rangeID, $0) })
+        return layout.sections.enumerated().map { index, section in
+            let element = existing[section.rangeID] ?? TimelineSectionAccessibilityElement(canvas: self, section: section)
+            element.section = section
+            element.setAccessibilityLabel("Section \(index + 1)")
+            let rate = layout.bounds.grid.rate
+            let first = section.firstSourceFrame
+            let last = first + max(0, section.frameCount - 1)
+            let start = MediaFormatting.timecode(frame: first, rate: rate)
+            let end = MediaFormatting.timecode(frame: last, rate: rate)
+            element.setAccessibilityHelp("Source \(start) to \(end). Selects the section and moves the playhead to its start.")
+            return element
+        }
+    }
+
     override func accessibilityValue() -> Any? {
         guard let layout = editState.layout, !layout.isEmpty else { return "All sections deleted" }
         let count = layout.sections.count
         return "\(count) \(count == 1 ? "section" : "sections")"
+    }
+}
+
+/// A button for a section drawn by the timeline canvas, so VoiceOver can find and select each
+/// section (the edit bar then shows its gain and fades).
+final class TimelineSectionAccessibilityElement: NSAccessibilityElement {
+    // Only touched on the main thread: by the canvas, and by AppKit's accessibility calls.
+    nonisolated(unsafe) private weak var canvas: TimelineCanvas?
+    nonisolated(unsafe) var section: EditedLayout.Section
+
+    init(canvas: TimelineCanvas, section: EditedLayout.Section) {
+        self.canvas = canvas
+        self.section = section
+        super.init()
+        setAccessibilityParent(canvas)
+        setAccessibilityRole(.button)
+    }
+
+    override func accessibilityFrame() -> NSRect {
+        guard let canvas else { return .zero }
+        let section = section
+        return MainActor.assumeIsolated {
+            guard let window = canvas.window else { return .zero }
+            let start = canvas.x(of: section.compositionStart)
+            let end = canvas.x(of: section.compositionEnd)
+            let rect = NSRect(
+                x: start, y: TimelineCanvas.Layout.rangeTop,
+                width: end - start, height: TimelineCanvas.Layout.rangeLane
+            )
+            return window.convertToScreen(canvas.convert(rect, to: nil))
+        }
+    }
+
+    override func isAccessibilitySelected() -> Bool {
+        guard let canvas else { return false }
+        let id = section.rangeID
+        return MainActor.assumeIsolated { canvas.editState.selectedRangeIDs.contains(id) }
+    }
+
+    /// Selects the section and moves the playhead to its first frame, like clicking it.
+    override func accessibilityPerformPress() -> Bool {
+        guard let canvas else { return false }
+        let id = section.rangeID
+        return MainActor.assumeIsolated {
+            guard canvas.editState.layout?.sections.contains(where: { $0.rangeID == id }) == true else { return false }
+            canvas.onShowRange(id)
+            return true
+        }
     }
 }
