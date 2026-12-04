@@ -436,8 +436,17 @@ music, and click the picture first so the editor has focus.
       value and stepper, and the level meter. The transport no longer has a meter.
 - [ ] Click a section on the timeline. The edit bar shows "Section N" (hover: its timecodes and
       length), Gain, and either Fade in/Fade out inline (wide window) or a Fades button whose
-      popover has both plus "Edge fades … Change…". Changing each one is heard in playback, and
-      Edit → Undo names the step ("Undo Change Section Gain", "Undo Change Fade In").
+      popover has both. Changing each one is heard in playback, and Edit → Undo names the step
+      ("Undo Change Section Gain", "Undo Change Fade In").
+- [ ] Open an audio project saved with a fade length different from Settings → Editing and
+      narrow the window. With no section selected, and with two selected, the bar still shows
+      "Edge fades N ms" with the project's value; clicking it opens Settings → Editing.
+- [ ] Turn on a custom fade-in, click into its millisecond field and press Backspace, ← and →,
+      and Space. The text edits; the section is not deleted, the playhead doesn't move and
+      playback doesn't start. Click the video and press Space: playback toggles as before.
+- [ ] With VoiceOver on and two sections, move into the Timeline: "Section 1" and "Section 2"
+      are buttons. Activate Section 2: it is selected, the playhead moves to its start and the
+      edit bar shows its gain and fades.
 - [ ] Mark across a cut: "2 sections selected" and Delete Sections; Delete removes both.
 - [ ] Press I: "In at … — press O at the section’s last frame" appears in the bar in yellow.
 - [ ] Drag the window to its narrowest. The edit bar wraps onto a second row; no control is cut
@@ -457,3 +466,5 @@ music, and click the picture first so the editor has focus.
       Library sidebar and the inspector are one colour, top to bottom. Hide each sidebar in turn:
       the strip still matches. Check with the window active and inactive.
 - [ ] On macOS 15, the toolbar strip matches the sidebar and the window looks normal.
+- [ ] In Console, filter on category `SidebarGlass`: on macOS 26 or later there is no "isn't
+      available" or "didn't apply" message (if there is, the strip has fallen back to plain glass).

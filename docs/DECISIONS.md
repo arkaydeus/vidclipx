@@ -701,17 +701,28 @@ matches the sidebars. Behaviour (editing, undo, autosave, export, downloads) is 
   `GainControl` and `FadeControl`, so undo names and accessibility labels are unchanged), "N
   sections selected" with Delete Sections, and the I/O mark hint while a mark is pending.
 - It picks the widest arrangement that fits on one row (`ViewThatFits`): everything inline; then
-  master gain without the "Edge fades … Change…" item; then the selected section's fades behind a
-  **Fades** popover, which also shows the edge-fade default and Change…. When even that is too wide
-  it wraps whole groups onto more rows (`EditBarLayout`), never scrolling or clipping. Every group
-  is a single line, so measuring at small widths can't make the bar tall.
+  the "Edge fades … Change…" item shortened to one **Edge fades N ms** button; then the selected
+  section's fades behind a **Fades** popover. When even that is too wide it wraps whole groups
+  onto more rows (`EditBarLayout`), never scrolling or clipping. Every group is a single line, so
+  measuring at small widths can't make the bar tall.
+- The edge-fade default is always in the bar when the source has audio, so a restored project's
+  saved value (which can differ from the app preference) can be read and changed with nothing or
+  several sections selected (review fix, 2026-12-04). It is its own group, so it wraps on its own.
+- **Keyboard:** the editor's shortcuts (Space, arrows, J/K/L, I/O, Delete…) are handled on the
+  player, which takes focus when clicked or when a video opens, and by the timeline's own key
+  handler. Before this change the whole editor column was the focus target, which would have put
+  the edit bar's fade field, sliders and steppers inside it, so Delete in the fade field could
+  delete the section (review fix, 2026-12-04).
 - The transport's level meter moved into the edit bar rather than showing twice. That lowered the
   editor's minimum width by about 100 pt. The player's minimum height went from 200 to 140 pt so
   a wrapped edit bar still fits at the window's minimum height.
 - **The section list was dropped.** The timeline shows numbered sections, Scissors and Delete are
   in the transport, Mark In/Out and Clear are in the Clip menu (and I, O, Escape), and the
   transport shows the edited clip's end timecode. The selected section's first and last frames
-  and length, which the list showed, are the tooltip on "Section N" in the edit bar.
+  and length, which the list showed, are the tooltip on "Section N" in the edit bar. In place of
+  the list's rows for VoiceOver, each section drawn on the timeline is an accessibility button
+  ("Section N", with its source timecodes as help) that selects it and moves the playhead to its
+  start, like clicking it (review fix, 2026-12-04).
 - "Gain and fades apply to playback and export." is now the master group's tooltip.
 
 ### Inspector
@@ -737,8 +748,12 @@ matches the sidebars. Behaviour (editing, undo, autosave, export, downloads) is 
   (sidebar, toolbar over the editor and over the inspector) reads the same in both appearances.
 - AppKit gives split-view sidebars a dedicated glass variant (18 for the sidebar, 19 for the
   inspector) that has no public API; a public `NSGlassEffectView` is lighter (50, 51, 60 in dark).
-  The editor's strip sets that variant through key-value coding only when `NSGlassEffectView`
-  responds to it, and falls back to plain glass. Public alternatives tried: `.toolbarBackground`
+  The editor's strip sets that variant through key-value coding (`SidebarGlassVariant`) only when
+  `NSGlassEffectView` has both `set_variant:` and `_variant`. KVC then calls those accessors
+  directly, so it can't raise the undefined-key exception Swift can't catch. It reads the value
+  back and logs (category `SidebarGlass`) when the variant is missing or doesn't apply. The strip
+  then falls back to plain glass. `LayoutTests` fails on an OS where the variant no longer applies,
+  so a macOS update that removes it shows up in the tests instead of as a silent colour change. Public alternatives tried: `.toolbarBackground`
   styles, `NSVisualEffectView` materials (they depend on what is behind the window) and
   `.containerBackground(.thinMaterial, for: .window)` (close, but tints the whole editor and still
   doesn't match). Before macOS 26 the strip is the behind-window `.sidebar` material that sidebars
@@ -753,4 +768,7 @@ matches the sidebars. Behaviour (editing, undo, autosave, export, downloads) is 
 ### Tests
 - `LayoutTests` (app): edit bar row wrapping, the stacked-or-tabbed decision and remembered tab,
   and that the edit bar fits 480 pt with a section selected, a custom fade and a pending mark,
-  growing taller instead of wider.
+  growing taller instead of wider, and with two sections selected. A hosted inspector shows no
+  picker when tall and the picker when short, and a Video choice carries over to a new
+  inspector. Timeline sections are accessible buttons that select their section and follow
+  deletes. The glass variant is guarded and still applies on the OS under test.

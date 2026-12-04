@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 import VidClipXCore
 
@@ -206,18 +207,14 @@ extension View {
 
 /// The sidebar's material. On macOS 26 and later AppKit draws split-view sidebars and
 /// inspectors with a dedicated Liquid Glass variant that has no public API; plain glass is
-/// lighter. The variant is set only when `NSGlassEffectView` still offers it, and plain glass is
-/// the fallback. Before macOS 26 sidebars use the behind-window sidebar material.
+/// lighter. `SidebarGlassVariant` sets that variant only when it is safe to and checks it took
+/// effect; otherwise the strip is plain glass. Before macOS 26 sidebars use the behind-window
+/// sidebar material.
 private struct SidebarGlass: NSViewRepresentable {
-    /// The variant AppKit gives a `NavigationSplitView` sidebar (macOS 26–27).
-    static let sidebarGlassVariant = 18
-
     func makeNSView(context: Context) -> NSView {
         if #available(macOS 26, *) {
             let glass = NSGlassEffectView()
-            if glass.responds(to: NSSelectorFromString("set_variant:")) {
-                glass.setValue(Self.sidebarGlassVariant, forKey: "_variant")
-            }
+            SidebarGlassVariant.apply(to: glass)
             return glass
         }
         let material = NSVisualEffectView()
@@ -228,6 +225,38 @@ private struct SidebarGlass: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// The private `NSGlassEffectView` variant AppKit gives a `NavigationSplitView` sidebar, which
+/// no public API selects (see DECISIONS, "Toolbar colour"). Every use is guarded so a macOS
+/// release that removes or renumbers it degrades to plain glass, never a crash, and logs it.
+/// `LayoutTests` checks the variant still applies on the OS the tests run on.
+enum SidebarGlassVariant {
+    /// The sidebar's variant on macOS 26–27 (the inspector's is 19 and looks the same).
+    static let sidebar = 18
+
+    private static let key = "_variant"
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.arktech.vidclipx", category: "SidebarGlass")
+
+    /// Sets the sidebar variant on `view` and reports whether it reads back. Key-value coding
+    /// raises an Objective-C exception (which Swift can't catch) for a key with no accessor, so
+    /// it is used only when both accessors exist: KVC then calls `set_variant:` and `_variant`
+    /// directly and never reaches `setValue(_:forUndefinedKey:)`.
+    @discardableResult
+    static func apply(_ variant: Int = sidebar, to view: NSObject) -> Bool {
+        guard view.responds(to: NSSelectorFromString("set\(key):")),
+              view.responds(to: NSSelectorFromString(key))
+        else {
+            log.notice("The sidebar glass variant isn't available; the toolbar strip uses plain glass.")
+            return false
+        }
+        view.setValue(variant, forKey: key)
+        guard (view.value(forKey: key) as? Int) == variant else {
+            log.notice("The sidebar glass variant didn't apply; the toolbar strip may not match the sidebars.")
+            return false
+        }
+        return true
+    }
 }
 
 /// Loads a local image file off the main thread.

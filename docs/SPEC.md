@@ -259,8 +259,11 @@ This is the riskiest component. It gets its own milestone and test corpus.
 - **Editor:** the player, the transport (play controls, Scissors, Delete, zoom), an **edit bar**
   and the timeline, top to bottom. The edit bar holds master gain and the level meter, the
   selected section's number, gain and fade-in/out (or "N sections selected" and Delete), and the
-  I/O mark hint. It wraps rather than scrolling when the window is narrow. Sections are numbered on
-  the timeline; there is no separate section list (2026-12-04).
+  I/O mark hint. The project's edge-fade default (with a shortcut to Settings) stays in the bar at
+  every width. It wraps rather than scrolling when the window is narrow. Sections are numbered on
+  the timeline; there is no separate section list (2026-12-04). Each timeline section is a
+  VoiceOver button that selects it. Editor shortcuts act while the player or timeline has focus;
+  the edit bar's fields and controls keep their normal keyboard behaviour.
 - **Inspector:** details only. **Source** (title, uploader, file, size, duration, preview plan,
   Show in Finder, Original Page) and **Video** (codec, size, frame rate, frames, keyframes, pixel
   format, and an Audio group for the audio stream). Both are stacked when they fit the panel's

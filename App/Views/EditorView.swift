@@ -92,7 +92,6 @@ enum TransportCommand: Equatable {
 struct EditorView: View {
     @Environment(EditorModel.self) private var editor
     @Environment(ProjectModel.self) private var projects
-    @FocusState private var isFocused: Bool
 
     var body: some View {
         Group {
@@ -108,15 +107,6 @@ struct EditorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .focusable()
-        .focused($isFocused)
-        .focusEffectDisabled()
-        .onKeyPress { press in
-            guard let command = TransportCommand.command(key: press.key, characters: press.characters, modifiers: press.modifiers)
-            else { return .ignored }
-            return editor.perform(command) ? .handled : .ignored
-        }
-        .onChange(of: editor.focusRequest) { isFocused = true }
         .alert(
             editor.replacementFailure.map { "Couldn’t Open “\($0.url.lastPathComponent)”" } ?? "",
             isPresented: Binding(
@@ -136,6 +126,7 @@ struct EditorView: View {
 private struct ReadyEditorView: View {
     let media: IngestedMedia
     @Environment(EditorModel.self) private var editor
+    @FocusState private var isPlayerFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -154,6 +145,19 @@ private struct ReadyEditorView: View {
             .frame(minHeight: 140)
             .contentShape(Rectangle())
             .onTapGesture { editor.requestFocus() }
+            // Keep shortcut handling on the player. The timeline has its own key handler and
+            // the edit bar's controls get normal keyboard input.
+            .focusable()
+            .focused($isPlayerFocused)
+            .focusEffectDisabled()
+            .onKeyPress { press in
+                guard let command = TransportCommand.command(key: press.key, characters: press.characters, modifiers: press.modifiers)
+                else { return .ignored }
+                return editor.perform(command) ? .handled : .ignored
+            }
+            .onChange(of: editor.focusRequest, initial: true) { _, request in
+                if request > 0 { isPlayerFocused = true }
+            }
             .overlay(alignment: .top) { PreviewStatusBanner() }
             Divider()
             TransportBar(media: media)
@@ -190,6 +194,7 @@ private struct TimelinePane: View {
             ),
             onCommand: { editor.perform($0) },
             onSelectRange: { editor.selectRange($0) },
+            onShowRange: { editor.showRange($0) },
             onRangeDrag: { drag in
                 switch drag {
                 case let .began(id, edge):

@@ -65,4 +65,123 @@ import VidClipXCore
         // The extra groups wrap onto more rows rather than widening the bar.
         #expect(busy.height > idle.height)
     }
+
+    /// Two sections selected (a mark across a cut) still fits: the count and Delete Sections wrap.
+    @Test func editBarFitsWithSeveralSectionsSelected() async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        model.open(try fixture.file("clip.mp4"))
+        try await #require(fixture.eventually { model.isReady && model.activeTimeline != nil })
+        let media = try #require(model.media)
+        model.seek(toEditedFrame: 12)
+        model.splitAtPlayhead()
+        model.selectedRangeIDs = Set(model.edit.ranges.map(\.id))
+        #expect(model.selectedRangeIDs.count == 2)
+        #expect(model.selectedRange == nil)
+
+        let size = NSHostingController(rootView: EditBar(media: media).environment(model))
+            .sizeThatFits(in: CGSize(width: 480, height: CGFloat.greatestFiniteMagnitude))
+        #expect(size.width <= 480)
+    }
+
+    /// Each section on the timeline is a VoiceOver button; pressing it selects the section the
+    /// way clicking does, so the edit bar shows its gain and fades.
+    @Test func timelineSectionsAreAccessibleButtons() async throws {
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        model.open(try fixture.file("clip.mp4"))
+        try await #require(fixture.eventually { model.isReady && model.activeTimeline != nil })
+        model.seek(toEditedFrame: 12)
+        model.splitAtPlayhead()
+        let ids = model.edit.ranges.map(\.id)
+        #expect(ids.count == 2)
+
+        let canvas = TimelineCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 174))
+        var shown: [UUID] = []
+        canvas.onShowRange = { shown.append($0) }
+        canvas.editState = TimelineEditState(layout: model.layout, selectedRangeIDs: [ids[1]])
+
+        let sections = try #require(canvas.accessibilityChildren() as? [NSAccessibilityElement])
+        #expect(sections.map { $0.accessibilityLabel() } == ["Section 1", "Section 2"])
+        #expect(sections.allSatisfy { $0.accessibilityRole() == .button })
+        #expect(sections.map { $0.isAccessibilitySelected() } == [false, true])
+        #expect((canvas.accessibilitySelectedChildren() as? [NSAccessibilityElement])?.count == 1)
+
+        #expect(sections[0].accessibilityPerformPress())
+        #expect(shown == [ids[0]])
+
+        // The elements follow the edit: after a delete only one section is left, and a stale
+        // element no longer acts.
+        model.selectRange(ids[0])
+        model.deleteSelectedRange()
+        canvas.editState = TimelineEditState(layout: model.layout, selectedRangeIDs: [])
+        let remaining = try #require(canvas.accessibilityChildren() as? [NSAccessibilityElement])
+        #expect(remaining.map { $0.accessibilityLabel() } == ["Section 1"])
+        #expect(!sections[0].accessibilityPerformPress())
+        #expect(shown == [ids[0]])
+    }
+
+    /// The private sidebar glass variant is only set when both accessors exist, so an object
+    /// without them falls back instead of raising. On macOS 26+ this also fails loudly if an OS
+    /// update removes the variant, rather than the toolbar silently changing colour.
+    @Test func sidebarGlassVariantIsGuarded() {
+        #expect(!SidebarGlassVariant.apply(to: NSView()))
+        if #available(macOS 26, *) {
+            #expect(SidebarGlassVariant.apply(to: NSGlassEffectView()))
+        }
+    }
+
+    /// The live inspector: stacked when tall, a picker when short, and the picked tab is what
+    /// a new inspector starts on.
+    @Test func inspectorSwitchesToThePickerWhenShortAndRemembersTheTab() async throws {
+        let saved = InspectorTab.remembered
+        defer { InspectorTab.remembered = saved }
+        InspectorTab.remembered = .source
+
+        let fixture = try EditorFixture()
+        let model = fixture.model
+        model.open(try fixture.file("clip.mp4"))
+        try await #require(fixture.eventually { model.isReady })
+        let settings = DownloadSettingsModel(defaults: UserDefaults(suiteName: fixture.suite)!)
+        let library = LibraryModel(settings: settings)
+
+        func host(height: CGFloat) -> (NSWindow, NSHostingView<some View>) {
+            let view = NSHostingView(rootView: InspectorView().environment(model).environment(library))
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 260, height: height),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.contentView = view
+            return (window, view)
+        }
+
+        func picker(in view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl { return control }
+            return view.subviews.lazy.compactMap { picker(in: $0) }.first
+        }
+
+        let (window, tall) = host(height: 2000)
+        for _ in 0..<5 {
+            tall.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(picker(in: tall) == nil)
+
+        // Shorter than the details: the picker appears.
+        window.setContentSize(NSSize(width: 260, height: 120))
+        try await #require(fixture.eventually { tall.layoutSubtreeIfNeeded(); return picker(in: tall) != nil })
+        let control = try #require(picker(in: tall))
+        #expect(control.segmentCount == 2)
+        #expect(control.selectedSegment == 0)
+
+        // Picking Video is remembered, and a new inspector opens on it.
+        control.selectedSegment = 1
+        _ = control.sendAction(control.action, to: control.target)
+        try await #require(fixture.eventually { InspectorTab.remembered == .video })
+
+        let (_, other) = host(height: 120)
+        try await #require(fixture.eventually { other.layoutSubtreeIfNeeded(); return picker(in: other) != nil })
+        #expect(picker(in: other)?.selectedSegment == 1)
+        withExtendedLifetime(window) {}
+    }
 }

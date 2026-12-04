@@ -35,7 +35,8 @@ struct EditBar: View {
     /// The groups, widest first: master audio, the selection, then the mark hint.
     @ViewBuilder private func items(hasAudio: Bool, masterCompact: Bool, fadesInline: Bool, separated: Bool) -> some View {
         if hasAudio {
-            MasterAudioControls(compact: masterCompact)
+            MasterAudioControls()
+            EdgeFadesSetting(compact: masterCompact)
             if separated { GroupSeparator() }
         }
         SelectionControls(hasAudio: hasAudio, compact: !fadesInline)
@@ -134,9 +135,8 @@ struct EditBarLayout: Layout {
     }
 }
 
-/// Master gain, the output level and, when there is room, the default edge fade length.
+/// Master gain and the output level.
 private struct MasterAudioControls: View {
-    let compact: Bool
     @Environment(EditorModel.self) private var editor
 
     var body: some View {
@@ -144,33 +144,41 @@ private struct MasterAudioControls: View {
             GainControl(title: "Master gain", gain: editor.edit.masterGain, floor: -60) { editor.setMasterGain($0) }
             LevelMeterView(meter: editor.gainTap.meter, isActive: editor.player.isPlaying)
                 .frame(width: 80, height: 12)
-            if !compact {
-                EdgeFadesSetting()
-            }
         }
+        .fixedSize()
         .help("Gain and fades apply to playback and export.")
     }
 }
 
 /// The edit's default fade length and a shortcut to change it in Settings → Editing.
 private struct EdgeFadesSetting: View {
+    let compact: Bool
     @Environment(EditorModel.self) private var editor
     @Environment(\.openSettings) private var openSettings
     @AppStorage(SettingsView.tabKey) private var settingsTab = SettingsView.Tab.downloads
 
     var body: some View {
-        LabeledContent("Edge fades") {
-            HStack(spacing: 6) {
-                // The edit's own default: Settings, or the value a restored project was saved with.
-                Text("\(FadeControl.milliseconds(editor.edit.defaultFade)) ms")
-                    .monospacedDigit()
-                Button("Change…") {
-                    settingsTab = .editing
-                    openSettings()
+        // A restored project can use a different default from the current app preference.
+        let length = "\(FadeControl.milliseconds(editor.edit.defaultFade)) ms"
+        Group {
+            if compact {
+                Button("Edge fades \(length)", action: showSettings)
+                    .help("Change the default edge fade in Editing Settings")
+            } else {
+                LabeledContent("Edge fades") {
+                    HStack(spacing: 6) {
+                        Text(length).monospacedDigit()
+                        Button("Change…", action: showSettings)
+                    }
                 }
             }
         }
         .fixedSize()
+    }
+
+    private func showSettings() {
+        settingsTab = .editing
+        openSettings()
     }
 }
 
@@ -266,7 +274,6 @@ private struct SectionFadesPopover: View {
                 FadeControl(title: "Fade in", edge: .start, range: range)
                 FadeControl(title: "Fade out", edge: .end, range: range)
             }
-            EdgeFadesSetting()
         }
         .padding(14)
         .fixedSize()
