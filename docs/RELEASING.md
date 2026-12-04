@@ -31,9 +31,9 @@ going through a release:
   leaving the Debug build in `build/DerivedData` alone.
 - It signs with the `Developer ID Application` certificate for team `QWD87G9T3P` when the
   keychain has it (hardened runtime and secure timestamp, as in a release). Otherwise, or with
-  `VIDCLIPX_ADHOC=1`, it signs ad-hoc and prints a note. Ad-hoc builds turn the hardened
-  runtime off, as Debug builds do, because library validation would otherwise refuse the
-  embedded Sparkle framework, and they can't install Sparkle updates. Nothing is notarized,
+  `VIDCLIPX_ADHOC=1`, it signs ad-hoc and prints a note. For an ad-hoc Release install, the
+  task turns off the hardened runtime so the app can load the embedded Sparkle framework.
+  This build can't install Sparkle updates. Local builds are unnotarized,
   so `spctl` reports "Unnotarized Developer ID"; a locally built copy carries no quarantine
   flag, so it opens normally. In an SSH session the login keychain is locked and codesign
   fails with `errSecInternalComponent`: run `security unlock-keychain` in that session first,
@@ -41,22 +41,27 @@ going through a release:
 - It quits a running VidClipX through Apple events (`quit app id "com.arktech.vidclipx"`), as
   Cmd-Q would, waits up to 30 seconds for it to exit and stops if it doesn't. It never
   force-quits.
-- It copies the new app next to the destination with `ditto`, removes the old
-  `VidClipX.app` and moves the new one into place, so no stale files remain. Then it runs
-  `codesign --verify --deep --strict` and prints the version, build and signing authority.
+- It stages and verifies the new app next to the destination with `ditto` and
+  `codesign --verify --deep --strict`. After rechecking the destination, it moves the old
+  bundle aside, installs the new one and verifies it in place. It restores the old bundle
+  if the swap or verification fails and prints the version, build and signing authority
+  on success.
 
 Flags (`mise run install --help`):
 
 - `--open` launches the installed app.
-- `--from-release` installs the app from the notarized dmg in `build/release/` (the version
-  in `manifest.txt`), mounted read-only, instead of building. It warns if the app has no
-  stapled notarization ticket.
+- `--from-release` installs from a read-only dmg in `build/release/`. It selects the version
+  from `manifest.txt` and verifies that image's SHA-256. Without a manifest, it requires
+  exactly one matching dmg. The app must have a valid Developer ID Application signature
+  for the project team, a valid stapled ticket, and a notarized Gatekeeper assessment.
 - `--user` installs into `~/Applications`, creating it if needed. The task never uses sudo:
   if `/Applications` isn't writable, or the installed copy has files owned by another user,
   it stops and suggests `--user`.
 
 `mise run uninstall` (`scripts/uninstall.sh`) quits VidClipX and removes `VidClipX.app` from
-`/Applications` and `~/Applications`. It leaves user data alone and prints the locations that
+`/Applications` and `~/Applications`. Use `mise run uninstall --user` to remove only the copy
+in `~/Applications` when the system copy is protected or should be kept.
+Uninstall leaves user data alone and prints the locations that
 exist: `~/Library/Application Support/VidClipX` (managed tools and autosaves),
 `~/Library/Caches/VidClipX` and `~/Library/Caches/com.arktech.vidclipx`, the preferences
 (`defaults delete com.arktech.vidclipx` clears them) and the library folder (`~/Movies/VidClipX`
@@ -153,11 +158,10 @@ Both scripts refuse to replace or delete a `VidClipX.app` whose bundle ID isn't
    If notarization fails, the script prints the notary log. To read it again:
    `xcrun notarytool log <submission-id> --keychain-profile orkestrator-notary`.
 
-4. **Smoke test** the dmg: open it, drag VidClipX to Applications, launch it
-   `mise run install --from-release --open` installs and opens the same app without dragging,
-   but a copy installed that way has no quarantine flag, so it skips the Gatekeeper check
-   that a downloaded dmg gets. For a new Mac
-   or a first release, also check on a second Mac that Gatekeeper opens it without warnings.
+4. **Smoke test** the downloaded dmg. Open it, drag VidClipX to Applications, and launch it.
+   `mise run install --from-release --open` also verifies and opens the packaged app. For a
+   first release or a new Mac, use a second Mac to check the Gatekeeper experience on first launch
+   from a downloaded disk image.
 
 5. **Publish** (you run this; the build never does):
 
@@ -188,9 +192,20 @@ test task's Swift invocation in disposable checkouts.
 `mise exec -- python scripts/tests/install-workflow.py -v` runs `mise run install` and
 `mise run uninstall` against a fake, ad-hoc signed app bundle in a temporary HOME and
 Applications folder (`VIDCLIPX_APPLICATIONS_DIR`). Xcode, the keychain, Apple events and `open`
-are simulated, so nothing on the Mac is built, quit or replaced. It covers the flags, signing
-choice, quit-before-replace, a copy that won't quit, an unwritable `/Applications`, installing
-from a release dmg and uninstalling.
+are simulated, as are release identity and notarization assessments. The tests use real
+disk images and exercise digest checks, rollback, lock contention, quit errors, disk image
+cleanup, and uninstall with a protected system copy.
+
+To smoke-test a real Developer ID Release build, sign in to a macOS test account with the
+Developer ID Application certificate, Xcode, and the pinned mise tools. Close VidClipX
+before starting. The smoke test installs into a temporary Applications folder, verifies
+the installed signing team, observes the app after launch, and uninstalls through the real
+Apple-event quit flow. Allow Automation if macOS prompts for it.
+
+```sh
+VIDCLIPX_DEVELOPER_ID_SMOKE=1 mise exec -- python scripts/tests/install-workflow.py -v DeveloperIDSmokeTest
+```
+
 `mise run test-app` covers the app's signed-feed policy, preference synchronization, and
 manual update actions using the Sparkle client and hosted SwiftUI buttons.
 

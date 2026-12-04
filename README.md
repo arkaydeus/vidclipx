@@ -33,18 +33,19 @@ builds first.
 
 To use VidClipX like any other app rather than from `build/DerivedData`, run `mise run install`.
 It builds the Release configuration into `build/InstallDerivedData`, quits a running VidClipX,
-replaces `/Applications/VidClipX.app`, checks it with `codesign --verify --deep --strict` and
-prints the installed version. The build is signed with the Developer ID certificate when it is in
+and replaces `/Applications/VidClipX.app`. It restores the previous copy if the replacement
+fails verification. The build is signed with the Developer ID certificate when it is in
 the keychain and ad-hoc otherwise (fine on this Mac); it is not notarized. Flags:
 
 - `--open` launches the app afterwards.
-- `--from-release` installs the notarized dmg from `build/release/` (`mise run release`) without
-  building.
+- `--from-release` installs the dmg from `build/release/` after checking the signer and
+  notarization. It checks the dmg's SHA-256 when `manifest.txt` is present.
 - `--user` installs into `~/Applications`. The task never uses sudo, so if `/Applications` isn't
   writable it stops and suggests `--user`.
 
-`mise run uninstall` quits VidClipX and removes it from `/Applications` and `~/Applications`. It
-keeps settings, managed tools, autosaves, caches and the library folder, and prints where they are.
+`mise run uninstall` quits VidClipX and removes it from `/Applications` and `~/Applications`.
+Use `mise run uninstall --user` to remove only the copy in `~/Applications`, including when
+the shared copy is protected. Both commands keep user data and print where it is stored.
 
 A live download check (real YouTube video, real managed tools) is opt-in:
 `cd Packages/VidClipXCore && VIDCLIPX_NETWORK_TESTS=1 swift test --filter LiveDownloadNetworkTests`.

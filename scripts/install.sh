@@ -6,8 +6,8 @@
 #      otherwise. Nothing is notarized. With --from-release it instead takes the app from the
 #      notarized dmg that `mise run release` left in build/release/, without building;
 #   2. quits a running VidClipX through Apple events and waits for it to exit;
-#   3. removes the installed VidClipX.app and copies the new one in with ditto;
-#   4. checks it with `codesign --verify --deep --strict` and prints its version.
+#   3. replaces VidClipX.app with a verified copy, retaining the old app until the new
+#      one passes final verification; prints the installed version.
 #
 # Installs into /Applications, or ~/Applications with --user. Never uses sudo.
 # VIDCLIPX_ADHOC=1 signs ad-hoc even when a Developer ID certificate is available.
@@ -37,13 +37,56 @@ log() { printf '\n==> %s\n' "$*"; }
 
 WORK=""
 MOUNT=""
-cleanup() {
-    if [[ -n "$MOUNT" ]]; then
-        hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
+DETACH_FAILED=0
+STAGE=""
+PROMOTING=0
+
+detach_dmg() {
+    [[ -n "$MOUNT" ]] || return 0
+    if ! hdiutil detach "$MOUNT" -quiet; then
+        sleep 1
+        if ! hdiutil detach "$MOUNT" -quiet; then
+            DETACH_FAILED=1
+            printf 'error: could not detach the release disk image; run hdiutil detach "%s" before removing "%s"\n' "$MOUNT" "$WORK" >&2
+            return 1
+        fi
     fi
-    [[ -z "$WORK" ]] || rm -rf "$WORK"
-    [[ -z "${STAGE:-}" ]] || rm -rf "$STAGE"
+    MOUNT=""
 }
+
+rollback_install() {
+    # If the staged app disappeared, the promotion rename succeeded. Move it aside
+    # before restoring the backup. Either failed rename leaves staging for recovery.
+    if (( PROMOTING )) && [[ ! -e "$STAGED_APP" ]]; then
+        rename_app "$DEST" "$STAGED_APP" || return 1
+    fi
+    if [[ -d "$STAGE/previous.app" ]]; then
+        [[ ! -e "$DEST" && ! -L "$DEST" ]] || return 1
+        rename_app "$STAGE/previous.app" "$DEST" || return 1
+    fi
+}
+
+cleanup() {
+    local status=$?
+    trap '' INT TERM
+    cleanup_quit || status=1
+    if [[ -n "$STAGE" ]]; then
+        if (( COMMITTED )) || rollback_install; then
+            rm -rf "$STAGE" || status=1
+        else
+            printf 'error: rollback failed; inspect the retained app bundles in "%s"\n' "$STAGE" >&2
+            status=1
+        fi
+    fi
+    if (( ! DETACH_FAILED )); then
+        detach_dmg || status=1
+    fi
+    if [[ -n "$WORK" && -z "$MOUNT" ]]; then
+        rm -rf "$WORK" || status=1
+    fi
+    exit "$status"
+}
+COMMITTED=0
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -64,15 +107,39 @@ else
 Run 'mise run install --user' to install into ~/Applications instead."
 fi
 DEST="$DEST_DIR/VidClipX.app"
-[[ ! -e "$DEST" ]] || check_replaceable "$DEST" "$HINT"
+lock_app_directory "$DEST_DIR" 8
+if [[ -e "$DEST" || -L "$DEST" ]]; then
+    check_replaceable "$DEST" "$HINT"
+fi
+
+TEAM_ID="$(awk '$1 == "DEVELOPMENT_TEAM:" && !found { print $2; found = 1 }' project.yml)"
+REQUIREMENT=""
+
+verify_bundle() {
+    local app="$1" id
+    id="$(plist_value "$app" CFBundleIdentifier)" || id=""
+    [[ "$id" == "$BUNDLE_ID" ]] || fail "$app has bundle ID '${id:-unknown}', expected $BUNDLE_ID"
+    if [[ -n "$REQUIREMENT" ]]; then
+        codesign --verify --deep --strict -R="$REQUIREMENT" "$app" ||
+            fail "$app is not a valid Developer ID Application signed by team $TEAM_ID"
+    else
+        codesign --verify --deep --strict "$app" || fail "$app does not pass codesign --verify --deep --strict"
+    fi
+}
 
 # --- Get the app ------------------------------------------------------------------------
 
 if (( FROM_RELEASE )); then
+    [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || fail "missing or invalid Release DEVELOPMENT_TEAM in project.yml"
+    REQUIREMENT="anchor apple generic and identifier \"$BUNDLE_ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$TEAM_ID\""
     MANIFEST="$OUT/manifest.txt"
+    EXPECTED_DIGEST=""
     if [[ -f "$MANIFEST" ]]; then
-        VERSION="$(awk '$1 == "version" { print $2; exit }' "$MANIFEST")"
+        VERSION="$(awk '$1 == "version" { print $2 }' "$MANIFEST")"
+        [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "invalid version in $MANIFEST"
         DMG="$OUT/VidClipX-$VERSION.dmg"
+        EXPECTED_DIGEST="$(awk -v name="${DMG##*/}" 'NF == 2 && $2 == name { print $1 }' "$MANIFEST")"
+        [[ "$EXPECTED_DIGEST" =~ ^[a-f0-9]{64}$ ]] || fail "missing or invalid SHA-256 for $DMG in $MANIFEST"
     else
         DMGS=()
         for dmg in "$OUT"/VidClipX-*.dmg; do
@@ -85,20 +152,33 @@ if (( FROM_RELEASE )); then
     [[ -f "$DMG" ]] || fail "$DMG not found; run 'mise run release' first (docs/RELEASING.md)"
 
     log "Installing from $DMG (no build)"
-    WORK="$(mktemp -d -t vidclipx-install)"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/vidclipx-install.XXXXXXXXXX")"
+    if [[ -n "$EXPECTED_DIGEST" ]]; then
+        # Mount the same private copy we hash, even if another release replaces the original.
+        cp "$DMG" "$WORK/${DMG##*/}"
+        DMG="$WORK/${DMG##*/}"
+        DIGEST="$(shasum -a 256 <"$DMG")"
+        [[ "${DIGEST%% *}" == "$EXPECTED_DIGEST" ]] || fail "SHA-256 mismatch for ${DMG##*/} in $MANIFEST"
+    fi
     MOUNT="$WORK/mount"
     mkdir "$MOUNT"
     hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" "$DMG" >/dev/null ||
         { MOUNT=""; fail "could not mount $DMG"; }
     APP="$MOUNT/VidClipX.app"
-    [[ -d "$APP" ]] || fail "$DMG does not contain VidClipX.app"
-    xcrun stapler validate -q "$APP" >/dev/null 2>&1 ||
-        echo "warning: the app in $(basename "$DMG") has no stapled notarization ticket" >&2
+    [[ -d "$APP" && ! -L "$APP" ]] || fail "$DMG does not contain VidClipX.app"
+    verify_bundle "$APP"
+    xcrun stapler validate -q "$APP" ||
+        fail "could not validate the stapled notarization ticket for $APP"
+    ASSESSMENT="$(LC_ALL=C spctl --assess --type execute --verbose=2 "$APP" 2>&1)" ||
+        fail "Gatekeeper rejected $APP: $ASSESSMENT"
+    grep -Fxq 'source=Notarized Developer ID' <<<"$ASSESSMENT" ||
+        fail "Gatekeeper did not identify $APP as Notarized Developer ID: $ASSESSMENT"
 else
     # XcodeGen comes from the version pinned in mise.toml; `mise run install` puts it on PATH.
     command -v xcodegen >/dev/null || fail "XcodeGen not found; run 'mise run install'"
     DERIVED="build/InstallDerivedData"
-    TEAM_ID="$(awk '$1 == "DEVELOPMENT_TEAM:" { print $2; exit }' project.yml)"
+    mkdir -p "$DERIVED"
+    lock_app_directory "$DERIVED" 7
 
     SIGN_ARGS=()
     IDENTITY=""
@@ -111,8 +191,7 @@ else
     else
         SIGNING="ad-hoc"
         # No certificate or team needed. Without a Team ID the hardened runtime's library
-        # validation would refuse to load the embedded Sparkle.framework, so it is off, as in
-        # Debug builds.
+        # validation would refuse to load the embedded Sparkle.framework, so turn it off here.
         SIGN_ARGS=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=-" DEVELOPMENT_TEAM= OTHER_CODE_SIGN_FLAGS=
             ENABLE_HARDENED_RUNTIME=NO)
         if [[ "${VIDCLIPX_ADHOC:-0}" == 1 ]]; then
@@ -141,38 +220,38 @@ else
     [[ -d "$APP" ]] || fail "the build did not produce $APP"
 fi
 
-ID="$(plist_value "$APP" CFBundleIdentifier)" || ID=""
-[[ "$ID" == "$BUNDLE_ID" ]] || fail "$APP has bundle ID '${ID:-unknown}', expected $BUNDLE_ID"
-codesign --verify --deep --strict "$APP" || fail "$APP does not pass codesign --verify --deep --strict"
-
 # --- Replace the installed copy ---------------------------------------------------------
 
 # Copy next to the destination first, so a failed copy leaves the installed app alone and the
 # final swap is a rename on the same volume. The staging folder has no .app extension, so
 # Launch Services doesn't pick it up.
 STAGE="$(mktemp -d "$DEST_DIR/.VidClipX-install.XXXXXX")"
+STAGED_APP="$STAGE/VidClipX.app"
 log "Copying to $DEST"
-ditto "$APP" "$STAGE/VidClipX.app"
-if [[ -n "$MOUNT" ]]; then
-    hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
-    MOUNT=""
+ditto "$APP" "$STAGED_APP"
+if (( ! FROM_RELEASE )); then
+    exec 7<&-
 fi
+detach_dmg || exit 1
+verify_bundle "$STAGED_APP"
+VERSION="$(plist_value "$STAGED_APP" CFBundleShortVersionString)" || fail "$STAGED_APP has no version"
+BUILD="$(plist_value "$STAGED_APP" CFBundleVersion)" || fail "$STAGED_APP has no build number"
+[[ -n "$VERSION" && -n "$BUILD" ]] || fail "$STAGED_APP has an empty version or build number"
 
 quit_app "$BUNDLE_ID"
-if [[ -e "$DEST" ]]; then
-    rm -rf "$DEST" || fail "could not remove the old $DEST$HINT"
+if [[ -e "$DEST" || -L "$DEST" ]]; then
+    check_replaceable "$DEST" "$HINT"
+    rename_app "$DEST" "$STAGE/previous.app" || fail "could not move aside the old $DEST$HINT"
 fi
-mv "$STAGE/VidClipX.app" "$DEST"
-rmdir "$STAGE"
-STAGE=""
+PROMOTING=1
+rename_app "$STAGED_APP" "$DEST" || fail "could not install $DEST"
 
 # --- Check ------------------------------------------------------------------------------
 
-codesign --verify --deep --strict "$DEST" || fail "installed $DEST does not pass codesign --verify --deep --strict"
-VERSION="$(plist_value "$DEST" CFBundleShortVersionString)"
-BUILD="$(plist_value "$DEST" CFBundleVersion)"
+verify_bundle "$DEST"
 # awk reads all of its input: exiting early can make codesign fail with SIGPIPE under pipefail.
 AUTHORITY="$(codesign -dvv "$DEST" 2>&1 | awk -F= '$1 == "Authority" && !found { print $2; found = 1 }')"
+COMMITTED=1
 
 log "Installed VidClipX $VERSION ($BUILD) at $DEST"
 echo "Signature: ${AUTHORITY:-ad-hoc} (codesign --verify --deep --strict passed)"

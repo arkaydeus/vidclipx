@@ -64,8 +64,9 @@ run = "scripts/install.sh ${usage_open:+--open} ${usage_from_release:+--from-rel
 
 # Quits VidClipX and deletes the installed app; settings, tools, caches and the library stay.
 [tasks.uninstall]
-description = "Quit and remove the installed VidClipX.app (user data is kept; prints where it is)"
-run = "scripts/uninstall.sh"
+description = "Quit and remove VidClipX.app (--user removes only the personal copy)"
+usage = 'flag "--user" help="Remove only the copy in ~/Applications"'
+run = "scripts/uninstall.sh ${usage_user:+--user}"
 
 # Developer ID signed, notarized and stapled dmg + Sparkle update zip + signed appcast in
 # build/release/. Needs the Developer ID certificate and the orkestrator-notary profile.
