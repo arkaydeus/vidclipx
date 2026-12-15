@@ -107,6 +107,8 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
     case destinationIsSource
     case destinationChanged(path: String)
     case sourceChanged
+    /// The source can't be found or read: moved, deleted or on a disconnected volume.
+    case sourceUnavailable(path: String)
     case cannotCreateFolder(path: String, reason: String)
     case ffmpegFailed(String)
     case missingOutput
@@ -126,7 +128,9 @@ public enum ExportError: Error, Sendable, Hashable, CustomStringConvertible {
         case let .destinationChanged(path):
             "The file at \(path) changed after you chose it. Export again to confirm the destination."
         case .sourceChanged:
-            "The source changed after it was opened. Open it again before exporting."
+            "The source was modified on disk after it was opened. Its size or modification date changed, or the file was replaced. Reopen it to export the current version."
+        case let .sourceUnavailable(path):
+            "VidClipX can’t find or read the source at \(path). Move it back or reconnect its drive, then export again."
         case let .cannotCreateFolder(path, reason):
             "VidClipX couldn’t create the folder \(path): \(reason)"
         case let .ffmpegFailed(details):

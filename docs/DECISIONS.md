@@ -112,12 +112,14 @@ ffprobe's container (`format_name`), stream codecs, and AVFoundation playability
 - `~/Library/Caches/VidClipX/media/<path hash>-<version hash>/` holds `ingest.json` (fingerprint,
   ffprobe output, plan, keyframe index), `preview.mp4` (remux or proxy), `waveform.peaks` and
   `thumbnails/h120/<frame>.jpg`. The version hash covers the format version, resolved path, file
-  identity, size, modification time and metadata change time. Opening a changed file therefore
-  misses the cache.
-  Older versions of that path are removed after a successful replacement.
+  identity (device and inode), size and modification time. Opening a changed file therefore
+  misses the cache. The metadata change time (ctime) is left out, so permission and extended
+  attribute changes keep the cache.
+  Older versions of that path are removed after a successful replacement. Pruning skips entries
+  another ingest is still staging a preview in.
 - ffmpeg writes to a unique `.partial` file. Ingest publishes it after indexing, preview
-  validation and a final check of the source fingerprint. Failure and cancellation wait for
-  tool exit and remove any staged output before returning.
+  validation and a final check of source identity, size and modification time. Failure and
+  cancellation wait for tool exit and remove any staged output before returning.
 - There is no size limit or eviction yet; macOS may purge Caches under disk pressure.
 
 ### Waveform and filmstrip
@@ -289,9 +291,10 @@ encoders as the spec intended. The choices below were made during the build.
 
 ### Files, progress and cancellation
 - ffmpeg writes into a short, private `.vidclipx-<UUID>.vidclipx-partial` directory beside the
-  destination. VidClipX checks the source fingerprint before encoding and before publication and
-  refuses any destination that identifies the source file. Publication uses an exclusive rename
-  for a vacant path and verifies the original approved file when replacing an existing one.
+  destination. VidClipX checks source identity, size and modification time before encoding and
+  before publication. It refuses any destination that identifies the source file. Publication
+  uses an exclusive rename for a vacant path and verifies the original approved file when
+  replacing an existing one.
   If the destination changed, the user has to choose it again.
 - A directory lock protects running exports during cleanup. A later export in the same folder
   removes abandoned encoder output. If a concurrent write prevents restoration during publication,
@@ -320,7 +323,7 @@ encoders as the spec intended. The choices below were made during the build.
 - One export runs at a time, in the background, on a snapshot of the source and edit taken when the
   sheet opened. The editor stays usable, and opening another file doesn't affect the export. The
   toolbar shows the percentage with a Cancel button, then "Reveal in Finder" when it finishes.
-  Failures show an alert with ffmpeg's error output.
+  Failures show an alert with ffmpeg's error output when available.
 - Exports go to `<library>/Exports`, a subfolder, so they don't appear in the Library sidebar, which
   scans only the top level.
 
@@ -516,10 +519,9 @@ No blocker-policy fallbacks were needed in M6. The choices below were made durin
 ### Autosave
 - Each source has one hidden project, `~/Library/Application Support/VidClipX/Autosave/<path
   hash>.vidclipx`, named with the same hash of the resolved path as the source's cache entries.
-  The cache key also covers the file's inode change time, which changes on metadata-only edits
-  (permissions, extended attributes); the autosave instead records the size and modification time
-  and is ignored if either differs, so a metadata change doesn't lose the edit and a replaced file
-  doesn't get the old edit.
+  Normal autosave restoration checks the size and modification time recorded for that path.
+  It ignores permission and extended attribute changes. A replacement with the same size and
+  modification time can still match an autosave.
 - Changes to the edit or to the Export sheet's choices are written one second after the last
   change, so drags and typing write once. Replacing or closing the source and quitting write any
   pending change immediately. If the write fails, the snapshot stays in memory. Switching,
@@ -772,3 +774,24 @@ matches the sidebars. Behaviour (editing, undo, autosave, export, downloads) is 
   picker when tall and the picker when short, and a Video choice carries over to a new
   inspector. Timeline sections are accessible buttons that select their section and follow
   deletes. The glass variant is guarded and still applies on the OS under test.
+
+## Source change checks (2026-12-15)
+
+- Changing permissions or writing an extended attribute advanced ctime and reproduced the
+  export failure. Ingest, export, project saves and reuse of an open source now compare resolved
+  path, device, inode, size and nanosecond mtime. A replacement still fails even if size and
+  mtime match. A same-inode rewrite that preserves both cannot be detected by this check.
+- The cache key and record comparison leave out ctime too (cache format 5). With ctime in the
+  key, a metadata change between sessions rebuilt proxies, and two overlapping ingests of one
+  file across a permission change used different keys, so the first to publish pruned the
+  other's staged preview. Format 4 entries are pruned the next time their path is ingested.
+  Pruning also keeps any entry another ingest is still staging.
+- A source that can't be read when exporting (moved, deleted, volume disconnected) reports
+  that it can't be found, not that it was modified, and offers no Reopen.
+- If the failed export's source is still open, **Reopen** loads the current version and keeps
+  the live edit. The playhead and pending in and out points move by time, so a different frame
+  rate keeps them on the same moments. A successful reload autosaves the edit against the new
+  version. Reopen keeps the current session, its edit and its autosave untouched when the path
+  now resolves to another file (whose autosave the edit would replace), when the new version
+  ends before part of a kept section (allowing one frame), or when reading it fails. The export
+  alert stays up if the editor declines to replace the source.

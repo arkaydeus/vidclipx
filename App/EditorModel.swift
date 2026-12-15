@@ -89,6 +89,16 @@ final class EditorModel {
         let source: URL
         var project: ProjectModel.OpenRequest?
         var recoversPlayback = false
+        var reopening: Reopening?
+    }
+
+    /// Export recovery: the version the edit was made on, and the playhead and pending marks
+    /// as source times, so they land on the same moments if the frame rate changed.
+    private struct Reopening: Equatable {
+        var original: SourceFingerprint
+        var playhead: RationalTime
+        var markIn: RationalTime?
+        var markOut: RationalTime?
     }
 
     enum ZoomAction: Equatable {
@@ -241,21 +251,38 @@ final class EditorModel {
         open(OpenRequest(source: URL(filePath: Self.canonicalPath(url)), project: project))
     }
 
-    private func open(_ request: OpenRequest) {
-        guard !isTerminating else { return }
+    /// Explicit recovery after an export failed. A changed size or mtime prevents normal
+    /// autosave restoration, so carry the live edit across a successful replacement. The
+    /// current session stays open when the path now leads to another file or the new version
+    /// is too short for the edit. Returns false when the editor declined to reopen.
+    @discardableResult
+    func reopenKeepingEdit() -> Bool {
+        guard let media, let editBounds else { return false }
+        let grid = editBounds.grid
+        let reopening = Reopening(
+            original: media.record.fingerprint, playhead: grid.time(ofFrame: playheadSourceFrame),
+            markIn: markIn.map(grid.time(ofFrame:)), markOut: markOut.map(grid.time(ofFrame:))
+        )
+        return open(OpenRequest(source: media.source, reopening: reopening))
+    }
+
+    /// Returns false when nothing was opened or focused (terminating, or the session declined).
+    @discardableResult
+    private func open(_ request: OpenRequest) -> Bool {
+        guard !isTerminating else { return false }
         let source = request.source
         if case let .opening(opening) = state, !opening.isCancelling, openingRequest == request {
             requestFocus()
-            return
+            return true
         }
         if request.project == nil, let media, media.source == source,
-           (try? SourceFingerprint.of(source)) == media.record.fingerprint {
+           media.record.fingerprint.matchesFile(at: source) {
             dismissReplacementFailure()
             requestFocus()
-            return
+            return true
         }
 
-        guard session?.editorCanReplaceSource(self) != false else { return }
+        guard session?.editorCanReplaceSource(self) != false else { return false }
         replacementFailure = nil
         failedRequest = nil
         openingRequest = request
@@ -273,7 +300,7 @@ final class EditorModel {
             openingRequest = nil
             failedRequest = request
             finishOpening(failure: Self.missingTools(for: source))
-            return
+            return true
         }
         if retainedState != nil {
             player.stop()
@@ -330,13 +357,26 @@ final class EditorModel {
                         return
                     }
                 }
-                retainedState = nil
-                let recovery = request.recoversPlayback
+                var recovery = request.recoversPlayback
                     ? playbackRecovery.flatMap { $0.source == source ? $0.frame : nil }
                     : nil
+                if let reopening = request.reopening {
+                    let bounds = EditBounds(grid: media.frameGrid, duration: media.duration)
+                    if let problem = reopenProblem(reopening, media: media, bounds: bounds) {
+                        // Keep the current session, its edit and its autosave untouched.
+                        finishOpening(failure: Failure(url: source, message: problem))
+                        return
+                    }
+                    func frame(_ time: RationalTime) -> Int64 { min(bounds.grid.frame(at: time), bounds.lastFrame) }
+                    recovery = frame(reopening.playhead)
+                    markIn = reopening.markIn.map(frame)
+                    markOut = reopening.markOut.map(frame)
+                }
+                retainedState = nil
                 playbackRecovery = nil
                 clearPreview(preservingEdit: recovery != nil)
                 show(media, builder: builder, recoveringAt: recovery, project: request.project)
+                if request.reopening != nil { session?.editorEditDidChange(self) }
             case .failure(is CancellationError):
                 finishOpening()
             case let .failure(error):
@@ -344,6 +384,7 @@ final class EditorModel {
                 finishOpening(failure: Failure(url: source, message: error.localizedDescription))
             }
         }
+        return true
     }
 
     /// Stops a remux or proxy in progress. ffmpeg is stopped and partial files removed.
@@ -469,6 +510,24 @@ final class EditorModel {
 
     // MARK: Internals
 
+    /// Why Reopen can't carry the edit to `media`: the path now resolves to another file, whose
+    /// autosave the edit would replace, or the new version ends before some kept sections, which
+    /// would be removed or shortened.
+    private func reopenProblem(_ reopening: Reopening, media: IngestedMedia, bounds: EditBounds) -> String? {
+        let name = URL(filePath: reopening.original.path).lastPathComponent
+        if media.record.fingerprint.path != reopening.original.path {
+            return "\(name) now leads to another file (\(media.source.lastPathComponent)), so your edit stays on the "
+                + "version that’s open. Open the other file separately to edit it."
+        }
+        // Allow one frame for a different frame grid at the end.
+        let limit = bounds.end + bounds.grid.frameDuration
+        if edit.ranges.contains(where: { $0.end > limit || $0.start >= bounds.end }) {
+            return "The current version of \(name) is shorter than your edit, so reopening it would remove or "
+                + "shorten sections. Your edit stays open. Open the file again to start a new edit from the current version."
+        }
+        return nil
+    }
+
     private static func missingTools(for source: URL) -> Failure {
         Failure(
             url: source,
@@ -551,7 +610,7 @@ final class EditorModel {
     ) {
         state = .ready(media)
         prepareEditing(for: media, builder: builder, preservingEdit: frame != nil)
-        // A playback recovery keeps the edit in memory; otherwise restore the saved one, or
+        // A playback or export recovery keeps the edit in memory; otherwise restore the saved one, or
         // start with one section covering the whole source.
         if frame == nil, let editBounds {
             if let restored = session?.editor(self, restoredEditFor: media, project: project) {

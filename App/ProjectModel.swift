@@ -204,7 +204,7 @@ final class ProjectModel: EditorSessionDelegate {
     private func open(_ request: OpenRequest, source: URL) {
         let path = EditorModel.canonicalPath(source)
         if let media = editor.media, media.source.path == path,
-           (try? SourceFingerprint.of(source)) == media.record.fingerprint,
+           media.record.fingerprint.matchesFile(at: source),
            request.project.source.matches(media.record.fingerprint),
            !request.updatesSource || editor.player.player.currentItem?.status == .readyToPlay {
             // The source is already open: the project's edit replaces the current one (undoable).
@@ -276,7 +276,7 @@ final class ProjectModel: EditorSessionDelegate {
 
     private func write(_ state: SavedState, to url: URL, recoveringAutosave: Bool = false) -> Bool {
         do {
-            let sameSource = (try? SourceFingerprint.of(URL(filePath: state.fingerprint.path))) == state.fingerprint
+            let sameSource = state.fingerprint.matchesFile(at: URL(filePath: state.fingerprint.path))
             guard sameSource || recoveringAutosave else {
                 failure = Failure(
                     title: "Couldn’t save the project",
@@ -307,7 +307,7 @@ final class ProjectModel: EditorSessionDelegate {
     func editor(_ editor: EditorModel, validate request: OpenRequest, for media: IngestedMedia) throws {
         let fingerprint = media.record.fingerprint
         guard request.project.source.matches(fingerprint),
-              (try? SourceFingerprint.of(media.source)) == fingerprint else { throw IngestError.sourceChanged }
+              fingerprint.matchesFile(at: media.source) else { throw IngestError.sourceChanged }
     }
 
     func editor(_ editor: EditorModel, restoredEditFor media: IngestedMedia, project request: OpenRequest?) -> EditModel? {

@@ -96,6 +96,16 @@ import VidClipXCore
             harness = self
         }
 
+        /// Exports to `out.mp4` and waits for the runner's sourceChanged failure.
+        func failWithChangedSource() async throws -> ExportModel.Failure {
+            run.failure = .sourceChanged
+            model.showSheet()
+            destination = editor.root.appending(path: "out.mp4")
+            model.chooseDestinationAndExport()
+            try await #require(editor.eventually { self.model.failure != nil })
+            return try #require(model.failure)
+        }
+
         /// Opens the fixture's 2 s source and keeps frames 0–23 and 30–40.
         func openWithRanges() async throws {
             editor.model.open(try editor.file("clip.mp4"))
@@ -341,6 +351,202 @@ import VidClipXCore
         #expect(harness.run.sawCancellation)
         #expect(harness.model.failure == nil)
         #expect(!harness.model.hasPendingTask)
+    }
+
+    @Test func reopeningAfterASourceChangeKeepsTheLiveEditAndRefreshesAutosave() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        let autosave = AutosaveStore(root: harness.editor.root.appending(path: "autosave"))
+        let projects = ProjectModel(editor: editor, export: harness.model, library: harness.library, autosave: autosave)
+        try await harness.openWithRanges()
+        let source = try #require(editor.media?.source)
+        harness.run.failure = .sourceChanged
+        harness.model.showSheet()
+        harness.model.options.mode = .h264
+        harness.destination = harness.editor.root.appending(path: "out.mp4")
+        harness.model.chooseDestinationAndExport()
+        editor.setMasterGain(Decibels(-4))
+        let edit = editor.edit
+        try Data("updated media".utf8).write(to: source)
+        try await #require(harness.editor.eventually { harness.model.failure != nil })
+        let failure = try #require(harness.model.failure)
+        #expect(failure.message.contains("modified on disk"))
+        #expect(failure.message.contains("Reopen"))
+        #expect(harness.model.canReopen(failure))
+        harness.model.reopen(failure)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        let current = try SourceFingerprint.of(source)
+        #expect(editor.media?.record.fingerprint == current)
+        #expect(editor.edit == edit)
+        #expect(harness.model.optionsToSave.mode == .h264)
+        #expect(projects.flushAutosave())
+        #expect(autosave.load(for: current)?.edit == edit)
+        #expect(!harness.model.canReopen(failure))
+    }
+
+    /// Stands in for the project model, declining to replace the source when asked.
+    @MainActor
+    final class DecliningSession: EditorSessionDelegate {
+        var declines = true
+        func editorCanReplaceSource(_ editor: EditorModel) -> Bool { !declines }
+        func editor(_ editor: EditorModel, validate project: ProjectModel.OpenRequest, for media: IngestedMedia) throws {}
+        func editor(_ editor: EditorModel, restoredEditFor media: IngestedMedia, project: ProjectModel.OpenRequest?) -> EditModel? {
+            nil
+        }
+        func editorDidOpenSource(_ editor: EditorModel) {}
+        func editorEditDidChange(_ editor: EditorModel) {}
+    }
+
+    @Test func reopeningAShorterVersionKeepsTheEditAndItsAutosave() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        let autosave = AutosaveStore(root: harness.editor.root.appending(path: "autosave"))
+        let projects = ProjectModel(editor: editor, export: harness.model, library: harness.library, autosave: autosave)
+        try await harness.openWithRanges()
+        let source = try #require(editor.media?.source)
+        let opened = try #require(editor.media?.record.fingerprint)
+        let edit = editor.edit
+        #expect(projects.flushAutosave())
+        let failure = try await harness.failWithChangedSource()
+        // The replacement is 1 s long; the second section starts after it.
+        try Data("shorter media".utf8).write(to: source)
+        harness.editor.ingest.seconds = 1
+        harness.model.reopen(failure)
+        #expect(harness.model.failure == nil)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        #expect(editor.media?.record.fingerprint == opened)
+        #expect(editor.edit == edit)
+        #expect(editor.replacementFailure?.message.contains("shorter") == true)
+        #expect(projects.flushAutosave())
+        #expect(autosave.load(for: opened)?.edit == edit)
+        #expect(autosave.load(for: try SourceFingerprint.of(source)) == nil)
+    }
+
+    @Test func reopeningAPathThatNowLeadsToAnotherFileLeavesBothEditsAlone() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        let autosave = AutosaveStore(root: harness.editor.root.appending(path: "autosave"))
+        let projects = ProjectModel(editor: editor, export: harness.model, library: harness.library, autosave: autosave)
+        let other = try harness.editor.file("other.mp4")
+        let otherFingerprint = try SourceFingerprint.of(other)
+        let otherEdit = EditModel(ranges: [KeepRange(start: .zero, end: RationalTime(value: 1, timescale: 2))])
+        try autosave.save(edit: otherEdit, export: .default, for: otherFingerprint)
+        let otherAutosave = try Data(contentsOf: autosave.url(for: otherFingerprint))
+        try await harness.openWithRanges()
+        let source = try #require(editor.media?.source)
+        let opened = try #require(editor.media?.record.fingerprint)
+        let edit = editor.edit
+        let failure = try await harness.failWithChangedSource()
+        try FileManager.default.removeItem(at: source)
+        try FileManager.default.createSymbolicLink(at: source, withDestinationURL: other)
+        #expect(harness.model.canReopen(failure))
+        harness.model.reopen(failure)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        #expect(editor.media?.source == source)
+        #expect(editor.media?.record.fingerprint == opened)
+        #expect(editor.edit == edit)
+        #expect(editor.replacementFailure?.message.contains("another file") == true)
+        #expect(projects.flushAutosave())
+        #expect(try Data(contentsOf: autosave.url(for: otherFingerprint)) == otherAutosave)
+        #expect(autosave.load(for: otherFingerprint)?.edit == otherEdit)
+        #expect(autosave.load(for: opened)?.edit == edit)
+    }
+
+    @Test func reopeningAtAnotherFrameRateKeepsThePlayheadAndMarksAtTheSameTimes() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        try await harness.openWithRanges()
+        let source = try #require(editor.media?.source)
+        editor.seek(toSourceFrame: 30)
+        try await #require(harness.editor.eventually { editor.playheadSourceFrame == 30 })
+        editor.markIn = 36
+        let edit = editor.edit
+        let failure = try await harness.failWithChangedSource()
+        try Data("updated media".utf8).write(to: source)
+        harness.editor.ingest.frameRate = 48
+        harness.model.reopen(failure)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        #expect(editor.media?.frameGrid.rate == FrameRate("48"))
+        #expect(editor.edit.ranges.map(\.start) == edit.ranges.map(\.start))
+        #expect(editor.edit.ranges.map(\.end) == edit.ranges.map(\.end))
+        // 1.5 s and 1.25 s on the 48 fps grid.
+        #expect(editor.markIn == 72)
+        try await #require(harness.editor.eventually { editor.playheadSourceFrame == 60 })
+    }
+
+    @Test func aDeclinedReopenKeepsTheFailureUntilTheEditorReopens() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        try await harness.openWithRanges()
+        let session = DecliningSession()
+        editor.session = session
+        let source = try #require(editor.media?.source)
+        let failure = try await harness.failWithChangedSource()
+        try Data("updated media".utf8).write(to: source)
+        harness.model.reopen(failure)
+        #expect(harness.model.failure == failure)
+        #expect(harness.editor.ingest.calls == 1)
+        session.declines = false
+        harness.model.reopen(failure)
+        #expect(harness.model.failure == nil)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        #expect(editor.media?.record.fingerprint == (try SourceFingerprint.of(source)))
+    }
+
+    @Test func reopenIsWithheldAfterSwitchingSourcesDuringTheExport() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        try await harness.openWithRanges()
+        harness.run.hold = true
+        harness.run.failure = .sourceChanged
+        harness.model.showSheet()
+        harness.destination = harness.editor.root.appending(path: "out.mp4")
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.running != nil })
+        let other = try harness.editor.file("other.mp4")
+        editor.open(other)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        let edit = editor.edit
+        harness.run.release()
+        try await #require(harness.editor.eventually { harness.model.failure != nil })
+        let failure = try #require(harness.model.failure)
+        #expect(!harness.model.canReopen(failure))
+        harness.model.reopen(failure)
+        #expect(harness.editor.ingest.calls == 2)
+        #expect(editor.media?.source.path == EditorModel.canonicalPath(other))
+        #expect(editor.edit == edit)
+    }
+
+    @Test func aMissingSourceIsNotReportedAsModifiedAndOffersNoReopen() async throws {
+        let harness = try Harness()
+        try await harness.openWithRanges()
+        let source = try #require(harness.editor.model.media?.source)
+        harness.run.failure = .sourceUnavailable(path: source.path)
+        harness.model.showSheet()
+        harness.destination = harness.editor.root.appending(path: "out.mp4")
+        harness.model.chooseDestinationAndExport()
+        try await #require(harness.editor.eventually { harness.model.failure != nil })
+        let failure = try #require(harness.model.failure)
+        #expect(failure.changedSource == nil)
+        #expect(!failure.message.contains("modified"))
+        #expect(failure.message.contains("can’t find or read"))
+        #expect(!harness.model.canReopen(failure))
+    }
+
+    @Test func aReopenWhoseIngestFailsKeepsTheCurrentEdit() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        try await harness.openWithRanges()
+        let source = try #require(editor.media?.source)
+        let opened = try #require(editor.media?.record.fingerprint)
+        let edit = editor.edit
+        let failure = try await harness.failWithChangedSource()
+        try FileManager.default.removeItem(at: source)
+        harness.model.reopen(failure)
+        try await #require(harness.editor.eventually { editor.isReady && editor.replacementFailure != nil })
+        #expect(harness.editor.ingest.calls == 2)
+        #expect(editor.media?.record.fingerprint == opened)
+        #expect(editor.edit == edit)
     }
 
     @Test func failuresAreShownWithFFmpegsOutput() async throws {

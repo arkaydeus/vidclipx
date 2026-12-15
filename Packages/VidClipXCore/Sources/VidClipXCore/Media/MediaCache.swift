@@ -2,8 +2,10 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Identifies one version of a source file using its resolved path, file identity and metadata.
-/// Any change to these produces a different cache key, so derived files are regenerated.
+/// Identifies one version of a source file using its resolved path, file identity, size and
+/// modification time. A change to any of these produces a different cache key, so derived files
+/// are regenerated. ctime is recorded but ignored: it also changes for permissions and extended
+/// attributes, which leave the content alone.
 public struct SourceFingerprint: Sendable, Hashable, Codable {
     public var path: String
     public var size: Int64
@@ -42,11 +44,24 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
         return fingerprint
     }
 
+    /// Source checks and cache lookups ignore ctime, which also changes for permissions and
+    /// extended attributes.
+    public func isSameContent(as other: SourceFingerprint) -> Bool {
+        path == other.path && device == other.device && inode == other.inode && size == other.size
+            && modifiedSeconds == other.modifiedSeconds && modifiedNanoseconds == other.modifiedNanoseconds
+    }
+
+    /// A missing or unreadable source also fails the check.
+    public func matchesFile(at url: URL) -> Bool {
+        guard let current = try? Self.of(url) else { return false }
+        return isSameContent(as: current)
+    }
+
     /// `<path hash>-<version hash>`. The path part groups every cached version of one file,
     /// so older versions can be removed when the file changes.
     public var cacheKey: String {
         let version = "\(MediaCache.formatVersion)\0\(path)\0\(size)\0\(modifiedSeconds).\(modifiedNanoseconds)"
-        let identity = "\(device ?? 0):\(inode ?? 0):\(changedSeconds ?? 0).\(changedNanoseconds ?? 0)"
+        let identity = "\(device ?? 0):\(inode ?? 0)"
         return "\(Self.hash(path))-\(Self.hash(version + "\0" + identity))"
     }
 
@@ -61,7 +76,8 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
 /// keyframe index), waveform peaks and filmstrip thumbnails, in `~/Library/Caches/VidClipX/media`.
 public struct MediaCache: Sendable, Hashable {
     /// Bump when the layout, contents or input policy for cached files changes.
-    public static let formatVersion = 4
+    /// 5: the cache key no longer includes ctime.
+    public static let formatVersion = 5
 
     public var root: URL
 
@@ -81,11 +97,12 @@ public struct MediaCache: Sendable, Hashable {
     }
 
     /// Removes cached versions of the same path whose key no longer matches (the file changed).
-    public func removeStaleVersions(of fingerprint: SourceFingerprint) {
+    /// `keeping` names entries another ingest is still writing.
+    public func removeStaleVersions(of fingerprint: SourceFingerprint, keeping: Set<String> = []) {
         let current = fingerprint.cacheKey
         let prefix = fingerprint.pathKey + "-"
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
-        for name in names where name.hasPrefix(prefix) && name != current {
+        for name in names where name.hasPrefix(prefix) && name != current && !keeping.contains(name) {
             try? FileManager.default.removeItem(at: root.appending(path: name, directoryHint: .isDirectory))
         }
     }

@@ -396,6 +396,77 @@ import Testing
 }
 
 @Suite struct MediaCacheTests {
+    @Test func liveSourceChecksIncludeSubsecondTimesAndFileIdentity() {
+        let opened = SourceFingerprint(path: "/a.mp4", size: 1, modifiedSeconds: 2, modifiedNanoseconds: 3)
+        var current = opened
+        current.changedSeconds = 4
+        current.changedNanoseconds = 5
+        #expect(opened.isSameContent(as: current))
+        current.modifiedNanoseconds += 1
+        #expect(!opened.isSameContent(as: current))
+        current = opened
+        current.size += 1
+        #expect(!opened.isSameContent(as: current))
+        current = opened
+        current.path = "/b.mp4"
+        #expect(!opened.isSameContent(as: current))
+        current = opened
+        current.device = 1
+        #expect(!opened.isSameContent(as: current))
+    }
+
+    // Exercise the final check without requiring the managed tools. The playability check
+    // runs after cache lookup and just before ingest returns the cached record.
+    @Test(arguments: [false, true])
+    func cachedIngestAcceptsOnlyMetadataChanges(changeModificationDate: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        let file = directory.url.appending(path: "clip.mp4")
+        try Data("source".utf8).write(to: file)
+        let opened = try SourceFingerprint.of(file)
+        let cache = MediaCache(root: directory.url.appending(path: "cache"))
+        let entry = cache.entry(for: opened)
+        try entry.create()
+        try IngestRecord(fingerprint: opened, info: exportInfo(), plan: .direct, keyframes: .empty)
+            .write(to: entry.recordURL)
+        let unused = directory.url.appending(path: "unused")
+        let ingestor = MediaIngestor(ffmpeg: unused, ffprobe: unused, cache: cache) { url in
+            let attributes: [FileAttributeKey: Any] = changeModificationDate
+                ? [.modificationDate: Date(timeIntervalSince1970: 1_000_000)] : [.posixPermissions: 0o400]
+            return (try? FileManager.default.setAttributes(attributes, ofItemAtPath: url.path)) != nil
+        }
+        if changeModificationDate {
+            await #expect(throws: IngestError.sourceChanged) { try await ingestor.ingest(file) }
+        } else {
+            #expect(try await ingestor.ingest(file).reusedRecord)
+        }
+        #expect(try SourceFingerprint.of(file) != opened)
+    }
+
+    /// A permission or extended attribute change between sessions keeps the cached record,
+    /// which is returned with the current fingerprint.
+    @Test func metadataChangesBetweenSessionsReuseTheCache() async throws {
+        let directory = try TemporaryDirectory()
+        let file = directory.url.appending(path: "clip.mp4")
+        try Data("source".utf8).write(to: file)
+        let opened = try SourceFingerprint.of(file)
+        let cache = MediaCache(root: directory.url.appending(path: "cache"))
+        let entry = cache.entry(for: opened)
+        try entry.create()
+        try IngestRecord(fingerprint: opened, info: exportInfo(), plan: .direct, keyframes: .empty)
+            .write(to: entry.recordURL)
+        #expect(setxattr(file.path, "com.vidclipx.test", "1", 1, 0, 0) == 0)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        let current = try SourceFingerprint.of(file)
+        try #require(current != opened)
+        #expect(current.cacheKey == opened.cacheKey)
+        let unused = directory.url.appending(path: "unused")
+        let ingestor = MediaIngestor(ffmpeg: unused, ffprobe: unused, cache: cache) { _ in true }
+        let media = try await ingestor.ingest(file)
+        #expect(media.reusedRecord)
+        #expect(media.cache == entry)
+        #expect(media.record.fingerprint == current)
+    }
+
     @Test func keysChangeWithSizeAndModificationTime() throws {
         let directory = try TemporaryDirectory()
         let file = directory.url.appending(path: "clip.mkv")
@@ -410,7 +481,12 @@ import Testing
 
         try Data("longer".utf8).write(to: file)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: file.path)
-        #expect(try SourceFingerprint.of(file).cacheKey != touched.cacheKey)
+        let longer = try SourceFingerprint.of(file)
+        #expect(longer.cacheKey != touched.cacheKey)
+
+        // Permissions change ctime only; the key stays.
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        #expect(try SourceFingerprint.of(file).cacheKey == longer.cacheKey)
     }
 
     @Test func resolvesSymlinksSoBothPathsShareACacheEntry() throws {
@@ -436,6 +512,20 @@ import Testing
         #expect(!fm.fileExists(atPath: cache.entry(for: old).directory.path))
         #expect(fm.fileExists(atPath: cache.entry(for: new).directory.path))
         #expect(fm.fileExists(atPath: cache.entry(for: other).directory.path))
+    }
+
+    @Test func pruningKeepsEntriesThatAreStillBeingWritten() throws {
+        let directory = try TemporaryDirectory()
+        let cache = MediaCache(root: directory.url.appending(path: "media"))
+        let old = SourceFingerprint(path: "/a.mkv", size: 1, modifiedSeconds: 1, modifiedNanoseconds: 0)
+        let staging = SourceFingerprint(path: "/a.mkv", size: 3, modifiedSeconds: 3, modifiedNanoseconds: 0)
+        let new = SourceFingerprint(path: "/a.mkv", size: 2, modifiedSeconds: 2, modifiedNanoseconds: 0)
+        for fingerprint in [old, staging, new] { try cache.entry(for: fingerprint).create() }
+        cache.removeStaleVersions(of: new, keeping: [cache.entry(for: staging).directory.lastPathComponent])
+        let fm = FileManager.default
+        #expect(!fm.fileExists(atPath: cache.entry(for: old).directory.path))
+        #expect(fm.fileExists(atPath: cache.entry(for: staging).directory.path))
+        #expect(fm.fileExists(atPath: cache.entry(for: new).directory.path))
     }
 }
 

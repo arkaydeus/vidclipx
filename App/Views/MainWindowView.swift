@@ -47,10 +47,16 @@ struct MainWindowView: View {
                 }
                 .alert(
                     "Export failed",
-                    isPresented: Binding(get: { export.failure != nil }, set: { if !$0 { export.failure = nil } }),
+                    // Each button clears the failure itself: Reopen keeps it when the editor declines.
+                    isPresented: Binding(get: { export.failure != nil }, set: { _ in }),
                     presenting: export.failure
-                ) { _ in
-                    Button("OK") { export.failure = nil }
+                ) { failure in
+                    if export.canReopen(failure) {
+                        Button("Reopen") { export.reopen(failure) }
+                        Button("Cancel", role: .cancel) { export.failure = nil }
+                    } else {
+                        Button("OK") { export.failure = nil }
+                    }
                 } message: { failure in
                     Text([failure.message, failure.details].compactMap { $0 }.joined(separator: "\n\n"))
                 }
