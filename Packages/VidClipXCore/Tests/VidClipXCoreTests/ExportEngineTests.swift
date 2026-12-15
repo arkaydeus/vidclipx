@@ -140,9 +140,52 @@ import Testing
         try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: source.path)
         let current = try SourceFingerprint.of(source)
         try #require(current.changedSeconds != opened.changedSeconds || current.changedNanoseconds != opened.changedNanoseconds)
-        #expect(current.cacheKey != opened.cacheKey)
+        #expect(current.cacheKey == opened.cacheKey)
         let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
         #expect(try await engine.run(export) == destination)
+    }
+
+    @Test func anExtendedAttributeAfterOpeningAllowsExport() async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        var export = job(destination: destination)
+        let source = export.source.url
+        try Data("source".utf8).write(to: source)
+        let opened = try SourceFingerprint.of(source)
+        export.source.fingerprint = opened
+        #expect(setxattr(source.path, "com.vidclipx.test", "1", 1, 0, 0) == 0)
+        let current = try SourceFingerprint.of(source)
+        try #require(current.changedSeconds != opened.changedSeconds || current.changedNanoseconds != opened.changedNanoseconds)
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        #expect(try await engine.run(export) == destination)
+    }
+
+    @Test func aNewModificationTimeAloneBlocksExport() async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        var export = job(destination: destination)
+        let source = export.source.url
+        try Data("source".utf8).write(to: source)
+        let opened = try SourceFingerprint.of(source)
+        export.source.fingerprint = opened
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: source.path)
+        let current = try SourceFingerprint.of(source)
+        #expect(current.inode == opened.inode && current.size == opened.size)
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        await #expect(throws: ExportError.sourceChanged) { try await engine.run(export) }
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    @Test func aMissingSourceIsReportedAsUnavailable() async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        var export = job(destination: destination)
+        let source = export.source.url
+        try Data("source".utf8).write(to: source)
+        let opened = try SourceFingerprint.of(source)
+        export.source.fingerprint = opened
+        try FileManager.default.removeItem(at: source)
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        await #expect(throws: ExportError.sourceUnavailable(path: opened.path)) { try await engine.run(export) }
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+        #expect(!ExportError.sourceUnavailable(path: opened.path).description.contains("modified"))
     }
 
     @Test func rewritingTheSourceInPlaceBlocksExport() async throws {

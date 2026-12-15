@@ -340,10 +340,15 @@ final class ExportModel {
         return original.isSameContent(as: media.record.fingerprint)
     }
 
+    /// Clears the failure only once the editor takes up the reopen. When it declines (for
+    /// example the user cancels saving the current edit), the alert and its Reopen stay.
     func reopen(_ failure: Failure) {
         guard canReopen(failure) else { return }
-        self.failure = nil
-        editor.reopenKeepingEdit()
+        if editor.reopenKeepingEdit() {
+            if self.failure?.id == failure.id { self.failure = nil }
+        } else {
+            self.failure = failure
+        }
     }
 
     func revealInFinder() {

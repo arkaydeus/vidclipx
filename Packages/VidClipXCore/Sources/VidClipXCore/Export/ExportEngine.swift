@@ -209,8 +209,12 @@ public struct ExportEngine: Sendable {
                 && sourceStat.st_dev == destinationStat.st_dev && sourceStat.st_ino == destinationStat.st_ino) else {
             throw ExportError.destinationIsSource
         }
-        if let fingerprint = job.source.fingerprint, !fingerprint.matchesFile(at: source) {
-            throw ExportError.sourceChanged
+        if let fingerprint = job.source.fingerprint {
+            // A file that can't be read is reported as missing, not as modified.
+            guard let current = try? SourceFingerprint.of(source) else {
+                throw ExportError.sourceUnavailable(path: fingerprint.path)
+            }
+            guard fingerprint.isSameContent(as: current) else { throw ExportError.sourceChanged }
         }
     }
 

@@ -864,6 +864,8 @@ final class FakeIngest: Sendable {
         var previewOverride: URL?
         var mediaInfoOverride: MediaInfo?
         var progress: [IngestProgress] = []
+        var frameRate: Int64 = 24
+        var seconds: Int64 = 2
     }
 
     private let state = Mutex(State())
@@ -898,6 +900,15 @@ final class FakeIngest: Sendable {
         get { state.withLock { $0.progress } }
         set { state.withLock { $0.progress = newValue } }
     }
+    /// The frame rate and length of the sources returned from now on.
+    var frameRate: Int64 {
+        get { state.withLock { $0.frameRate } }
+        set { state.withLock { $0.frameRate = newValue } }
+    }
+    var seconds: Int64 {
+        get { state.withLock { $0.seconds } }
+        set { state.withLock { $0.seconds = newValue } }
+    }
 
     func release() { state.withLock { $0.released = true } }
 
@@ -926,16 +937,16 @@ final class FakeIngest: Sendable {
             }
         }
         if let failure { throw failure }
-        var media = try Self.media(for: url, root: root)
+        var media = try Self.media(for: url, root: root, frameRate: frameRate, seconds: seconds)
         if let previewOverride { media.previewURL = previewOverride }
         if let mediaInfoOverride { media.record.info = mediaInfoOverride }
         return media
     }
 
-    static func media(for url: URL, root: URL) throws -> IngestedMedia {
+    static func media(for url: URL, root: URL, frameRate: Int64 = 24, seconds: Int64 = 2) throws -> IngestedMedia {
         var video = MediaProbe.Stream(
             index: 0, codecType: "video", codecName: "h264", codecTagString: "avc1", width: 320, height: 180,
-            rFrameRate: "24/1", avgFrameRate: "24/1", timeBase: "1/12288"
+            rFrameRate: "\(frameRate)/1", avgFrameRate: "\(frameRate)/1", timeBase: "1/12288"
         )
         // As ffprobe reports a typical H.264 source, so passthrough can re-encode its cuts.
         video.profile = "High"
@@ -945,15 +956,16 @@ final class FakeIngest: Sendable {
                 video,
                 MediaProbe.Stream(index: 1, codecType: "audio", codecName: "aac", sampleRate: "48000", channels: 2),
             ],
-            format: MediaProbe.Format(formatName: "mov,mp4,m4a,3gp,3g2,mj2", duration: "2.000000")
+            format: MediaProbe.Format(formatName: "mov,mp4,m4a,3gp,3g2,mj2", duration: "\(seconds).000000")
         )
         let path = EditorModel.canonicalPath(url)
         let record = IngestRecord(
             fingerprint: try SourceFingerprint.of(url),
             info: MediaInfo(probe: probe), plan: .direct,
             keyframes: KeyframeIndex(
-                streamIndex: 0, timeBase: RationalTime(value: 1, timescale: 12288), keyframePTS: [0, 6144, 12288, 18432],
-                packetCount: 48
+                streamIndex: 0, timeBase: RationalTime(value: 1, timescale: 12288),
+                keyframePTS: stride(from: 0, to: 12288 * seconds, by: 6144).map { $0 },
+                packetCount: frameRate * seconds
             )
         )
         return IngestedMedia(

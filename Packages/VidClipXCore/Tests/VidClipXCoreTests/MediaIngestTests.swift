@@ -348,6 +348,57 @@ struct MediaIngestTests {
         #expect(partialFiles(in: first.cache.directory).isEmpty)
     }
 
+    /// Two rebuilds of the same file overlap across a permission change. Neither may remove the
+    /// other's preview, whichever publishes first.
+    @Test(arguments: [false, true])
+    func overlappingRebuildsAcrossAPermissionChangeKeepEachOthersPreview(olderFinishesFirst: Bool) async throws {
+        let file = try await SyntheticMedia.shared.copy(of: SyntheticMedia.h264MKV, into: directory.url)
+        let first = try await ingestor.ingest(file)
+        try FileManager.default.moveItem(at: first.previewURL, to: directory.url.appending(path: "validated.mp4"))
+        func gated(_ name: String) throws -> MediaIngestor {
+            let ffmpeg = try executable("gate-\(name)", """
+            set -e
+            for last; do :; done
+            dir="$(dirname "$0")"
+            cp "$dir/validated.mp4" "$last"
+            touch "$dir/started-\(name)"
+            while [ ! -f "$dir/release-\(name)" ]; do sleep 0.02; done
+            """)
+            return MediaIngestor(ffmpeg: ffmpeg, ffprobe: tools.ffprobe, cache: ingestor.cache)
+        }
+        func started(_ name: String) -> Bool {
+            FileManager.default.fileExists(atPath: directory.url.appending(path: "started-\(name)").path)
+        }
+        func release(_ name: String) throws { try Data().write(to: directory.url.appending(path: "release-\(name)")) }
+
+        let older = try gated("older")
+        let olderTask = Task { try await older.ingest(file) }
+        defer { olderTask.cancel() }
+        try await #require(eventually { started("older") })
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        let newer = try gated("newer")
+        let newerTask = Task { try await newer.ingest(file) }
+        defer { newerTask.cancel() }
+        try await #require(eventually { started("newer") })
+        #expect(partialFiles(in: first.cache.directory).count == 2)
+
+        let (firstName, secondName) = olderFinishesFirst ? ("older", "newer") : ("newer", "older")
+        let (firstTask, secondTask) = olderFinishesFirst ? (olderTask, newerTask) : (newerTask, olderTask)
+        try release(firstName)
+        let published = try await firstTask.value
+        // The other rebuild's staged preview survives the first publication.
+        #expect(partialFiles(in: first.cache.directory).count == 1)
+        try release(secondName)
+        let republished = try await secondTask.value
+        #expect(published.cache == republished.cache)
+        #expect(published.cache == first.cache)
+        #expect(partialFiles(in: first.cache.directory).isEmpty)
+        #expect(try await AVURLAsset(url: republished.previewURL).load(.isPlayable))
+        // The metadata-only change keeps the cache entry, so the next open reuses everything.
+        let reopened = try await ingestor.ingest(file)
+        #expect(reopened.reusedRecord && reopened.reusedPreview)
+    }
+
     @Test func corruptCachedPreviewIsRebuiltOnRetry() async throws {
         let file = try await SyntheticMedia.shared.copy(of: SyntheticMedia.h264MKV, into: directory.url)
         let first = try await ingestor.ingest(file)

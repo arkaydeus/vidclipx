@@ -112,9 +112,11 @@ ffprobe's container (`format_name`), stream codecs, and AVFoundation playability
 - `~/Library/Caches/VidClipX/media/<path hash>-<version hash>/` holds `ingest.json` (fingerprint,
   ffprobe output, plan, keyframe index), `preview.mp4` (remux or proxy), `waveform.peaks` and
   `thumbnails/h120/<frame>.jpg`. The version hash covers the format version, resolved path, file
-  identity, size, modification time and metadata change time. Opening a changed file therefore
-  misses the cache.
-  Older versions of that path are removed after a successful replacement.
+  identity (device and inode), size and modification time. Opening a changed file therefore
+  misses the cache. The metadata change time (ctime) is left out, so permission and extended
+  attribute changes keep the cache.
+  Older versions of that path are removed after a successful replacement. Pruning skips entries
+  another ingest is still staging a preview in.
 - ffmpeg writes to a unique `.partial` file. Ingest publishes it after indexing, preview
   validation and a final check of source identity, size and modification time. Failure and
   cancellation wait for tool exit and remove any staged output before returning.
@@ -779,8 +781,17 @@ matches the sidebars. Behaviour (editing, undo, autosave, export, downloads) is 
   export failure. Ingest, export, project saves and reuse of an open source now compare resolved
   path, device, inode, size and nanosecond mtime. A replacement still fails even if size and
   mtime match. A same-inode rewrite that preserves both cannot be detected by this check.
-- The cache key and record comparison still include ctime. Playback, thumbnail generation,
-  a nearby autosave, Show in Finder and a Spotlight import request left ctime unchanged in
-  local testing. Reopening reused the cache, so the format stays at version 4.
-- If the failed export's source is still open, **Reopen** loads the current version and fits
-  the live edit to its bounds. A successful reload autosaves the edit against the new version.
+- The cache key and record comparison leave out ctime too (cache format 5). With ctime in the
+  key, a metadata change between sessions rebuilt proxies, and two overlapping ingests of one
+  file across a permission change used different keys, so the first to publish pruned the
+  other's staged preview. Format 4 entries are pruned the next time their path is ingested.
+  Pruning also keeps any entry another ingest is still staging.
+- A source that can't be read when exporting (moved, deleted, volume disconnected) reports
+  that it can't be found, not that it was modified, and offers no Reopen.
+- If the failed export's source is still open, **Reopen** loads the current version and keeps
+  the live edit. The playhead and pending in and out points move by time, so a different frame
+  rate keeps them on the same moments. A successful reload autosaves the edit against the new
+  version. Reopen keeps the current session, its edit and its autosave untouched when the path
+  now resolves to another file (whose autosave the edit would replace), when the new version
+  ends before part of a kept section (allowing one frame), or when reading it fails. The export
+  alert stays up if the editor declines to replace the source.

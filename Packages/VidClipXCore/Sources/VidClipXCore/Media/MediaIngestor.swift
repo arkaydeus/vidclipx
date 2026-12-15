@@ -144,8 +144,13 @@ public struct MediaIngestor: Sendable {
         let fingerprint = try SourceFingerprint.of(source)
         let original = URL(filePath: fingerprint.path)
         let entry = cache.entry(for: fingerprint)
-        let cached = IngestRecord.read(from: entry.recordURL).flatMap {
-            $0.formatVersion == MediaCache.formatVersion && $0.fingerprint == fingerprint ? $0 : nil
+        // A record written before a metadata-only change (ctime) still describes the content.
+        let cached = IngestRecord.read(from: entry.recordURL).flatMap { record -> IngestRecord? in
+            guard record.formatVersion == MediaCache.formatVersion, record.fingerprint.isSameContent(as: fingerprint)
+            else { return nil }
+            var record = record
+            record.fingerprint = fingerprint
+            return record
         }
         if let cached {
             let direct = cached.plan.kind == .direct
@@ -178,16 +183,24 @@ public struct MediaIngestor: Sendable {
         try Task.checkCancellation()
 
         let staged = plan.kind == .direct ? nil : entry.partialURL(for: entry.previewURL)
+        let entryName = entry.directory.lastPathComponent
         if staged != nil {
-            // Check the source under the same lock used to prune other versions so an
-            // older ingest cannot remove the staging directory of a newer one.
-            try Self.cachePublication.withLock { _ in
+            // Check the source and register the staging entry under the same lock used to prune
+            // other versions, so another ingest of this path cannot remove it while it is written.
+            try Self.cachePublication.withLock { staging in
                 try checkUnchanged(source, fingerprint)
                 try entry.createForIngest()
+                staging[entryName, default: 0] += 1
             }
         }
         defer {
-            if let staged { try? FileManager.default.removeItem(at: staged) }
+            if let staged {
+                try? FileManager.default.removeItem(at: staged)
+                Self.cachePublication.withLock { staging in
+                    staging[entryName, default: 1] -= 1
+                    if staging[entryName] == 0 { staging[entryName] = nil }
+                }
+            }
         }
         let reporter = ProgressReporter(plan: plan, cachedIndex: cached != nil, report: progress)
         reporter.report()
@@ -227,21 +240,23 @@ public struct MediaIngestor: Sendable {
         }
 
         let record = IngestRecord(fingerprint: fingerprint, info: info, plan: plan, keyframes: index, previewTiming: timing)
-        try Self.cachePublication.withLock { _ in
+        try Self.cachePublication.withLock { staging in
             try checkUnchanged(source, fingerprint)
             try entry.createForIngest()
             do { try record.write(to: entry.recordURL) } catch {
                 throw IngestError.cacheWriteFailed(path: entry.recordURL.path, reason: error.localizedDescription)
             }
             if let staged { try replaceAtomically(entry.previewURL, with: staged) }
-            cache.removeStaleVersions(of: fingerprint)
+            cache.removeStaleVersions(of: fingerprint, keeping: Set(staging.keys))
         }
         reporter.finish()
         return IngestedMedia(source: original, previewURL: staged == nil ? original : entry.previewURL,
                              record: record, cache: entry, reusedRecord: cached != nil, reusedPreview: false)
     }
 
-    private static let cachePublication = Mutex(())
+    /// Serializes source checks, publication and pruning. Holds the number of ingests staging
+    /// a preview in each cache entry, so pruning keeps those entries.
+    private static let cachePublication = Mutex([String: Int]())
 
     private enum IngestStep: Sendable {
         case indexed(KeyframeIndex)
