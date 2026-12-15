@@ -209,7 +209,7 @@ public struct ExportEngine: Sendable {
                 && sourceStat.st_dev == destinationStat.st_dev && sourceStat.st_ino == destinationStat.st_ino) else {
             throw ExportError.destinationIsSource
         }
-        if let fingerprint = job.source.fingerprint, (try? SourceFingerprint.of(source)) != fingerprint {
+        if let fingerprint = job.source.fingerprint, !fingerprint.matchesFile(at: source) {
             throw ExportError.sourceChanged
         }
     }

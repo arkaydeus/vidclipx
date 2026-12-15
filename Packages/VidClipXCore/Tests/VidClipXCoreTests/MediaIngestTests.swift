@@ -308,18 +308,43 @@ struct MediaIngestTests {
         #expect(FileManager.default.fileExists(atPath: again.previewURL.path))
     }
 
-    @Test func aSourceChangeDuringPreviewRebuildPreventsPublication() async throws {
+    enum SourceChange: CaseIterable {
+        case permissions, rewrite, replacement
+    }
+
+    @Test(arguments: SourceChange.allCases)
+    func checksTheSourceBeforePublishingARebuiltPreview(change: SourceChange) async throws {
         let file = try await SyntheticMedia.shared.copy(of: SyntheticMedia.h264MKV, into: directory.url)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: file.path)
         let first = try await ingestor.ingest(file)
         try FileManager.default.moveItem(at: first.previewURL, to: directory.url.appending(path: "validated.mp4"))
+        let mutation = switch change {
+        case .permissions: #"chmod 400 "$source""#
+        case .rewrite: #"printf x >> "$source""#
+        case .replacement: #"cp -p "$source" "$source.new" && mv "$source.new" "$source""#
+        }
         let ffmpeg = try executable("change-source", """
+        set -e
         for last; do :; done
         cp "$(dirname "$0")/validated.mp4" "$last"
-        printf x >> "$(dirname "$0")/h264.mkv"
+        source="$(dirname "$0")/h264.mkv"
+        \(mutation)
         """)
-        let replacing = MediaIngestor(ffmpeg: ffmpeg, ffprobe: tools.ffprobe, cache: ingestor.cache)
-        await #expect(throws: IngestError.sourceChanged) { try await replacing.ingest(file) }
-        #expect(!FileManager.default.fileExists(atPath: first.previewURL.path))
+        let rebuilding = MediaIngestor(ffmpeg: ffmpeg, ffprobe: tools.ffprobe, cache: ingestor.cache)
+        if change == .permissions {
+            let rebuilt = try await rebuilding.ingest(file)
+            #expect(rebuilt.reusedRecord && !rebuilt.reusedPreview)
+            #expect(FileManager.default.fileExists(atPath: first.previewURL.path))
+            #expect(try SourceFingerprint.of(file) != first.record.fingerprint)
+        } else {
+            await #expect(throws: IngestError.sourceChanged) { try await rebuilding.ingest(file) }
+            #expect(!FileManager.default.fileExists(atPath: first.previewURL.path))
+        }
+        if change == .replacement {
+            let current = try SourceFingerprint.of(file)
+            #expect(current.inode != first.record.fingerprint.inode)
+            #expect(ProjectSource(fingerprint: first.record.fingerprint).matches(current))
+        }
         #expect(partialFiles(in: first.cache.directory).isEmpty)
     }
 

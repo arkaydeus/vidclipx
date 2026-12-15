@@ -343,6 +343,37 @@ import VidClipXCore
         #expect(!harness.model.hasPendingTask)
     }
 
+    @Test func reopeningAfterASourceChangeKeepsTheLiveEditAndRefreshesAutosave() async throws {
+        let harness = try Harness()
+        let editor = harness.editor.model
+        let autosave = AutosaveStore(root: harness.editor.root.appending(path: "autosave"))
+        let projects = ProjectModel(editor: editor, export: harness.model, library: harness.library, autosave: autosave)
+        try await harness.openWithRanges()
+        let source = try #require(editor.media?.source)
+        harness.run.failure = .sourceChanged
+        harness.model.showSheet()
+        harness.model.options.mode = .h264
+        harness.destination = harness.editor.root.appending(path: "out.mp4")
+        harness.model.chooseDestinationAndExport()
+        editor.setMasterGain(Decibels(-4))
+        let edit = editor.edit
+        try Data("updated media".utf8).write(to: source)
+        try await #require(harness.editor.eventually { harness.model.failure != nil })
+        let failure = try #require(harness.model.failure)
+        #expect(failure.message.contains("modified on disk"))
+        #expect(failure.message.contains("Reopen"))
+        #expect(harness.model.canReopen(failure))
+        harness.model.reopen(failure)
+        try await #require(harness.editor.eventually { editor.isReady && harness.editor.ingest.calls == 2 })
+        let current = try SourceFingerprint.of(source)
+        #expect(editor.media?.record.fingerprint == current)
+        #expect(editor.edit == edit)
+        #expect(harness.model.optionsToSave.mode == .h264)
+        #expect(projects.flushAutosave())
+        #expect(autosave.load(for: current)?.edit == edit)
+        #expect(!harness.model.canReopen(failure))
+    }
+
     @Test func failuresAreShownWithFFmpegsOutput() async throws {
         let harness = try Harness()
         try await harness.openWithRanges()

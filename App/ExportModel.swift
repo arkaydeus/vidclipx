@@ -33,6 +33,7 @@ final class ExportModel {
         var message: String
         /// ffmpeg's error output.
         var details: String?
+        var changedSource: SourceFingerprint?
     }
 
     /// A passthrough export that needs a fallback: why, and the job to retry.
@@ -333,6 +334,18 @@ final class ExportModel {
 
     func dismissFallback() { fallback = nil }
 
+    /// The editor can switch sources while a background export is running.
+    func canReopen(_ failure: Failure) -> Bool {
+        guard let original = failure.changedSource, let media = editor.media else { return false }
+        return original.isSameContent(as: media.record.fingerprint)
+    }
+
+    func reopen(_ failure: Failure) {
+        guard canReopen(failure) else { return }
+        self.failure = nil
+        editor.reopenKeepingEdit()
+    }
+
     func revealInFinder() {
         if let finishedURL { reveal(finishedURL) }
     }
@@ -362,6 +375,11 @@ final class ExportModel {
         case let .failure(ExportError.passthroughNeedsFallback(reason)):
             phase = .idle
             if !isTerminating { fallback = Fallback(reason: reason, job: originalJob, triedSnap: triedSnap) }
+        case .failure(ExportError.sourceChanged):
+            phase = .idle
+            if !isTerminating {
+                failure = Failure(message: ExportError.sourceChanged.localizedDescription, changedSource: job.source.fingerprint)
+            }
         case let .failure(error):
             phase = .idle
             if !isTerminating { failure = Self.failure(for: error) }

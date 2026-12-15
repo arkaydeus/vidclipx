@@ -42,6 +42,19 @@ public struct SourceFingerprint: Sendable, Hashable, Codable {
         return fingerprint
     }
 
+    /// Live source checks ignore ctime, which also changes for permissions and extended
+    /// attributes. Keep full equality (including ctime) for cache lookups.
+    public func isSameContent(as other: SourceFingerprint) -> Bool {
+        path == other.path && device == other.device && inode == other.inode && size == other.size
+            && modifiedSeconds == other.modifiedSeconds && modifiedNanoseconds == other.modifiedNanoseconds
+    }
+
+    /// A missing or unreadable source also fails the check.
+    public func matchesFile(at url: URL) -> Bool {
+        guard let current = try? Self.of(url) else { return false }
+        return isSameContent(as: current)
+    }
+
     /// `<path hash>-<version hash>`. The path part groups every cached version of one file,
     /// so older versions can be removed when the file changes.
     public var cacheKey: String {

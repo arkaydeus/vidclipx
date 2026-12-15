@@ -420,6 +420,25 @@ private func t(_ value: Int64, _ timescale: Int32) -> RationalTime { RationalTim
         #expect(harness.export.optionsToSave == preset)
     }
 
+    @Test func metadataChangesAllowSavingAndReusingTheOpenSource() async throws {
+        let harness = try Harness()
+        let source = try harness.editor.file("clip.mp4")
+        try await harness.open(source)
+        harness.makeEdits()
+        let edit = harness.editor.model.edit
+        let file = harness.editor.root.appending(path: "Edited.vidclipx")
+        harness.saveLocation = file
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: source.path)
+        harness.projects.save()
+        #expect(harness.projects.failure == nil)
+        #expect(try Project.read(from: file).edit == edit)
+        harness.projects.open(source)
+        harness.projects.openProject(at: file)
+        #expect(harness.editor.model.isReady)
+        #expect(harness.editor.ingest.calls == 1)
+        #expect(harness.editor.model.edit == edit)
+    }
+
     @Test func saveRejectsAChangedSourceAndOpeningTheProjectPromptsToRelink() async throws {
         let harness = try Harness()
         let source = try harness.editor.file("clip.mp4")

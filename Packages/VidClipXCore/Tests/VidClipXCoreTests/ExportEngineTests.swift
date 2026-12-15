@@ -130,16 +130,50 @@ import Testing
         #expect(!folderContents(directory.url).contains { $0.hasSuffix(".vidclipx-partial") })
     }
 
+    @Test func aPermissionChangeAfterOpeningAllowsExport() async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        var export = job(destination: destination)
+        let source = export.source.url
+        try Data("source".utf8).write(to: source)
+        let opened = try SourceFingerprint.of(source)
+        export.source.fingerprint = opened
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: source.path)
+        let current = try SourceFingerprint.of(source)
+        try #require(current.changedSeconds != opened.changedSeconds || current.changedNanoseconds != opened.changedNanoseconds)
+        #expect(current.cacheKey != opened.cacheKey)
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        #expect(try await engine.run(export) == destination)
+    }
+
+    @Test func rewritingTheSourceInPlaceBlocksExport() async throws {
+        let destination = directory.url.appending(path: "clip.mp4")
+        var export = job(destination: destination)
+        let source = export.source.url
+        try Data("source".utf8).write(to: source)
+        let opened = try SourceFingerprint.of(source)
+        export.source.fingerprint = opened
+        try Data("longer source".utf8).write(to: source)
+        #expect(try SourceFingerprint.of(source).inode == opened.inode)
+        let engine = ExportEngine(ffmpeg: try fakeFFmpeg("exit 0"))
+        await #expect(throws: ExportError.sourceChanged) { try await engine.run(export) }
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
+
     @Test(arguments: [false, true])
     func aReplacedSourceInvalidatesItsIngestFingerprint(duringEncode: Bool) async throws {
         let destination = directory.url.appending(path: "clip.mp4")
         var export = job(destination: destination)
         let source = export.source.url
         try Data("old".utf8).write(to: source)
+        // Use a whole second so restoring the mtime through Date loses no nanoseconds.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: source.path)
         let fingerprint = try SourceFingerprint.of(source)
         export.source.fingerprint = fingerprint
         let (engine, ready, release) = try gatedEncode()
-        if !duringEncode { try replaceSource(source) }
+        if !duringEncode {
+            try replaceSource(source)
+            try Data().write(to: release)
+        }
         let task = Task { try await engine.run(export) }
         defer { task.cancel() }
         if duringEncode {
@@ -148,6 +182,12 @@ import Testing
             try Data().write(to: release)
         }
         await #expect(throws: ExportError.sourceChanged) { try await task.value }
+        let replacement = try SourceFingerprint.of(source)
+        #expect(replacement.inode != fingerprint.inode)
+        #expect(replacement.size == fingerprint.size)
+        #expect(replacement.modifiedSeconds == fingerprint.modifiedSeconds)
+        #expect(replacement.modifiedNanoseconds == fingerprint.modifiedNanoseconds)
+        #expect(FileManager.default.fileExists(atPath: ready.path) == duringEncode)
         #expect(!FileManager.default.fileExists(atPath: destination.path))
         #expect(!folderContents(directory.url).contains { $0.hasSuffix(".vidclipx-partial") })
     }

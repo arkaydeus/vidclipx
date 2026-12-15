@@ -89,6 +89,7 @@ final class EditorModel {
         let source: URL
         var project: ProjectModel.OpenRequest?
         var recoversPlayback = false
+        var reopeningAtFrame: Int64?
     }
 
     enum ZoomAction: Equatable {
@@ -241,6 +242,13 @@ final class EditorModel {
         open(OpenRequest(source: URL(filePath: Self.canonicalPath(url)), project: project))
     }
 
+    /// Explicit recovery after an export failed. A changed size or mtime prevents normal
+    /// autosave restoration, so carry the live edit across a successful replacement.
+    func reopenKeepingEdit() {
+        guard let media else { return }
+        open(OpenRequest(source: media.source, reopeningAtFrame: playheadSourceFrame))
+    }
+
     private func open(_ request: OpenRequest) {
         guard !isTerminating else { return }
         let source = request.source
@@ -249,7 +257,7 @@ final class EditorModel {
             return
         }
         if request.project == nil, let media, media.source == source,
-           (try? SourceFingerprint.of(source)) == media.record.fingerprint {
+           media.record.fingerprint.matchesFile(at: source) {
             dismissReplacementFailure()
             requestFocus()
             return
@@ -333,10 +341,11 @@ final class EditorModel {
                 retainedState = nil
                 let recovery = request.recoversPlayback
                     ? playbackRecovery.flatMap { $0.source == source ? $0.frame : nil }
-                    : nil
+                    : request.reopeningAtFrame
                 playbackRecovery = nil
                 clearPreview(preservingEdit: recovery != nil)
                 show(media, builder: builder, recoveringAt: recovery, project: request.project)
+                if request.reopeningAtFrame != nil { session?.editorEditDidChange(self) }
             case .failure(is CancellationError):
                 finishOpening()
             case let .failure(error):
@@ -551,7 +560,7 @@ final class EditorModel {
     ) {
         state = .ready(media)
         prepareEditing(for: media, builder: builder, preservingEdit: frame != nil)
-        // A playback recovery keeps the edit in memory; otherwise restore the saved one, or
+        // A playback or export recovery keeps the edit in memory; otherwise restore the saved one, or
         // start with one section covering the whole source.
         if frame == nil, let editBounds {
             if let restored = session?.editor(self, restoredEditFor: media, project: project) {

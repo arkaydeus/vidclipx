@@ -326,7 +326,7 @@ public struct MediaIngestor: Sendable {
 
     private func checkUnchanged(_ source: URL, _ fingerprint: SourceFingerprint) throws {
         try Task.checkCancellation()
-        guard (try? SourceFingerprint.of(source)) == fingerprint else { throw IngestError.sourceChanged }
+        guard fingerprint.matchesFile(at: source) else { throw IngestError.sourceChanged }
     }
 
     // MARK: Helpers

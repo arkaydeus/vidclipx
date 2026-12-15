@@ -396,6 +396,52 @@ import Testing
 }
 
 @Suite struct MediaCacheTests {
+    @Test func liveSourceChecksIncludeSubsecondTimesAndFileIdentity() {
+        let opened = SourceFingerprint(path: "/a.mp4", size: 1, modifiedSeconds: 2, modifiedNanoseconds: 3)
+        var current = opened
+        current.changedSeconds = 4
+        current.changedNanoseconds = 5
+        #expect(opened.isSameContent(as: current))
+        current.modifiedNanoseconds += 1
+        #expect(!opened.isSameContent(as: current))
+        current = opened
+        current.size += 1
+        #expect(!opened.isSameContent(as: current))
+        current = opened
+        current.path = "/b.mp4"
+        #expect(!opened.isSameContent(as: current))
+        current = opened
+        current.device = 1
+        #expect(!opened.isSameContent(as: current))
+    }
+
+    // Exercise the final check without requiring the managed tools. The playability check
+    // runs after cache lookup and just before ingest returns the cached record.
+    @Test(arguments: [false, true])
+    func cachedIngestAcceptsOnlyMetadataChanges(changeModificationDate: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        let file = directory.url.appending(path: "clip.mp4")
+        try Data("source".utf8).write(to: file)
+        let opened = try SourceFingerprint.of(file)
+        let cache = MediaCache(root: directory.url.appending(path: "cache"))
+        let entry = cache.entry(for: opened)
+        try entry.create()
+        try IngestRecord(fingerprint: opened, info: exportInfo(), plan: .direct, keyframes: .empty)
+            .write(to: entry.recordURL)
+        let unused = directory.url.appending(path: "unused")
+        let ingestor = MediaIngestor(ffmpeg: unused, ffprobe: unused, cache: cache) { url in
+            let attributes: [FileAttributeKey: Any] = changeModificationDate
+                ? [.modificationDate: Date(timeIntervalSince1970: 1_000_000)] : [.posixPermissions: 0o400]
+            return (try? FileManager.default.setAttributes(attributes, ofItemAtPath: url.path)) != nil
+        }
+        if changeModificationDate {
+            await #expect(throws: IngestError.sourceChanged) { try await ingestor.ingest(file) }
+        } else {
+            #expect(try await ingestor.ingest(file).reusedRecord)
+        }
+        #expect(try SourceFingerprint.of(file) != opened)
+    }
+
     @Test func keysChangeWithSizeAndModificationTime() throws {
         let directory = try TemporaryDirectory()
         let file = directory.url.appending(path: "clip.mkv")
